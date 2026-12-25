@@ -30,6 +30,9 @@ deriv_values = []
 
 for idx in all_derivs:
     derivs = all_derivs[idx]
+    if idx == "partials":  # exact derivatives, to compare with
+        print("Exact derivative:", derivs[key][0][0])
+        continue
     step_sizes.append(derivs["step_size"])
     deriv_values.append(derivs[key][0][0])
 

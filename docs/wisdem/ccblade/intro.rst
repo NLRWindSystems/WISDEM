@@ -13,7 +13,6 @@ This robustness is particularly important for gradient-based optimization.
 To ensure :math:`C^1` continuity, lift and drag coefficients are computed using a bivariate cubic spline across angle of attack and Reynolds number.
 Additionally, analytic gradients for distributed loads, thrust, torque, and power are (optionally) provided.
 
-CCBlade is written in Python, but iteration-heavy sections are written in Fortran in order to improve performance.
-The Fortran code is called from Python as an extension module.
+The computations are written in C++, which is called from Python as an extension module.  The C++ code is a copy of `CCBlade 2 <https://github.com/NLRWindSystems/CCBlade>`_ and also computes the derivatives.
 
 The module `Polar.py` is also included with the source.  Although not directly used by CCBlade, the airfoil preprocessing capabilities are often useful for this application.

@@ -6,18 +6,8 @@ Module Documentation
 --------------------
 
 The main methodology is contained in :ref:`CCBlade <ccblade-class-label>`.
-Airfoil data is provided by any object that implements :ref:`AirfoilInterface <airfoil-interface-label>`.
-The helper class :ref:`CCAirfoil <ccairfoil-class-label>` is provided as a useful default implementation for AirfoilInterface.
-If CCAirfoil is not used, the user must provide an implementation that produces :math:`C^1` continuous output (or else accept non-smooth aerodynamic calculations from CCBlade).
-Some of the underlying implementation for CCBlade is written in Fortran for computational efficiency.
-
-.. _airfoil-interface-label:
-
-Airfoil Interface
-^^^^^^^^^^^^^^^^^
-The airfoil objects used in CCBlade need only implement the following evaluate() method.
-Although using :ref:`CCAirfoil <ccairfoil-class-label>` for the implementation is recommended, any custom class can be used.
-
+Airfoil data is provided by :ref:`CCAirfoil <ccairfoil-class-label>`.
+The underlying implementation is written in C++ for computational efficiency.
 
 .. _ccairfoil-class-label:
 

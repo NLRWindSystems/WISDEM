@@ -36,6 +36,7 @@ Documentation Outline
    first_steps
    what_wisdem_can_do
    schema/yaml_inputs
+   derivatives
    docstrings/wisdem_namespace
    examples
    modules

@@ -8,7 +8,7 @@ Some of these items are features that would be nice to have, but are not necessa
 
 General issues
 --------------
-The components within WISDEM do not provide analytic gradients, so any gradient-based optimization using WISDEM uses finite-differenced gradients at the top level.
+All components of WISDEM provide derivatives, see :ref:`derivatives`.  LandBOSSE, ORBIT, WOMBAT and MoorPy are differentiated numerically, and rounded numbers inside of the first three (such as numbers of vessels or trucks) make their derivatives approximate.
 
 Many duplicate variables and names exist within WISDEM. The naming should be consistent throughout and data not duplicated. Many variable names can be changed for clarity.
 

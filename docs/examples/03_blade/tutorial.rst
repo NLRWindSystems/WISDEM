@@ -71,7 +71,7 @@ or adjust the list of analysis options yaml files in blade_driver.py and run:
     $ python blade_driver.py
 
 or to run in parallel using multiple CPU cores (Mac or Linux only). 
-We have 6 chord design variables and tsr, we use forward finite differencing, so use up to 7 cores. Remember to comment out all the unused analysis options in `blade_driver.py`!
+This only helps with finite differences, so set ``derivatives: finite_difference`` in the optimization options (see :ref:`derivatives`).  We have 6 chord design variables and tsr, we use forward finite differencing, so use up to 7 cores. Remember to comment out all the unused analysis options in `blade_driver.py`!
 
 .. code-block:: bash
 

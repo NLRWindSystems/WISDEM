@@ -4,15 +4,17 @@ pyFrame3DD
 Overview
 ---------
 
-Frame3DD has its own `documentation <http://svn.code.sourceforge.net/p/frame3dd/code/trunk/doc/Frame3DD-manual.html>`_ that describes the theory, applications, and approach in depth.  This Python wrapper includes a few modifications to the standard code:
+The module ``wisdem.pyframe3dd`` does almost all of the structural analysis in WISDEM.  This includes the rotor blades, drivetrain components such as the shaft and bedplate, tower, offshore support structures (monopile, jacket, floating platform), and others.
 
-- Elimination of all input/output files in favor of direct variable passing
-- Arbitrary stiffness values can be passed in (rather than only rigid or free).
-- Frame3DD allows inclusion of concentrated masses but they only affect the modal analysis.  In pyFrame3DD they also affect the loads.
+It has the classes and results of `pyFrame3DD <https://github.com/NLRWindSystems/pyFrame3DD>`_, but the analysis is done by `gradframe <https://github.com/gbarter/gradframe>`_, a finite element code for frames written in C++ that also computes derivatives.  A copy of its core is in ``wisdem/gradframe``.
 
-pyFrame3DD is used within WISDEM to do almost all of the structural analysis.  This includes the rotor blades, drivetrain components such as the shaft and bedplate, tower, offshore support structures (monopile, jacket, floating platform), and others.
+Differences from Frame3DD
+-------------------------
 
-License
--------
+- With geometric stiffness (``geom=True``) the equilibrium of the deflected structure is found, including shortening due to bending, and deflections may be large.  The modes are vibrations about that state.
+- Forces of elements follow the axes of the deflected element.  Reactions stay in global axes.
+- The inertia of extra masses is given about the node, and the offset of the mass centre is included in loads and modes.
+- Loads and masses can be placed at any node, including the last one, and distributed loads can reach the end of an element.
+- Modes are normalized and sorted in the same way, but the solver needs no shift for unsupported structures.
 
-Frame3DD uses the GNU General Public License (GPL), which carries strong copy-left restrictions.  The standalone `pyFrame3DD repository <https://github.com/WISDEM/pyFrame3DD>`_ is therefore also released under the GNU GPL license.  For WISDEM, NREL has obtained a special dispensation from the Frame3DD author to use it within this codebase but still retain the Apache License, Version 2.0.
+The file written by ``Frame.write`` can still be run with Frame3DD.

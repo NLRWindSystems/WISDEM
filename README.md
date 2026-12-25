@@ -38,7 +38,7 @@ The core modules draw upon some utility packages, which are typically compiled c
 
 * _Airfoil Preppy_ is a tool to handle airfoil polar data
 * _CCBlade_ is the BEM module of WISDEM
-* _pyFrame3DD_ brings libraries to handle various coordinate transformations
+* _gradframe_ analyses frames of beam elements, with the interface of _pyFrame3DD_
 * _MoorPy_ is a quasi-static mooring line model
 * [_pyOptSparse_](https://github.com/mdolab/pyoptsparse) provides some additional optimization algorithms to OpenMDAO
 
@@ -83,11 +83,6 @@ The installation instructions below use the environment name, "wisdem-env," but 
 - For those working behind company firewalls, you may have to change the conda authentication with `conda config --set ssl_verify no`.
 - Proxy servers can also be set with `conda config --set proxy_servers.http http://id:pw@address:port` and `conda config --set proxy_servers.https https://id:pw@address:port`.
 - To setup an environment based on a different Github branch of WISDEM, simply substitute the branch name for `master` in the setup line.
-
-> **Note**
-> For Windows users, we recommend installing `git` and the `m2w64` packages in separate environments as some of the
-> libraries appear to conflict such that WISDEM cannot be successfully built from source.  The `git` package is best
-> installed in the `base` environment.
 
 #### Direct use
 
@@ -138,7 +133,7 @@ In order to directly use the examples in the repository and peek at the code whe
 > [!IMPORTANT]
 > In the `environment_dev.yaml` please uncomment out the OS-dependent dependencies at the top
 >
-> For Linux, we recommend using the native compilers (for example, gcc and gfortran in the default GNU suite).
+> The compiled parts of WISDEM only need a C++17 compiler: gcc or clang on Linux and Mac, and on Windows the "Desktop development with C++" part of the Visual Studio Build Tools. Fortran is no longer needed.
 
 Please follow steps 1-3 in the Direct Use section above, replacing steps 4 & 5 with the following to ensure the development
 dependencies for building, testing, and documentation are also installed:

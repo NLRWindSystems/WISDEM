@@ -72,7 +72,7 @@ Next, we set the tower height, diameter, and wall thickness.
     :end-before: # ---
 
 We then set many analysis options for the tower, including materials, safety factors, and FEM settings.
-The module uses the frame finite element code `Frame3DD <http://frame3dd.sourceforge.net/>`_ to perform the FEM analysis.
+The module uses the frame finite element code `gradframe <https://github.com/gbarter/gradframe>`_ to perform the FEM analysis.
 
 .. literalinclude:: ../../../examples/05_tower_monopile/tower_direct.py
     :language: python

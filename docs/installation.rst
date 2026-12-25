@@ -106,7 +106,8 @@ In order to directly use the examples in the repository and peek at the code whe
 .. important::
     In the ``environment_dev.yaml`` please uncomment out the OS-dependent dependencies at the top
 
-    For Linux, we recommend using the native compilers (for example, gcc and gfortran in the default GNU suite).
+    The compiled parts of WISDEM only need a C++17 compiler: gcc or clang on Linux and Mac, and on Windows the
+    "Desktop development with C++" part of the Visual Studio Build Tools.  Fortran is no longer needed.
 
 Please follow steps 1-3 in the Direct Use section above, replacing steps 4 & 5 (and the additional 6) with the following
 to ensure the development dependencies for building, testing, and documentation are also installed:
