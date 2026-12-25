@@ -280,15 +280,16 @@ class Mooring(ExplicitComponent):
         F_maxheel = ms.mooringEq([0, 0, 0, 0, max_heel, 0], DOFtype="coupled")
         outputs["survival_heel_restoring_force"] = F_maxheel
 
-        # Anchor load limits
+        # Anchor load limits, at the survival heel
         F_anch = np.zeros((n_anchors, 3))
         for k in range(n_anchors):
-            if np.abs(ms.pointList[k + n_attach].r[0] + water_depth) < 0.1:
-                F_anch[k, :] = ms.pointList[k].getForces()
-        outputs["constr_anchor_lateral"] = (
-            inputs["anchor_max_lateral_load"] - np.sqrt(np.sum(F_anch[:, :-1] ** 2, axis=1)) * gamma
-        )
-        outputs["constr_anchor_vertical"] = inputs["anchor_max_vertical_load"] - F_anch[:, -1] * gamma
+            F_anch[k, :] = ms.pointList[k + n_attach].getForces()
+        F_lateral = np.sqrt(np.sum(F_anch[:, :-1] ** 2, axis=1))
+        F_vertical = F_anch[:, -1]  # positive upwards
+        outputs["constr_anchor_lateral"] = inputs["anchor_max_lateral_load"] - F_lateral * gamma
+        outputs["constr_anchor_vertical"] = inputs["anchor_max_vertical_load"] - F_vertical * gamma
+        # For the cost.  They cannot be recovered from the constraints, because the default limits of 1e30 N absorb them
+        self.anchor_load = F_lateral.max(), F_vertical.max()
 
         # Get angles by which to find the weakest line
         dangle = 5.0
@@ -326,7 +327,6 @@ class Mooring(ExplicitComponent):
         # Unpack variables
         L_mooring = np.scalar(inputs["line_length"][0])
         d = np.scalar(inputs["line_diameter"][0])
-        gamma = self.options["gamma"]
 
         anchor_type = self.options["options"]["line_anchor"][0]
         if anchor_type == "custom":
@@ -334,8 +334,7 @@ class Mooring(ExplicitComponent):
             anchor_mass = np.scalar(inputs["anchor_mass"][0])
         else:
             # Do empirical sizing with MoorPy
-            fx = (inputs["anchor_max_lateral_load"] - outputs["constr_anchor_lateral"].min()) / gamma
-            fz = (inputs["anchor_max_vertical_load"] - outputs["constr_anchor_vertical"].min()) / gamma
+            fx, fz = self.anchor_load
             anchor_rate, _, _, _ = props.getAnchorCost(fx, fz, type=anchor_type.replace("_", "-"))
             anchor_mass = 0.0  # TODO
         n_anchors = n_lines = self.options["options"]["n_anchors"]
