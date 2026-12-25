@@ -55,7 +55,7 @@ in :numref:`tbl_exec`.
    +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+
    | 5)   | ``mm``       | *MapMooring*             | Mooring system analysis via `pyMAP <http://www.github.com/WISDEM/pyMAP>`_                                              |
    +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+
-   | 6)   | ``load``     | *FloatingLoading*        | Structural analysis of complete floating turbine load path via `pyFrame3DD <http://www.github.com/WISDEM/pyFrame3DD>`_ |
+   | 6)   | ``load``     | *FloatingLoading*        | Structural analysis of complete floating turbine load path via gradframe                                               |
    +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+
    | 7)   | ``subs``     | *Substructure*           | Static stability and final mass and cost summation for generic substructure                                            |
    +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+

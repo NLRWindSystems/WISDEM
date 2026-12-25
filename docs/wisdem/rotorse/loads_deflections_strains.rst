@@ -13,7 +13,7 @@ The blade loads computed with such setup are used to compute blade deflections, 
 
 Deflections
 ===========
-The loads computed with CCBlade are applied to the beam model of Frame3dd, which returns the overall blade deflections. From those, the tip deflections are exctracted.
+The loads computed with CCBlade are applied to the beam model of gradframe, which returns the overall blade deflections. From those, the tip deflections are exctracted.
 
 
 Strains

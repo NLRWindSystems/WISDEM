@@ -147,14 +147,11 @@ directly.
 Structural Analysis
 -------------------
 
-The analysis tool, `Frame3DD <http://frame3dd.sourceforge.net>`_, is an open-source tool for static and
-dynamic structural analysis of 2-D and 3-D frames and trusses with
-elastic and geometric stiffness. It computes the static deflections,
+The analysis tool, `gradframe <https://github.com/gbarter/gradframe>`_, computes the static deflections,
 reactions, internal element forces, natural frequencies, and modal
-shapes using direct stiffness and mass assembly :cite:`frame3dd`. The WISDEM toolkit
-developed a python interface, `pyFrame3DD <http://www.github.com/WISDEM/pyFrame3DD>`_, to avoid the use of
-intermediate input and output text files. The integration of all loads
-happens within Frame3DD, where the whole floating turbine load path,
+shapes of frames of beams by finite elements, with elastic and geometric
+stiffness, and their derivatives. The integration of all loads
+happens within gradframe, where the whole floating turbine load path,
 from the rotor to the keel of the substructure, is modeled with
 Timoshenko frame elements :cite:`timoshenko`.
 
@@ -183,7 +180,7 @@ to reflect the true mass of the whole section, including ballast, to
 ensure that gravity loads are captured correctly.
 
 For the tubular cross sections, the critical properties needed by
-Frame3DD given user inputs of diameter, :math:`d`, and tube (or wall)
+gradframe given user inputs of diameter, :math:`d`, and tube (or wall)
 thickness, :math:`t`, are,
 
 .. math::
@@ -215,7 +212,7 @@ Loads
 ~~~~~
 
 All of the loads described above are integrated together within
-Frame3DD. These loads include,
+gradframe. These loads include,
 
 -  Rotor-nacelle-assembly loads (thrust, moments, etc)
 
@@ -414,7 +411,7 @@ is aligned with the :math:`x`-axis. Since the rotor yaw is assumed to be
 :math:`0^{\circ}`, the surge forces on the turbine include the rotor
 thrust and the wind and wave drag on the tower and substructure. The
 final surge force over the whole structure is taken from the
-:math:`x`-direction reaction force of the reaction node in Frame3DD.
+:math:`x`-direction reaction force of the reaction node in gradframe.
 
 The restoring force is calculated as the smallest possible restoring
 force after a displacement in any angular direction in the mooring
@@ -447,7 +444,7 @@ stable in pitch.
 
 Similar to the surge force calculation, the total pitching moment is
 determined from the reaction moment at the boundary condition in the
-Frame3DD analysis. The pitching moment has contributions from the wind
+gradframe analysis. The pitching moment has contributions from the wind
 and wave loads on the structure, the rotor forces and torques, the
 buoyancy forces on the submerged substructure, and the off-center weight
 of components (e.g. the RNA).

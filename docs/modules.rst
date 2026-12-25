@@ -21,7 +21,7 @@ Module documentation
    wisdem/nrelcsm/index
    wisdem/orbit/index
    wisdem/plantfinancese/index
-   wisdem/pyframe3dd/index
+   wisdem/gradframe/index
    wisdem/rotorse/index
    wisdem/towerse/index
    wisdem/wombat/index

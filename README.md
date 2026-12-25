@@ -38,7 +38,7 @@ The core modules draw upon some utility packages, which are typically compiled c
 
 * _Airfoil Preppy_ is a tool to handle airfoil polar data
 * _CCBlade_ is the BEM module of WISDEM
-* _gradframe_ analyses frames of beam elements, with the interface of _pyFrame3DD_
+* _gradframe_ analyses frames of beam elements, with exact derivatives
 * _MoorPy_ is a quasi-static mooring line model
 * [_pyOptSparse_](https://github.com/mdolab/pyoptsparse) provides some additional optimization algorithms to OpenMDAO
 

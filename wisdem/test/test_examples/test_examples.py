@@ -54,7 +54,7 @@ all_scripts = [
     # 11/nrel-spar_oc3_user_mass_driver and user_elastic_driver covered by test_glue_code/test_gc_user_mass
     "11_user_custom/user_custom_opt",
     "11_user_custom/variable_override",
-    "12_pyframe3dd/exB",
+    "12_gradframe/pyramid_frame",
     "13_design_of_experiments/doe_with_openmdao",
     "13_design_of_experiments/doe_custom",
     "15_step_size_study/driver",

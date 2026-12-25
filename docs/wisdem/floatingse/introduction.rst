@@ -40,7 +40,7 @@ The files that comprise the *FloatingSE* package are listed in :numref:`tbl_pack
    +---------------------------+-----------------------------+----------------------------------------------------------------------------------------+
    | :file:`column.py`         | Components calculating mass, buoyancy, and static stability of vertical frustum columns                              |
    +---------------------------+----------------------------------------------------------------------------------------------------------------------+
-   | :file:`loading.py`        | Components for `Frame3DD <http://frame3dd.sourceforge.net>`_ analysis of structure, mass summation, and displacement |
+   | :file:`loading.py`        | Components for gradframe analysis of structure, mass summation, and displacement                                     |
    +---------------------------+----------------------------------------------------------------------------------------------------------------------+
    | :file:`map_mooring.py`    | Mooring analysis using `pyMAP <http://www.github.com/WISDEM/pyMAP>`_ module                                          |
    +---------+-----------------+----------------------------------------------------------------------------------------------------------------------+

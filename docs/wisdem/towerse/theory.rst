@@ -9,7 +9,7 @@ The current implementation assumes that the tower has cylindrical shell sections
 The underlying analysis has the capability to handle general sections should such be desired.
 Dynamics for floating turbines are not included in TowerSE, but are instead included within WISDEM's floating module, FloatingSE.
 
-Theory for the finite element code is available at the website: `Frame3DD <http://frame3dd.sourceforge.net/>`_.
+Theory for the finite element code is available at the website: `gradframe <https://github.com/gbarter/gradframe>`_.
 The RNA (rotor/nacelle/assembly) affects the stiffness of the structure and top loads.
 It is assumed that the RNA is a rigid body with respect to the tower modes.
 The RNA mass properties are transferred to the tower top using the generalized parallel axis theorem.
