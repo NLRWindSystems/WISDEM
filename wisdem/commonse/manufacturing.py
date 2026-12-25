@@ -1,4 +1,4 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 
 from wisdem.commonse import eps
 

@@ -1,4 +1,4 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 
 # --------------------------------------------------------------------------------}
 # --- Tools to roto-translate 6x6 stiffness and mass matrix

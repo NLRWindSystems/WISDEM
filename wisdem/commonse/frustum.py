@@ -8,7 +8,7 @@
 # -------------------------------------------------------------------------
 
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 
 
 def frustum(Db, Dt, H):

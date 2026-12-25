@@ -6,7 +6,7 @@ by Jan Häfele, Rick R. Damiani, Ryan N. King, Cristian G. Gebhardt, and Raimund
 Accessible via: https://wes.copernicus.org/articles/3/553/2018/
 """
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
@@ -15,9 +15,10 @@ import wisdem.commonse.cross_sections as cs
 import wisdem.commonse.utilization_dnvgl as util_dnvgl
 import wisdem.commonse.utilization_constraints as util_con
 from wisdem.commonse import NFREQ, RIGID, gravity
+from wisdem.commonse.component import ExplicitComponent
 
 
-class PreDiscretization(om.ExplicitComponent):
+class PreDiscretization(ExplicitComponent):
     """
     Process some of the tower YAML inputs.
 
@@ -71,7 +72,7 @@ class PreDiscretization(om.ExplicitComponent):
         outputs["transition_piece_I"] = I_trans
 
 
-class ComputeJacketNodes(om.ExplicitComponent):
+class ComputeJacketNodes(ExplicitComponent):
     """"""
 
     def initialize(self):
@@ -121,7 +122,7 @@ class ComputeJacketNodes(om.ExplicitComponent):
         outputs["constr_diam_consistency"] = inputs["tower_base_diameter"] / r_head
 
 
-class ComputeFrame3DD(om.ExplicitComponent):
+class ComputeFrame3DD(ExplicitComponent):
     """
     Now that we have modal information of the jacket structure, we construct the
     Frame3DD problem to solve for the structural properties of the jacket under
@@ -239,10 +240,9 @@ class ComputeFrame3DD(om.ExplicitComponent):
                 n3 = bay_nodes[(idx + 1) % n_legs, jdx]
                 n4 = bay_nodes[idx, (jdx + 1) % (n_bays + 1)]
 
-                # Filter out division by 0 warnings
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    alpha = (n4 - n2) / ((n1 - n2) - (n3 - n4))
-                alpha = alpha[0]
+                # n4 + alpha * (n3 - n4) = n2 + alpha * (n1 - n2) in all three directions
+                across = (n1 - n2) - (n3 - n4)
+                alpha = np.dot(n4 - n2, across) / np.dot(across, across)
                 new_node = n4 + alpha * (n3 - n4)
                 x_nodes[idx, jdx, :] = new_node
 
@@ -315,7 +315,7 @@ class ComputeFrame3DD(om.ExplicitComponent):
 
         # Add leg members.
         for jdx in range(n_bays + 1):
-            itube = cs.Tube(float(inputs["leg_diameter"][0]), float(inputs["leg_thickness"][0]))
+            itube = cs.Tube(np.scalar(inputs["leg_diameter"][0]), np.scalar(inputs["leg_thickness"][0]))
             for idx in range(n_legs):
                 add_element(leg_nodes, leg_indices, bay_nodes, bay_indices, itube, idx, jdx, idx, jdx)
                 add_element(bay_nodes, bay_indices, leg_nodes, leg_indices, itube, idx, jdx, idx, jdx + 1)
@@ -368,18 +368,18 @@ class ComputeFrame3DD(om.ExplicitComponent):
         rho = [inputs["rho_mat"][imat]] * self.num_elements
 
         # Convert all lists to arrays
-        Area = np.squeeze(np.array(self.Area, dtype=np.float64))
-        Asx = np.squeeze(np.array(self.Asx, dtype=np.float64))
-        Asy = np.squeeze(np.array(self.Asy, dtype=np.float64))
-        J0 = np.squeeze(np.array(self.J0, dtype=np.float64))
-        Ixx = np.squeeze(np.array(self.Ixx, dtype=np.float64))
-        Iyy = np.squeeze(np.array(self.Iyy, dtype=np.float64))
-        L = np.squeeze(np.array(self.L, dtype=np.float64))
-        D = np.squeeze(np.array(self.D, dtype=np.float64))
-        t = np.squeeze(np.array(self.t, dtype=np.float64))
-        E = np.squeeze(np.array(E, dtype=np.float64))
-        G = np.squeeze(np.array(G, dtype=np.float64))
-        rho = np.squeeze(np.array(rho, dtype=np.float64))
+        Area = np.squeeze(np.array(self.Area))
+        Asx = np.squeeze(np.array(self.Asx))
+        Asy = np.squeeze(np.array(self.Asy))
+        J0 = np.squeeze(np.array(self.J0))
+        Ixx = np.squeeze(np.array(self.Ixx))
+        Iyy = np.squeeze(np.array(self.Iyy))
+        L = np.squeeze(np.array(self.L))
+        D = np.squeeze(np.array(self.D))
+        t = np.squeeze(np.array(self.t))
+        E = np.squeeze(np.array(E))
+        G = np.squeeze(np.array(G))
+        rho = np.squeeze(np.array(rho))
         N1 = self.N1
         N2 = self.N2
 
@@ -413,7 +413,7 @@ class ComputeFrame3DD(om.ExplicitComponent):
 
         # Populate mass and cost outputs
         # TODO: Is there an "outfitting" factor for jackets.  Seems like it would be much smaller than monopiles
-        m_jack_user = float(inputs["jacket_mass_user"][0])
+        m_jack_user = np.scalar(inputs["jacket_mass_user"][0])
         m_jack = np.sum(Area[:-n_legs] * rho[:-n_legs] * L[:-n_legs])
         outputs["jacket_mass"] = m_jack_user if m_jack_user > 0.0 else m_jack
         outputs["structural_mass"] = outputs["jacket_mass"] + inputs["tower_mass"]
@@ -456,7 +456,7 @@ class ComputeFrame3DD(om.ExplicitComponent):
             turb_F = inputs["turbine_F"][:, k]
             turb_M = inputs["turbine_M"][:, k]
             load_obj.changePointLoads(
-                np.array([n], dtype=np.int_),  # -1 b/c same reason as above
+                np.array([n], dtype=np.int_),
                 np.array([turb_F[0]]).flatten(),
                 np.array([turb_F[1]]).flatten(),
                 np.array([turb_F[2]]).flatten(),
@@ -482,15 +482,14 @@ class ComputeFrame3DD(om.ExplicitComponent):
         # ------ add extra mass ------------
         # Prepare transition piece, and gravity foundation (if any applicable) for "extra node mass"
         # Turbine mass added for modal analysis only- gravity loads accounted for in point force
-        m_trans = float(inputs["transition_piece_mass"][0])
+        m_trans = np.scalar(inputs["transition_piece_mass"][0])
         I_trans = inputs["transition_piece_I"].flatten()
-        m_grav = float(inputs["gravity_foundation_mass"][0])
+        m_grav = np.scalar(inputs["gravity_foundation_mass"][0])
         I_grav = inputs["gravity_foundation_I"].flatten()
-        m_turb = float(inputs["turbine_mass"][0])
+        m_turb = np.scalar(inputs["turbine_mass"][0])
         cg_turb = inputs["turbine_cg"].flatten()
         I_turb = inputs["turbine_I"].flatten()
-        # Note, need len()-1 because Frame3DD crashes if mass add at end
-        midx = np.array([n, n - 1, 1], dtype=np.int_)
+        midx = np.array([n, n, 1], dtype=np.int_)  # the last node is the ghost node of the transition piece
         m_add = np.array([m_turb, m_trans, m_grav])
         mI = np.c_[I_turb, I_trans, I_grav]
         mrho = np.c_[cg_turb, np.zeros(3), np.zeros(3)]
@@ -541,7 +540,7 @@ class ComputeFrame3DD(om.ExplicitComponent):
             outputs["jacket_Mzz"][:, ic] = forces.Txx[ic, 1::2]
 
 
-class JacketPost(om.ExplicitComponent):
+class JacketPost(ExplicitComponent):
     """
     This component computes the stress and buckling utilization values
     for the jacket structure based on the loading computed by Frame3DD.
@@ -643,7 +642,7 @@ class JacketPost(om.ExplicitComponent):
             outputs["constr_global_buckling"][:, k] = results["Global"][:-n_legs]
 
 
-class JacketCost(om.ExplicitComponent):
+class JacketCost(ExplicitComponent):
     """
     Compute the jacket costs using textbook relations, much like the monopile calcs.
 
@@ -691,7 +690,7 @@ class JacketCost(om.ExplicitComponent):
         # Unpack inputs and ignore ghost nodes
         c_trans = inputs["transition_piece_cost"]
         leg_nodes = inputs["leg_nodes"]
-        connect_mat = np.int_(inputs["jacket_elem_N"][:-n_legs, :])
+        connect_mat = np.int_(np.real(inputs["jacket_elem_N"][:-n_legs, :]))
         L = inputs["jacket_elem_L"][:-n_legs]
         D = inputs["jacket_elem_D"][:-n_legs].copy()
         t = inputs["jacket_elem_t"][:-n_legs]

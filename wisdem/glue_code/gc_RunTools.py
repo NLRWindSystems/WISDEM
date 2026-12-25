@@ -2,10 +2,11 @@ import os
 
 import openmdao.api as om
 import matplotlib.pyplot as plt
-import numpy as np
+import wisdem.commonse.cnumpy as np
+from wisdem.commonse.component import ExplicitComponent
 
 
-class Convergence_Trends_Opt(om.ExplicitComponent):
+class Convergence_Trends_Opt(ExplicitComponent):
     """
     Deprecating this for now and using OptView from PyOptSparse instead.
     """
@@ -82,7 +83,7 @@ class Convergence_Trends_Opt(om.ExplicitComponent):
                             )
 
 
-class Outputs_2_Screen(om.ExplicitComponent):
+class Outputs_2_Screen(ExplicitComponent):
     # Class to print outputs on screen
     def initialize(self):
         self.options.declare("verbosity", default=False)

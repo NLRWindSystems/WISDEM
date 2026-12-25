@@ -9,7 +9,7 @@ Copyright (c) NREL. All rights reserved.
 
 from __future__ import print_function
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 
 
 class DirectionVector(object):
@@ -509,7 +509,7 @@ class DirectionVector(object):
         if isinstance(other, DirectionVector):
             return DirectionVector(self.x / other.x, self.y / other.y, self.z / other.z)
         else:
-            return DirectionVector(self.x / float(other), self.y / float(other), self.z / float(other))
+            return DirectionVector(self.x / np.scalar(other), self.y / np.scalar(other), self.z / np.scalar(other))
 
     def __imul__(self, other):
         """multiply self times a scalar or element by element muiltiply times another vector (v1 *= alpha or v1 *= v2)"""

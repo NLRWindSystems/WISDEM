@@ -9,11 +9,12 @@ Copyright (c) NREL. All rights reserved.
 
 from __future__ import print_function
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
-from scipy.optimize import brentq
 
 from wisdem.commonse.constants import gravity
+from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.solvers import brentq
 
 # TODO CHECK
 
@@ -22,7 +23,7 @@ from wisdem.commonse.constants import gravity
 # -----------------
 
 
-class WindBase(om.ExplicitComponent):
+class WindBase(ExplicitComponent):
     """
     Base component for wind speed/direction
 
@@ -58,7 +59,7 @@ class WindBase(om.ExplicitComponent):
         self.add_output("U", np.zeros(npts), units="m/s")
 
 
-class WaveBase(om.ExplicitComponent):
+class WaveBase(ExplicitComponent):
     """
     Base component for wave speed/direction
 
@@ -154,15 +155,14 @@ class PowerWind(WindBase):
         # parameters
         self.add_input("shearExp", 0.0)
 
-        self.declare_partials("U", ["Uref", "z", "zref"])
 
     def compute(self, inputs, outputs):
         # rename
         z = inputs["z"]
         if isinstance(z, float) or isinstance(z, np.float64):
             z = np.array([z])
-        zref = float(inputs["zref"][0])
-        z0 = float(inputs["z0"][0])
+        zref = np.scalar(inputs["zref"][0])
+        z0 = np.scalar(inputs["z0"][0])
 
         # velocity
         idx = z > z0
@@ -181,33 +181,6 @@ class PowerWind(WindBase):
 
         # self.zsmall = zsmall
         # self.k = k
-
-    def compute_partials(self, inputs, J):
-        # rename
-        z = inputs["z"]
-        if isinstance(z, float) or isinstance(z, np.float64):
-            z = np.array([z])
-        zref = inputs["zref"][0]
-        z0 = inputs["z0"][0]
-        shearExp = inputs["shearExp"][0]
-        idx = z > z0
-        npts = self.options["nPoints"]
-
-        U = np.zeros(npts)
-        U[idx] = inputs["Uref"][0] * ((z[idx] - z0) / (zref - z0)) ** inputs["shearExp"][0]
-
-        # gradients
-        dU_dUref = np.zeros(npts)
-        dU_dz = np.zeros(npts)
-        dU_dzref = np.zeros(npts)
-
-        dU_dUref[idx] = U[idx] / inputs["Uref"][0]
-        dU_dz[idx] = U[idx] * shearExp / (z[idx] - z0)
-        dU_dzref[idx] = -U[idx] * shearExp / (zref - z0)
-
-        J["U", "Uref"] = dU_dUref
-        J["U", "z"] = np.diag(dU_dz)
-        J["U", "zref"] = dU_dzref
         # TODO still missing several partials? This is what was in the original code though...
 
         # # cubic spline region
@@ -257,47 +230,20 @@ class LogWind(WindBase):
         # parameters
         self.add_input("z_roughness", 1e-3, units="mm")
 
-        self.declare_partials("U", ["Uref", "z", "zref"])
 
     def compute(self, inputs, outputs):
         # rename
         z = inputs["z"]
         if isinstance(z, float) or isinstance(z, np.float64):
             z = np.array([z])
-        zref = float(inputs["zref"][0])
-        z0 = float(inputs["z0"][0])
-        z_roughness = float(inputs["z_roughness"][0]) / 1e3  # convert to m
+        zref = np.scalar(inputs["zref"][0])
+        z0 = np.scalar(inputs["z0"][0])
+        z_roughness = np.scalar(inputs["z_roughness"][0]) / 1e3  # convert to m
 
         # find velocity
         idx = np.where(z - z0 > z_roughness)[0]
         outputs["U"] = np.zeros_like(z)
         outputs["U"][idx] = inputs["Uref"][0] * np.log((z[idx] - z0) / z_roughness) / np.log((zref - z0) / z_roughness)
-
-    def compute_partials(self, inputs, J):
-        # rename
-        z = inputs["z"]
-        if isinstance(z, float) or isinstance(z, np.float64):
-            z = np.array([z])
-        zref = float(inputs["zref"][0])
-        z0 = float(inputs["z0"][0])
-        z_roughness = float(inputs["z_roughness"][0]) / 1e3
-        Uref = float(inputs["Uref"][0])
-        npts = self.options["nPoints"]
-
-        dU_dUref = np.zeros(npts)
-        dU_dz_diag = np.zeros(npts)
-        dU_dzref = np.zeros(npts)
-
-        idx = np.where(z - z0 > z_roughness)[0]
-        lt = np.log((z[idx] - z0) / z_roughness)
-        lb = np.log((zref - z0) / z_roughness)
-        dU_dUref[idx] = lt / lb
-        dU_dz_diag[idx] = Uref / lb / (z[idx] - z0)
-        dU_dzref[idx] = -Uref * lt / np.log((zref - z0) / z_roughness) ** 2 / (zref - z0)
-
-        J["U", "Uref"] = dU_dUref
-        J["U", "z"] = np.diag(dU_dz_diag)
-        J["U", "zref"] = dU_dzref
 
 
 class LinearWaves(WaveBase):
@@ -349,11 +295,6 @@ class LinearWaves(WaveBase):
         # For Ansys AQWA connection
         self.add_output("phase_speed", val=0.0, units="m/s")
 
-        self.declare_partials("U", ["Uc", "z"])
-        self.declare_partials("V", ["Uc", "z"])
-        self.declare_partials("W", ["Uc", "z"])
-        self.declare_partials("A", ["Uc", "z"])
-        self.declare_partials("p", ["Uc", "z"])
 
     def compute(self, inputs, outputs):
         super(LinearWaves, self).compute(inputs, outputs)
@@ -407,64 +348,13 @@ class LinearWaves(WaveBase):
         outputs["V"][idx] = 0.0
         outputs["A"][idx] = 0.0
         outputs["p"][idx] = 0.0
-
-    def compute_partials(self, inputs, J):
-        outputs = {}
-        self.compute(inputs, outputs)
-
-        # rename
-        z_floor = inputs["z_floor"][0]
-        if z_floor > 0.0:
-            z_floor *= -1.0
-        z = inputs["z"]
-        d = inputs["z_surface"][0] - z_floor
-        h = inputs["Hsig_wave"][0]
-        omega = 2.0 * np.pi / inputs["Tsig_wave"][0]
-        k = self.k
-        z_rel = z - inputs["z_surface"][0]
-
-        # Amplitude
-        a = 0.5 * h
-
-        # derivatives
-        dU_dz = h / 2.0 * omega * np.sinh(k * (z_rel + d)) / np.sinh(k * d) * k
-        dU_dUc = np.ones_like(z)
-        dW_dz = -h / 2.0 * omega * np.cosh(k * (z_rel + d)) / np.sinh(k * d) * k
-        dV_dz = 0.5 / outputs["V"] * (2 * outputs["U"] * dU_dz + 2 * outputs["W"] * dW_dz)
-        dV_dUc = 0.5 / outputs["V"] * (2 * outputs["U"] * dU_dUc)
-        dA_dz = omega * dU_dz
-        dA_dUc = 0.0  # omega*dU_dUc
-        dp_dz = inputs["rho_water"][0] * gravity * (a * np.sinh(k * (z_rel + d)) * k / np.cosh(k * d) - 1.0)
-
-        idx = np.logical_or(z < z_floor, z > inputs["z_surface"][0])
-        dU_dz[idx] = 0.0
-        dW_dz[idx] = 0.0
-        dV_dz[idx] = 0.0
-        dA_dz[idx] = 0.0
-        dp_dz[idx] = 0.0
-        dU_dUc[idx] = 0.0
-        dV_dUc[idx] = 0.0
-
-        # dU0 = np.zeros((1,npts))
-        # dA0 = omega * dU0
-
-        J["U", "z"] = np.diag(dU_dz)
-        J["U", "Uc"] = dU_dUc
-        J["W", "z"] = np.diag(dW_dz)
-        J["W", "Uc"] = 0.0
-        J["V", "z"] = np.diag(dV_dz)
-        J["V", "Uc"] = 0.0
-        J["A", "z"] = np.diag(dA_dz)
-        J["A", "Uc"] = 0.0
-        J["p", "z"] = np.diag(dp_dz)
-        J["p", "Uc"] = 0.0
         # J['U0', 'z'] = dU0
         # J['U0', 'Uc'] = 1.0
         # J['A0', 'z'] = dA0
         # J['A0', 'Uc'] = 1.0
 
 
-class TowerSoil(om.ExplicitComponent):
+class TowerSoil(ExplicitComponent):
     """
     Soil stiffness method from Arya, Suresh C., Michael W. O'Neill, and George Pincus.
     Design of structures and foundations for vibrating machines. Gulf Pub Co, 1979.
@@ -507,14 +397,13 @@ class TowerSoil(om.ExplicitComponent):
         self.add_output("z_k", np.zeros(npts), units="N/m")
         self.add_output("k", np.zeros((npts, 6)), units="N/m")
 
-        self.declare_partials("k", ["d0", "depth"])
 
     def compute(self, inputs, outputs):
-        G = float(inputs["G"][0])
-        nu = float(inputs["nu"][0])
-        depth = float(inputs["depth"][0])
+        G = np.scalar(inputs["G"][0])
+        nu = np.scalar(inputs["nu"][0])
+        depth = np.scalar(inputs["depth"][0])
         h = np.linspace(depth, 0.0, self.options["npts"])
-        r0 = 0.5 * float(inputs["d0"][0])
+        r0 = 0.5 * np.scalar(inputs["d0"][0])
         # vertical
         eta = 1.0 + 0.6 * (1.0 - nu) * h / r0
         k_z = 4 * G * r0 * eta / (1.0 - nu)
@@ -534,48 +423,3 @@ class TowerSoil(om.ExplicitComponent):
         outputs["z_k"] = -h
         ind = np.nonzero(inputs["k_usr"] >= 0.0)[0]
         outputs["k"][:, ind] = inputs["k_usr"][np.newaxis, ind]
-
-    def compute_partials(self, inputs, J):
-        G = inputs["G"][0]
-        nu = inputs["nu"][0]
-        h = np.linspace(inputs["depth"][0], 0.0, self.options["npts"])
-        r0 = 0.5 * inputs["d0"][0]
-
-        # vertical
-        eta = 1.0 + 0.6 * (1.0 - nu) * h / r0
-        deta_dr0 = -0.6 * (1.0 - nu) * h / r0**2
-        dkz_dr0 = 4 * G / (1.0 - nu) * (eta + r0 * deta_dr0)
-
-        deta_dh = 0.6 * (1.0 - nu) / r0
-        dkz_dh = 4 * G * r0 / (1.0 - nu) * deta_dh
-
-        # horizontal
-        eta = 1.0 + 0.55 * (2.0 - nu) * h / r0
-        deta_dr0 = -0.55 * (2.0 - nu) * h / r0**2
-        dkx_dr0 = 32.0 * (1.0 - nu) * G / (7.0 - 8.0 * nu) * (eta + r0 * deta_dr0)
-
-        deta_dh = 0.55 * (2.0 - nu) / r0
-        dkx_dh = 32.0 * (1.0 - nu) * G * r0 / (7.0 - 8.0 * nu) * deta_dh
-
-        # rocking
-        eta = 1.0 + 1.2 * (1.0 - nu) * h / r0 + 0.2 * (2.0 - nu) * (h / r0) ** 3
-        deta_dr0 = -1.2 * (1.0 - nu) * h / r0**2 - 3 * 0.2 * (2.0 - nu) * (h / r0) ** 3 / r0
-        dkthetax_dr0 = 8.0 * G / (3.0 * (1.0 - nu)) * (3 * r0**2 * eta + r0**3 * deta_dr0)
-
-        deta_dh = 1.2 * (1.0 - nu) / r0 + 3 * 0.2 * (2.0 - nu) * (1.0 / r0) ** 3 * h**2
-        dkthetax_dh = 8.0 * G * r0**3 / (3.0 * (1.0 - nu)) * deta_dh
-
-        # torsional
-        dkphi_dr0 = 16.0 * G * 3 * r0**2 / 3.0
-        dkphi_dh = 0.0
-
-        dk_dr0 = np.c_[dkx_dr0, dkthetax_dr0, dkx_dr0, dkthetax_dr0, dkz_dr0, dkphi_dr0]
-        # dk_dr0[inputs['rigid']] = 0.0
-        dk_dh = np.c_[dkx_dh, dkthetax_dh, dkx_dh, dkthetax_dh, dkz_dh, dkphi_dh]
-        # dk_dh[inputs['rigid']] = 0.0
-
-        J["k", "d0"] = 0.5 * dk_dr0
-        J["k", "depth"] = dk_dh
-        ind = np.nonzero(inputs["k_usr"] >= 0.0)[0]
-        J["k", "d0"][:, ind] = 0.0
-        J["k", "depth"][:, ind] = 0.0

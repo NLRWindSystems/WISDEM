@@ -1,4 +1,4 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 from wisdem.rotorse.rotor import RotorSE, RotorSEPerf, RotorSEProp
@@ -15,6 +15,7 @@ from wisdem.nrelcsm.nrel_csm_cost_2015 import Turbine_CostsSE_2015
 from wisdem.commonse.turbine_constraints import TurbineConstraints
 from wisdem.plant_financese.plant_finance import PlantFinance
 from wisdem.landbosse.landbosse_omdao.landbosse import LandBOSSE
+from wisdem.commonse.component import ExplicitComponent
 
 
 class WT_RNTA_Prop(om.Group):
@@ -837,7 +838,7 @@ class WT_RNTA(om.Group):
                 self.connect(name, f"inverse_design.{short_name}", src_indices=indices)
 
 
-class InverseDesign(om.ExplicitComponent):
+class InverseDesign(ExplicitComponent):
     """
     Component that takes in an arbitrary set of user-defined inputs and computes
     the root-mean-square (RMS) difference between the values in the model and

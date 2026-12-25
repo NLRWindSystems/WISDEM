@@ -1,12 +1,13 @@
 import math
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 from wisdem.commonse.akima import Akima
 from wisdem.commonse.csystem import DirectionVector
 from wisdem.commonse.utilities import cosd, sind  # , linspace_with_deriv, interp_with_deriv, hstack, vstack
 from wisdem.commonse.environment import LogWind, PowerWind, LinearWaves
+from wisdem.commonse.component import ExplicitComponent
 
 # -----------------
 #  Helper Functions
@@ -116,7 +117,7 @@ def rectangular_cylinderDrag(AR):
     cd = np.zeros_like(AR)
     dcd_dAR = np.zeros_like(AR)
     idx = AR > 0
-    cd[idx], dcd_dAR[idx], _, _ = drag_AR_spline.interp(AR)
+    cd[idx], dcd_dAR[idx], _, _ = drag_AR_spline.interp(AR[idx])
 
     return cd, dcd_dAR
 
@@ -126,7 +127,7 @@ def rectangular_cylinderDrag(AR):
 # -----------------
 
 
-class AeroHydroLoads(om.ExplicitComponent):
+class AeroHydroLoads(ExplicitComponent):
     """
     Compute summed forces due to wind and wave loads.
 
@@ -230,7 +231,7 @@ class AeroHydroLoads(om.ExplicitComponent):
 # -----------------
 
 
-class CylinderWindDrag(om.ExplicitComponent):
+class CylinderWindDrag(ExplicitComponent):
     """
     Compute drag forces on a cylindrical cylinder due to wind.
 
@@ -291,19 +292,7 @@ class CylinderWindDrag(om.ExplicitComponent):
         self.add_output("windLoads_z", np.zeros(nPoints), units="m")
         self.add_output("windLoads_beta", 0.0, units="deg")
 
-        arange = np.arange(nPoints)
-        self.declare_partials("windLoads_Px", "U", rows=arange, cols=arange)
-        self.declare_partials("windLoads_Px", "d", rows=arange, cols=arange)
 
-        self.declare_partials("windLoads_Py", "U", rows=arange, cols=arange)
-        self.declare_partials("windLoads_Py", "d", rows=arange, cols=arange)
-        self.declare_partials(["windLoads_Px", "windLoads_Py"], "cd_usr", method="fd")
-
-        self.declare_partials("windLoads_qdyn", "U", rows=arange, cols=arange)
-        self.declare_partials("windLoads_qdyn", "rho_air", method="fd")
-
-        self.declare_partials("windLoads_z", "z", rows=arange, cols=arange, val=1.0)
-        self.declare_partials("windLoads_beta", "beta_wind", val=1.0)
 
     def compute(self, inputs, outputs):
         rho = inputs["rho_air"]
@@ -338,46 +327,8 @@ class CylinderWindDrag(om.ExplicitComponent):
         outputs["windLoads_z"] = inputs["z"]
         outputs["windLoads_beta"] = beta
 
-    def compute_partials(self, inputs, J):
-        # rename
-        rho = inputs["rho_air"]
-        U = inputs["U"]
-        d = inputs["d"]
-        mu = inputs["mu_air"]
-        beta = inputs["beta_wind"]
 
-        # dynamic pressure
-        q = 0.5 * rho * U**2
-
-        # Reynolds number and drag
-        if np.any(inputs["cd_usr"] < 0.0):
-            Re = rho * U * d / mu
-            cd, dcd_dRe = cylinderDrag(Re)
-        else:
-            cd = inputs["cd_usr"]
-            Re = 1.0
-            dcd_dRe = 0.0
-
-        # derivatives
-        dq_dU = rho * U
-        const = (dq_dU * cd + q * dcd_dRe * rho * d / mu) * d
-        dPx_dU = const * cosd(beta)
-        dPy_dU = const * sind(beta)
-
-        const = (cd + dcd_dRe * Re) * q
-        dPx_dd = const * cosd(beta)
-        dPy_dd = const * sind(beta)
-
-        J["windLoads_Px", "U"] = dPx_dU
-        J["windLoads_Px", "d"] = dPx_dd
-
-        J["windLoads_Py", "U"] = dPy_dU
-        J["windLoads_Py", "d"] = dPy_dd
-
-        J["windLoads_qdyn", "U"] = dq_dU
-
-
-class RectangularCylinderWindDrag(om.ExplicitComponent):
+class RectangularCylinderWindDrag(ExplicitComponent):
     """
     Compute drag forces on a rectangular cylinder due to wind.
 
@@ -441,21 +392,7 @@ class RectangularCylinderWindDrag(om.ExplicitComponent):
         self.add_output("windLoads_z", np.zeros(nPoints), units="m")
         self.add_output("windLoads_beta", 0.0, units="deg")
 
-        arange = np.arange(nPoints)
-        self.declare_partials("windLoads_Px", "U", rows=arange, cols=arange)
-        self.declare_partials("windLoads_Px", "a", rows=arange, cols=arange)
-        self.declare_partials("windLoads_Px", "b", rows=arange, cols=arange)
 
-        self.declare_partials("windLoads_Py", "U", rows=arange, cols=arange)
-        self.declare_partials("windLoads_Py", "a", rows=arange, cols=arange)
-        self.declare_partials("windLoads_Py", "b", rows=arange, cols=arange)
-        self.declare_partials(["windLoads_Px", "windLoads_Py"], "cd_usr", method="fd")
-
-        self.declare_partials("windLoads_qdyn", "U", rows=arange, cols=arange)
-        self.declare_partials("windLoads_qdyn", "rho_air", method="fd")
-
-        self.declare_partials("windLoads_z", "z", rows=arange, cols=arange, val=1.0)
-        self.declare_partials("windLoads_beta", "beta_wind", val=1.0)
 
     def compute(self, inputs, outputs):
         rho = inputs["rho_air"]
@@ -501,71 +438,10 @@ class RectangularCylinderWindDrag(om.ExplicitComponent):
         outputs["windLoads_z"] = inputs["z"]
         outputs["windLoads_beta"] = beta
 
-    def compute_partials(self, inputs, J):
-        # rename
-        rho = inputs["rho_air"]
-        U = inputs["U"]
-        a = inputs["a"]
-        b = inputs["b"]
-        beta = inputs["beta_wind"]
-
-        # dynamic pressure
-        q = 0.5 * rho * U**2
-        dq_dU = rho * U
-        dqx_dU = dq_dU* (cosd(beta)**2)
-        dqy_dU = dq_dU* (sind(beta)**2)
-
-        # Aspect ratio and drag
-        if np.any(inputs["cd_usr"] < 0.0):
-            ARx = b/a
-            dARx_da = -1/a**2
-            dARx_db = 1/a
-            cdx, dcdx_dARx = rectangular_cylinderDrag(ARx)
-        else:
-            cdx = inputs["cd_usr"]
-            ARx = 1.0
-            dcdx_dARx = 0.0
-
-        if np.any(inputs["cdy_usr"] < 0.0):
-            ARy = a/b
-            dARy_da = 1/b
-            dARy_db = -1/b**2
-            cdy, dcdy_dARy = rectangular_cylinderDrag(ARy)
-        else:
-            cdy = inputs["cdy_usr"]
-            ARy = 1.0
-            dcdy_dARy = 0.0
-            
-        # components of distributed loads
-        # Px = qx * cdx * b
-        # Py = qy * cdy * a
-        # Pz = 0 * q
-        # derivatives
-  
-        dPx_da = q * b * (dcdx_dARx * dARx_da)
-        dPx_db = q * b * (dcdx_dARx * dARx_db)
-        dPy_da = q * b * (dcdy_dARy * dARy_da)
-        dPy_db = q * b * (dcdy_dARy * dARy_db)
-        dPx_dU = dqx_dU * cdx * b
-        dPy_dU = dqy_dU * cdy * a
-
-
-        J["windLoads_Px", "U"] = dPx_dU
-        J["windLoads_Px", "a"] = dPx_da
-        J["windLoads_Px", "b"] = dPx_db
-
-        
-
-        J["windLoads_Py", "U"] = dPy_dU
-        J["windLoads_Py", "a"] = dPy_da
-        J["windLoads_Py", "b"] = dPy_db
-
-        J["windLoads_qdyn", "U"] = dq_dU
-
 # -----------------
 
 
-class CylinderWaveDrag(om.ExplicitComponent):
+class CylinderWaveDrag(ExplicitComponent):
     """
     Compute drag forces on a cylindrical cylinder due to waves.
 
@@ -637,19 +513,8 @@ class CylinderWaveDrag(om.ExplicitComponent):
         self.add_output("waveLoads_z", np.zeros(nPoints), units="m")
         self.add_output("waveLoads_beta", 0.0, units="deg")
 
-        self.declare_partials("*", "rho_water", method="fd")
 
-        arange = np.arange(nPoints)
-        self.declare_partials(["waveLoads_Px", "waveLoads_Py"], ["U", "d", "ca_usr", "cd_usr", "beta_wave"], method="fd")
-        self.declare_partials("waveLoads_Px", "A", rows=arange, cols=arange)
 
-        self.declare_partials("waveLoads_Py", "A", rows=arange, cols=arange)
-
-        self.declare_partials("waveLoads_qdyn", "U", rows=arange, cols=arange)
-        self.declare_partials("waveLoads_pt", "U", rows=arange, cols=arange)
-        self.declare_partials("waveLoads_pt", "p", rows=arange, cols=arange, val=1.0)
-        self.declare_partials("waveLoads_z", "z", rows=arange, cols=arange, val=1.0)
-        self.declare_partials("waveLoads_beta", "beta_wave", val=1.0)
 
     def compute(self, inputs, outputs):
         # wlevel = inputs['wlevel']
@@ -726,58 +591,8 @@ class CylinderWaveDrag(om.ExplicitComponent):
         outputs["waveLoads_z"] = inputs["z"]
         outputs["waveLoads_beta"] = beta
 
-    def compute_partials(self, inputs, J):
-        # wlevel = inputs['wlevel']
-        # if wlevel > 0.0: wlevel *= -1.0
 
-        rho = inputs["rho_water"]
-        U = inputs["U"]
-        # U0 = inputs['U0']
-        d = inputs["d"]
-        # zrel= inputs['z']-wlevel
-        mu = inputs["mu_water"]
-        beta = inputs["beta_wave"]
-        # beta0 = inputs['beta0']
-
-        # dynamic pressure
-        q = 0.5 * rho * U**2
-        # q0= 0.5*rho*U0**2
-
-        # Reynolds number and drag
-        if np.any(inputs["cd_usr"] < 0.0):
-            cd = inputs["cd_usr"] * np.ones_like(d)
-            Re = 1.0
-            dcd_dRe = 0.0
-        else:
-            Re = rho * U * d / mu
-            cd, dcd_dRe = cylinderDrag(Re)
-
-        if np.any(inputs["ca_usr"] < 0.0):
-            ca = 1.0
-        else:
-            ca = inputs["ca_usr"]
-
-        # derivatives
-        dq_dU = rho * U
-        const = (dq_dU * cd + q * dcd_dRe * rho * d / mu) * d
-        dPx_dU = const * cosd(beta)
-        dPy_dU = const * sind(beta)
-
-        const = (cd + dcd_dRe * Re) * q + rho * ca * math.pi / 4.0 * 2 * d * inputs["A"]
-        dPx_dd = const * cosd(beta)
-        dPy_dd = const * sind(beta)
-
-        const = rho * ca * math.pi / 4.0 * d**2
-        dPx_dA = const * cosd(beta)
-        dPy_dA = const * sind(beta)
-
-        J["waveLoads_Px", "A"] = dPx_dA
-        J["waveLoads_Py", "A"] = dPy_dA
-        J["waveLoads_qdyn", "U"] = dq_dU
-        J["waveLoads_pt", "U"] = dq_dU
-
-
-class RectangularCylinderWaveDrag(om.ExplicitComponent):
+class RectangularCylinderWaveDrag(ExplicitComponent):
     """
     Compute drag forces on a rectangular cylinder due to waves.
 
@@ -854,19 +669,8 @@ class RectangularCylinderWaveDrag(om.ExplicitComponent):
         self.add_output("waveLoads_z", np.zeros(nPoints), units="m")
         self.add_output("waveLoads_beta", 0.0, units="deg")
 
-        self.declare_partials("*", "rho_water", method="fd")
 
-        arange = np.arange(nPoints)
-        self.declare_partials(["waveLoads_Px", "waveLoads_Py"], ["U", "a", "b", "ca_usr", "cay_usr", "cd_usr", "cdy_usr", "beta_wave"], method="fd")
-        self.declare_partials("waveLoads_Px", "A", rows=arange, cols=arange)
 
-        self.declare_partials("waveLoads_Py", "A", rows=arange, cols=arange)
-
-        self.declare_partials("waveLoads_qdyn", "U", rows=arange, cols=arange)
-        self.declare_partials("waveLoads_pt", "U", rows=arange, cols=arange)
-        self.declare_partials("waveLoads_pt", "p", rows=arange, cols=arange, val=1.0)
-        self.declare_partials("waveLoads_z", "z", rows=arange, cols=arange, val=1.0)
-        self.declare_partials("waveLoads_beta", "beta_wave", val=1.0)
 
     def compute(self, inputs, outputs):
         # wlevel = inputs['wlevel']
@@ -933,96 +737,6 @@ class RectangularCylinderWaveDrag(om.ExplicitComponent):
         outputs["waveLoads_pt"] = q + inputs["p"]
         outputs["waveLoads_z"] = inputs["z"]
         outputs["waveLoads_beta"] = beta
-
-    def compute_partials(self, inputs, J):
-        # wlevel = inputs['wlevel']
-        # if wlevel > 0.0: wlevel *= -1.0
-
-        rho = inputs["rho_water"]
-        U = inputs["U"]
-        # U0 = inputs['U0']
-        a = inputs["a"]
-        b = inputs["b"]
-        # zrel= inputs['z']-wlevel
-        mu = inputs["mu_water"]
-        beta = inputs["beta_wave"]
-        # beta0 = inputs['beta0']
-
-        # dynamic pressure
-        q = 0.5 * rho * U * np.abs(U)
-        if U > 0:
-            dq_dU = rho*U
-        else:
-            dq_dU = - rho*U
-    
-        dqx_dU = dq_dU * cosd(beta) * np.abs(cosd(beta))
-        dqy_dU = dq_dU * sind(beta) * np.abs(sind(beta))
-
-        # Aspect ratio and drag
-        if np.any(inputs["cd_usr"] < 0.0):
-            ARx = b/a
-            dARx_da = -1/a**2
-            dARx_db = 1/a
-            cdx, dcdx_dARx = rectangular_cylinderDrag(ARx)
-        else:
-            # 
-            cdx = inputs["cd_usr"]
-            ARx = 1.0
-            dcdx_dARx = 0.0
-
-        if np.any(inputs["cdy_usr"] < 0.0):
-            ARy = a/b
-            dARy_da = 1/b
-            dARy_db = -1/b**2
-            cdy, dcdy_dARy = rectangular_cylinderDrag(ARy)
-        else:
-            # 
-            cdy = inputs["cdy_usr"]
-            ARy = 1.0
-            dcdy_dARy = 0.0
-
-        if np.any(inputs["ca_usr"] < 0.0):
-        # TODO: add the correct internal calculation
-            cax = 2.0
-        else:
-            cax = inputs["ca_usr"]
-
-        if np.any(inputs["cay_usr"] < 0.0):
-        # TODO: add the correct internal calculation
-            cay = 2.0
-        else:
-            cay = inputs["cay_usr"]
-
-        # inertial and drag forces
-        # Fix = rho * inputs["cmx"] * a * b * inputs["A"] * cosd(beta)  # Morrison's equation
-        # Fiy = rho * inputs["cmy"] * a * b * inputs["A"] * sind(beta) # Morrison's equation
-        
-
-        # components of distributed loads
-        # Px = qx * cdx * b + Fix
-        # Py =  qy * cdy * b + Fiy
-        # Pz = 0.0 * q
-            
-        dFix_da = rho * cax * b * inputs["A"] * cosd(beta)
-        dFix_db = rho * cax * a * inputs["A"] * cosd(beta)
-        dFiy_da = rho * cay * b * inputs["A"] * sind(beta)
-        dFiy_db = rho * cay * a * inputs["A"] * sind(beta)
-
-        dPx_dU = dqx_dU * cdx * b
-        dPy_dU = dqy_dU * cdy * a
-
-        dPx_da = q * b * (dcdx_dARx * dARx_da) + dFix_da
-        dPx_db = q * b * (dcdx_dARx * dARx_db) + dFix_db
-        dPy_da = q * b * (dcdy_dARy * dARy_da) + dFiy_da
-        dPy_db = q * b * (dcdy_dARy * dARy_db) + dFiy_db
-
-        dPx_dA = rho * cax * a * b * cosd(beta)
-        dPy_dA = rho * cay * a * b * cosd(beta)
-
-        J["waveLoads_Px", "A"] = dPx_dA
-        J["waveLoads_Py", "A"] = dPy_dA
-        J["waveLoads_qdyn", "U"] = dq_dU
-        J["waveLoads_pt", "U"] = dq_dU
 
 # ___________________________________________#
 

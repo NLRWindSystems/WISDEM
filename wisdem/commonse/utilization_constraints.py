@@ -6,10 +6,11 @@ UtilizationSupplement.py
 Copyright (c) NREL. All rights reserved.
 """
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 from wisdem.commonse.utilities import CubicSplineSegment, nodal2sectional
+from wisdem.commonse.component import ExplicitComponent
 
 # -------------------------------------------------------------------------------
 # Name:        UtilizationSupplement.py
@@ -24,7 +25,7 @@ from wisdem.commonse.utilities import CubicSplineSegment, nodal2sectional
 # -------------------------------------------------------------------------------
 
 
-class GeometricConstraints(om.ExplicitComponent):
+class GeometricConstraints(ExplicitComponent):
     """
     Compute the minimum diameter-to-thickness ratio and taper constraints.
 
@@ -68,7 +69,6 @@ class GeometricConstraints(om.ExplicitComponent):
             self.add_output("thickness_slope", np.zeros(nPoints - 2))
 
         # Derivatives
-        self.declare_partials("*", "*", method="fd", form="central", step=1e-6)
 
     def compute(self, inputs, outputs):
         # Unpack inputs
@@ -78,7 +78,7 @@ class GeometricConstraints(om.ExplicitComponent):
 
         # Check if the input was radii instead of diameters and convert if necessary
         if not diamFlag:
-            d *= 2.0
+            d = 2.0 * d
 
         dave, _ = nodal2sectional(d)
         d_ratio = d[1:] / d[:-1]

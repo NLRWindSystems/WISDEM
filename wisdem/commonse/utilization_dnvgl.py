@@ -1,6 +1,5 @@
-import numpy as np
-from scipy.optimize import fsolve
-import warnings
+import wisdem.commonse.cnumpy as np
+from wisdem.commonse.solvers import newton
 
 
 class CylinderBuckling:
@@ -354,12 +353,14 @@ class CylinderBuckling:
         c = hoop_m**2 + (self.sigma_y * hoop_m / self.feh)**2 - self.sigma_y**2
         axial_max0 = (b + np.sqrt(b**2 - 4*a*c)) / (2*a)
         
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            fak = fsolve(self._fak_wrapper, -axial_max0, args=(bending_m, hoop_m, shear_m), xtol=1e-2, maxfev=200)
+        margin = lambda axial: self._fak_wrapper(axial, bending_m, hoop_m, shear_m)
+        fak = newton(margin, -axial_max0)
+
+        # The other stresses alone may be too large already, and then nothing is left for the axial stress
+        fak = np.where(np.real(margin(np.zeros(axial_max0.shape))) >= 0.0, 0.0, fak)
 
         # Using mean instead of min here for more stable performance in optimization
-        return np.abs(fak).mean()
+        return np.maximum(np.abs(fak).mean(), 0.01 * np.mean(self.sigma_y))
 
     def _fak_wrapper(self, axial, *data):
         bending, hoop, shear = data

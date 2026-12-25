@@ -1,4 +1,4 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 import wisdem.commonse.utilities as util
@@ -6,11 +6,12 @@ import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
 import wisdem.commonse.cylinder_member as mem
 from wisdem.commonse import NFREQ, gravity
 from wisdem.commonse.cylinder_member import get_nfull
+from wisdem.commonse.component import ExplicitComponent
 import copy
 
 RIGID = 1e30
 
-class PreDiscretization(om.ExplicitComponent):
+class PreDiscretization(ExplicitComponent):
     """
     Process some of the tower YAML inputs.
 
@@ -59,7 +60,7 @@ class PreDiscretization(om.ExplicitComponent):
 
 
 
-class TurbineMass(om.ExplicitComponent):
+class TurbineMass(ExplicitComponent):
     """
     Compute the turbine mass, center of mass, and mass moment of inertia.
 
@@ -121,7 +122,7 @@ class TurbineMass(om.ExplicitComponent):
         outputs["turbine_I_base"] = util.unassembleI(I_tower + I_rna)
         
 
-class TowerFrame(om.ExplicitComponent):
+class TowerFrame(ExplicitComponent):
     """
     Run Frame3DD on the tower
 
@@ -330,7 +331,7 @@ class TowerFrame(om.ExplicitComponent):
             rna_F = inputs["rna_F"][:, k]
             rna_M = inputs["rna_M"][:, k]
             load.changePointLoads(
-                np.array([n], dtype=np.int_),  # -1 b/c crash if added at final node
+                np.array([n], dtype=np.int_),
                 np.array([rna_F[0]]),
                 np.array([rna_F[1]]),
                 np.array([rna_F[2]]),
@@ -345,7 +346,7 @@ class TowerFrame(om.ExplicitComponent):
             # trapezoidally distributed loads
             EL = np.arange(1, n)
             xx1 = xy1 = xz1 = np.zeros(n - 1)
-            xx2 = xy2 = xz2 = 0.99 * L  # subtract small number b.c. of precision
+            xx2 = xy2 = xz2 = L
             wx1 = Px[:-1]
             wx2 = Px[1:]
             wy1 = Py[:-1]
@@ -367,7 +368,7 @@ class TowerFrame(om.ExplicitComponent):
         m_add = total_lumped_mass
         cg_add = np.zeros([3, n])
         if total_lumped_mass[-1] > 0:
-            cg_add[:,n-1] = inputs["rna_cg"]/total_lumped_mass[-1]
+            cg_add[:, n - 1] = inputs["rna_cg"] * inputs["rna_mass"] / total_lumped_mass[-1]
         I_add = np.zeros([6,n])
         I_add[:,n-1] = inputs["rna_I"]
         add_gravity = False
@@ -400,7 +401,7 @@ class TowerFrame(om.ExplicitComponent):
         # Get all mode shapes in batch
         NFREQ2 = int(NFREQ / 2)
         freq_x, freq_y, freq_z, mshapes_x, mshapes_y, mshapes_z = util.get_xyz_mode_shapes(
-            xyz[:, 2], modal.freq, modal.xdsp, modal.ydsp, modal.zdsp, modal.xmpf, modal.ympf, modal.zmpf,
+            xyz[:, 2], modal.freq, modal.xdsp, modal.ydsp, modal.zdsp, modal.xmpf, modal.ympf, modal.zmpf, energy=modal.energy, zrot=modal.zrot,
         )
         outputs["fore_aft_freqs"] = freq_x[:NFREQ2]
         outputs["side_side_freqs"] = freq_y[:NFREQ2]
@@ -544,7 +545,7 @@ class TowerSEProp(om.Group):
         self.connect("tower_section_height", "distribute_lumped_mass.section_height")
 
 
-class RefineLumpedMass(om.ExplicitComponent):
+class RefineLumpedMass(ExplicitComponent):
     """
     This is to refine the lumped mass considering the refinement
 
@@ -583,7 +584,7 @@ class RefineLumpedMass(om.ExplicitComponent):
         
         outputs["lumped_mass"] = lumped_mass_refined
 
-class DistributeLumpedMass(om.ExplicitComponent):
+class DistributeLumpedMass(ExplicitComponent):
     """
     This is to distribute the lumped mass to mass density
 

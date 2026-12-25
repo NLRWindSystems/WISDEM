@@ -1,12 +1,13 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 import wisdem.commonse.utilities as util
 from wisdem.commonse import eps, gravity
 from wisdem.commonse.cylinder_member import NULL, MEMMAX
+from wisdem.commonse.component import ExplicitComponent
 
 
-class FloatingConstraints(om.ExplicitComponent):
+class FloatingConstraints(ExplicitComponent):
     def initialize(self):
         self.options.declare("modeling_options")
 
@@ -54,10 +55,10 @@ class FloatingConstraints(om.ExplicitComponent):
         n_member = opt["floating"]["members"]["n_members"]
 
         # Unpack inputs
-        Hsig = float(inputs["Hsig_wave"][0])
-        fairlead = np.abs(float(inputs["fairlead"][0]))
-        R_fairlead = float(inputs["fairlead_radius"][0])
-        max_heel = float(inputs["survival_heel"][0])
+        Hsig = np.scalar(inputs["Hsig_wave"][0])
+        fairlead = np.abs(np.scalar(inputs["fairlead"][0]))
+        R_fairlead = np.scalar(inputs["fairlead_radius"][0])
+        max_heel = np.scalar(inputs["survival_heel"][0])
         cg = inputs["system_center_of_mass"]
         gamma = 1.1
 
@@ -142,7 +143,7 @@ class FloatingConstraints(om.ExplicitComponent):
         outputs["constr_mooring_heel"] = M_heel_restore - F_turb[0] * trans2cg - M_turb[1]
 
 
-class RigidModes(om.ExplicitComponent):
+class RigidModes(ExplicitComponent):
     def setup(self):
         self.add_input("platform_Awater", 0.0, units="m**2")
         self.add_input("platform_added_mass", np.zeros(6), units="kg")
@@ -171,15 +172,15 @@ class RigidModes(om.ExplicitComponent):
         nDOF = 6
 
         # Unpack variables
-        rhoWater = float(inputs["rho_water"][0])
-        m_system = float(inputs["system_mass"][0])
+        rhoWater = np.scalar(inputs["rho_water"][0])
+        m_system = np.scalar(inputs["system_mass"][0])
         I_system = inputs["system_I"]
-        z_cg = float(inputs["system_center_of_mass"][-1])
+        z_cg = np.scalar(inputs["system_center_of_mass"][-1])
         A_mat = inputs["platform_added_mass"]
-        V_system = float(inputs["platform_displacement"][0])
-        h_metacentric_roll = float(inputs["metacentric_height_roll"][0])
-        h_metacentric_pitch = float(inputs["metacentric_height_pitch"][0])
-        Awater = float(inputs["platform_Awater"][0])
+        V_system = np.scalar(inputs["platform_displacement"][0])
+        h_metacentric_roll = np.scalar(inputs["metacentric_height_roll"][0])
+        h_metacentric_pitch = np.scalar(inputs["metacentric_height_pitch"][0])
+        Awater = np.scalar(inputs["platform_Awater"][0])
         K_moor = np.diag(inputs["mooring_stiffness"])
 
         # Compute elements on mass matrix diagonal

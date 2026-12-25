@@ -1,8 +1,9 @@
 # --------------------------------------------
 import openmdao.api as om
-import numpy as np
+import wisdem.commonse.cnumpy as np
+from wisdem.commonse.component import ExplicitComponent
 
-class Converter(om.ExplicitComponent):
+class Converter(ExplicitComponent):
     """
     Power electronics converter design and analysis component.
     
@@ -379,7 +380,7 @@ class Converter(om.ExplicitComponent):
         # Select ESR based on nearest power rating
         dc_esr_mohm = self.DEFAULT_DC_ESR
         keys = sorted(dc_esr_mohm.keys())
-        nearest_key = min(keys, key=lambda k: abs(k - P_MW))
+        nearest_key = min(keys, key=lambda k: np.abs(k - P_MW))
         R_dc_ohm = dc_esr_mohm[nearest_key] * 1e-3
         
         P_dc_cap_kW = (I_dc_cap_A ** 2) * R_dc_ohm / 1000.0

@@ -1,8 +1,7 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 
 from wisdem.commonse.constants import eps
 from wisdem.commonse.utilities import smooth_max, smooth_min, cubic_spline_eval
-from scipy.optimize import fsolve
 
 
 def hoopStressEurocode(d, t, L_reinforced, hoop):
@@ -112,9 +111,9 @@ def shellBucklingEurocode(d, t, sigma_z, sigma_t, tau_zt, L_reinforced, E, sigma
 
         # TODO: the following is non-smooth, although in general its probably OK
         # change to magnitudes and add safety factor
-        sigma_z_shell = gamma_f * abs(sigma_z_shell)
-        sigma_t_shell = gamma_f * abs(sigma_t_shell)
-        tau_zt_shell = gamma_f * abs(tau_zt_shell)
+        sigma_z_shell = gamma_f * np.abs(sigma_z_shell)
+        sigma_t_shell = gamma_f * np.abs(sigma_t_shell)
+        tau_zt_shell = gamma_f * np.abs(tau_zt_shell)
 
         EU_utilization[i] = _shellBucklingOneSection(
             h, r1, r2, t[i], gamma_b, sigma_z_shell, sigma_t_shell, tau_zt_shell, E[i], sigma_y[i]
@@ -517,8 +516,7 @@ class memberBuckling:
         # Reference: https://help.scia.net/19.1/en/pvt/steelcodechecktb/en/torsional_flexural_buckling.htm
         self.i02 = self.ix**2+self.iy**2+self.x0**2+self.y0**2
         self.NcrT = 1.0/self.i02*(self.G*self.I_T+np.pi**2*self.E*self.Iw/(self.k*self.l)**2)
-        fak = fsolve(self.NcrTF_eqn, self.NcrT, xtol=1e-4, maxfev=50)
-        self.NcrTF = fak
+        self.NcrTF = self.NcrT  # the root of NcrTF_eqn, because the shear center is at the centroid (x0 = y0 = 0)
 
         # I_T is the St Venent torsinal constant
         # For rectangular thin-walled with uniform thickness I_T = 2*t**2*(a-t)**2*(b-t)**2/(a*t+b*t-2*t**2)

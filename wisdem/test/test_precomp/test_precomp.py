@@ -117,7 +117,9 @@ class TestPreCompProperties(unittest.TestCase):
                                                      mat_idxW,
                                                      )
 
-                        npt.assert_almost_equal(results_fort, results_py, decimal=5)
+                        # stiffnesses (N, N*m, N*m^2) up to rounding errors, then lengths, masses and angles
+                        npt.assert_allclose(results_py[:10], results_fort[:10], rtol=1e-9, atol=1e-3)
+                        npt.assert_allclose(results_py[10:], results_fort[10:], rtol=1e-9, atol=1e-7)
 
     def test_match_anba(self):
 

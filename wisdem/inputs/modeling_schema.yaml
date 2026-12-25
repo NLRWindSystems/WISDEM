@@ -601,7 +601,7 @@ properties:
                         properties:
                             shear:
                                 type: boolean
-                                default: False
+                                default: True
                                 description: Inclusion of shear area for symmetric sections
                             geom:
                                 type: boolean

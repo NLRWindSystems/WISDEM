@@ -1,4 +1,4 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 import wisdem.commonse.utilities as util
@@ -6,11 +6,12 @@ import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
 import wisdem.commonse.cylinder_member as mem
 from wisdem.commonse import NFREQ, gravity
 from wisdem.commonse.environment import TowerSoil
+from wisdem.commonse.component import ExplicitComponent
 
 RIGID = 1e30
 NPTS_SOIL = 10
 
-class PreDiscretization(om.ExplicitComponent):
+class PreDiscretization(ExplicitComponent):
     """
     Process some of the tower YAML inputs.
 
@@ -80,7 +81,7 @@ class PreDiscretization(om.ExplicitComponent):
         outputs["constr_diam_consistency"] = inputs["tower_base_diameter"] / inputs["monopile_top_diameter"]
 
 
-class MonopileMass(om.ExplicitComponent):
+class MonopileMass(ExplicitComponent):
     """
     Compute the tower and monopile masses, raw cost, and CG properties.
 
@@ -178,7 +179,7 @@ class MonopileMass(om.ExplicitComponent):
         outputs["monopile_I_base"] = util.unassembleI(I_mono)
 
 
-class MonopileFrame(om.ExplicitComponent):
+class MonopileFrame(ExplicitComponent):
     """
     Run Frame3DD on the tower
 
@@ -414,7 +415,7 @@ class MonopileFrame(om.ExplicitComponent):
             if self.options["soil_springs"]:
                 z_soil = inputs["z_soil"]
                 k_soil = inputs["k_soil"]
-                depth = float(inputs["water_depth"][0])
+                depth = np.scalar(inputs["water_depth"][0])
                 z_pile = z[z <= (z[0] + 1e-1 + np.abs(z_soil[0]))]
                 if z_pile.size != nref + 1:
                     print(z)
@@ -539,7 +540,7 @@ class MonopileFrame(om.ExplicitComponent):
                 rna_F = inputs["rna_F"][:, k]
                 rna_M = inputs["rna_M"][:, k]
                 load.changePointLoads(
-                    np.array([n-1], dtype=np.int_),  # -1 b/c same reason as above
+                    np.array([n], dtype=np.int_),
                     np.array([rna_F[0]]).flatten(),
                     np.array([rna_F[1]]).flatten(),
                     np.array([rna_F[2]]).flatten(),
@@ -557,7 +558,7 @@ class MonopileFrame(om.ExplicitComponent):
                 turb_F = inputs["turbine_F"][:, k]
                 turb_M = inputs["turbine_M"][:, k]
                 load.changePointLoads(
-                    np.array([n-1], dtype=np.int_),  # -1 b/c same reason as above
+                    np.array([n], dtype=np.int_),
                     np.array([turb_F[0]]).flatten(),
                     np.array([turb_F[1]]).flatten(),
                     np.array([turb_F[2]]).flatten(),
@@ -572,7 +573,7 @@ class MonopileFrame(om.ExplicitComponent):
             # trapezoidally distributed loads
             EL = element
             xx1 = xy1 = xz1 = np.zeros(EL.shape)
-            xx2 = xy2 = xz2 = 0.99 * L  # subtract small number b.c. of precision
+            xx2 = xy2 = xz2 = L
             wx1 = Px[:-1]
             wx2 = Px[1:]
             wy1 = Py[:-1]
@@ -587,29 +588,28 @@ class MonopileFrame(om.ExplicitComponent):
         # ------ add extra mass ------------
         # Prepare transition piece, and gravity foundation (if any applicable) for "extra node mass"
         # Turbine mass added for modal analysis only- gravity loads accounted for in point force
-        m_trans = float(inputs["transition_piece_mass"][0])
+        m_trans = np.scalar(inputs["transition_piece_mass"][0])
         I_trans = inputs["transition_piece_I"].flatten()
 
-        m_grav = float(inputs["gravity_foundation_mass"][0])
+        m_grav = np.scalar(inputs["gravity_foundation_mass"][0])
         I_grav = inputs["gravity_foundation_I"].flatten()
 
-        m_turb = float(inputs["turbine_mass"][0])
+        m_turb = np.scalar(inputs["turbine_mass"][0])
         cg_turb = inputs["turbine_cg"].flatten()
         I_turb = inputs["turbine_I"].flatten()
 
-        m_rna = float(inputs["rna_mass"][0])
+        m_rna = np.scalar(inputs["rna_mass"][0])
         cg_rna = inputs["rna_cg"].flatten()
         I_rna = inputs["rna_I"].flatten()
 
-        # Note, need len()-1 because Frame3DD crashes if mass add at end
         if tower_flag:
-            midx = np.array([n-1, n_mono, 1], dtype=np.int_)
+            midx = np.array([n, n_mono, 1], dtype=np.int_)
             m_add = np.r_[m_rna, m_trans, m_grav]
             mI = np.c_[I_rna, I_trans, I_grav]
             mrho = np.c_[cg_rna, np.zeros(3), np.zeros(3)]
             add_gravity = [False, True, True]
         else:
-            midx = np.array([n_mono - 1, n_mono - 2, 1], dtype=np.int_)
+            midx = np.array([n_mono, n_mono, 1], dtype=np.int_)
             m_add = np.r_[m_turb, m_trans, m_grav]
             mI = np.c_[I_turb, I_trans, I_grav]
             mrho = np.c_[cg_turb, np.zeros(3), np.zeros(3)]
@@ -651,7 +651,7 @@ class MonopileFrame(om.ExplicitComponent):
             modal.zdsp,
             modal.xmpf,
             modal.ympf,
-            modal.zmpf,
+            modal.zmpf, energy=modal.energy, zrot=modal.zrot,
             idx0=nref,
             base_slope0=(not self.options["soil_springs"]),
         )
@@ -682,8 +682,15 @@ class MonopileFrame(om.ExplicitComponent):
 
         # Record total forces and moments
         ibase = 2 * int(kidx.max())
-        outputs["mudline_F"] = -np.c_[-forces.Vz[:, ibase], forces.Vy[:, ibase], forces.Nx[:, ibase]].T
-        outputs["mudline_M"] = -np.c_[-forces.Mzz[:, ibase], forces.Myy[:, ibase], forces.Txx[:, ibase]].T
+        # Element forces follow the bent pile (axes turned by the mean rotation of the two nodes); bring them to fixed axes
+        i1, i2 = ibase // 2, ibase // 2 + 1
+        d = displacements
+        for k in range(nLC):
+            turn = 0.5 * np.array([r[k, i1] + r[k, i2] for r in (d.dxrot, d.dyrot, d.dzrot)])
+            F = np.array([-forces.Vz[k, ibase], forces.Vy[k, ibase], forces.Nx[k, ibase]])
+            M = np.array([-forces.Mzz[k, ibase], forces.Myy[k, ibase], forces.Txx[k, ibase]])
+            outputs["mudline_F"][:, k] = -util.rotate_by_vector(F, turn)
+            outputs["mudline_M"][:, k] = -util.rotate_by_vector(M, turn)
 
         Fz = np.zeros((len(forces.Nx[0, 1::2]), nLC))
         Vx = np.zeros(Fz.shape)

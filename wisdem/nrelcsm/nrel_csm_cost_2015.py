@@ -2,13 +2,14 @@
 Copyright (c) NREL. All rights reserved.
 """
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
+from wisdem.commonse.component import ExplicitComponent
 import openmdao.api as om
 
 
 ###### Rotor
 # -------------------------------------------------------------------------------
-class BladeCost2015(om.ExplicitComponent):
+class BladeCost2015(ExplicitComponent):
     """
     Compute blade cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $14.6 USD/kg.
@@ -50,7 +51,7 @@ class BladeCost2015(om.ExplicitComponent):
 
 
 # -----------------------------------------------------------------------------------------------
-class HubCost2015(om.ExplicitComponent):
+class HubCost2015(ExplicitComponent):
     """
     Compute hub cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $3.9 USD/kg.
@@ -85,7 +86,7 @@ class HubCost2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class PitchSystemCost2015(om.ExplicitComponent):
+class PitchSystemCost2015(ExplicitComponent):
     """
     Compute pitch system cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was NOT updated in 2015 and remains the same as original CSM, $22.1 USD/kg.
@@ -120,7 +121,7 @@ class PitchSystemCost2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class SpinnerCost2015(om.ExplicitComponent):
+class SpinnerCost2015(ExplicitComponent):
     """
     Compute spinner cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $11.1 USD/kg.
@@ -155,7 +156,7 @@ class SpinnerCost2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class HubSystemCostAdder2015(om.ExplicitComponent):
+class HubSystemCostAdder2015(ExplicitComponent):
     """
     Aggregates the hub, pitch system, and spinner costs into a single component
     that is transported to the project site and could therefore incur additional
@@ -240,7 +241,7 @@ class HubSystemCostAdder2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class RotorCostAdder2015(om.ExplicitComponent):
+class RotorCostAdder2015(ExplicitComponent):
     """
     Sum of individual component costs to get overall rotor cost.
     No additional transport and assembly multipliers are included because it is
@@ -294,7 +295,7 @@ class RotorCostAdder2015(om.ExplicitComponent):
 
 ###### Nacelle
 # -------------------------------------------------
-class LowSpeedShaftCost2015(om.ExplicitComponent):
+class LowSpeedShaftCost2015(ExplicitComponent):
     """
     Compute low speed shaft cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $11.9 USD/kg.
@@ -327,7 +328,7 @@ class LowSpeedShaftCost2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class BearingCost2015(om.ExplicitComponent):
+class BearingCost2015(ExplicitComponent):
     """
     Compute (single) main bearing cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $4.5 USD/kg.
@@ -361,7 +362,7 @@ class BearingCost2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class GearboxCost2015(om.ExplicitComponent):
+class GearboxCost2015(ExplicitComponent):
     """
     Compute gearbox cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $12.9 USD/kg.
@@ -396,7 +397,7 @@ class GearboxCost2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class BrakeCost2020(om.ExplicitComponent):
+class BrakeCost2020(ExplicitComponent):
     """
     Compute brake cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2020 to be $3.6254 USD/kg.
@@ -430,7 +431,7 @@ class BrakeCost2020(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class HighSpeedShaftCost2015(om.ExplicitComponent):
+class HighSpeedShaftCost2015(ExplicitComponent):
     """
     Compute high speed shaft cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $6.8 USD/kg.
@@ -464,7 +465,7 @@ class HighSpeedShaftCost2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class GeneratorCost2015(om.ExplicitComponent):
+class GeneratorCost2015(ExplicitComponent):
     """
     Compute generator cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $12.4 USD/kg.
@@ -505,7 +506,7 @@ class GeneratorCost2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class BedplateCost2015(om.ExplicitComponent):
+class BedplateCost2015(ExplicitComponent):
     """
     Compute bedplate cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $2.9 USD/kg.
@@ -539,7 +540,7 @@ class BedplateCost2015(om.ExplicitComponent):
 
 
 # ---------------------------------------------------------------------------------
-class YawSystemCost2015(om.ExplicitComponent):
+class YawSystemCost2015(ExplicitComponent):
     """
     Compute yaw system cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was NOT updated in 2015 and remains the same as original CSM, $8.3 USD/kg.
@@ -573,7 +574,7 @@ class YawSystemCost2015(om.ExplicitComponent):
 
 
 # ---------------------------------------------------------------------------------
-class ConverterCost2015(om.ExplicitComponent):
+class ConverterCost2015(ExplicitComponent):
     """
     Compute converter cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $18.8 USD/kg.
@@ -612,7 +613,7 @@ class ConverterCost2015(om.ExplicitComponent):
 
 
 # ---------------------------------------------------------------------------------
-class HydraulicCoolingCost2015(om.ExplicitComponent):
+class HydraulicCoolingCost2015(ExplicitComponent):
     """
     Compute hydraulic cooling cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was NOT updated in 2015 and remains the same as original CSM, $124.0 USD/kg.
@@ -647,7 +648,7 @@ class HydraulicCoolingCost2015(om.ExplicitComponent):
 
 
 # ---------------------------------------------------------------------------------
-class NacelleCoverCost2015(om.ExplicitComponent):
+class NacelleCoverCost2015(ExplicitComponent):
     """
     Compute nacelle cover cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was NOT updated in 2015 and remains the same as original CSM, $5.7 USD/kg.
@@ -681,7 +682,7 @@ class NacelleCoverCost2015(om.ExplicitComponent):
 
 
 # ---------------------------------------------------------------------------------
-class ElecConnecCost2015(om.ExplicitComponent):
+class ElecConnecCost2015(ExplicitComponent):
     """
     Compute electrical connection cost in the form of :math:`cost = k*rating`.
     Value of :math:`k` was NOT updated in 2015 and remains the same as original CSM, $41.85 USD/kg.
@@ -715,7 +716,7 @@ class ElecConnecCost2015(om.ExplicitComponent):
 
 
 # ---------------------------------------------------------------------------------
-class ControlsCost2015(om.ExplicitComponent):
+class ControlsCost2015(ExplicitComponent):
     """
     Compute controls cost in the form of :math:`cost = k*rating`.
     Value of :math:`k` was NOT updated in 2015 and remains the same as original CSM, $21.15 USD/kg.
@@ -749,7 +750,7 @@ class ControlsCost2015(om.ExplicitComponent):
 
 
 # ---------------------------------------------------------------------------------
-class PlatformsMainframeCost2015(om.ExplicitComponent):
+class PlatformsMainframeCost2015(ExplicitComponent):
     """
     Compute platforms cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was NOT updated in 2015 and remains the same as original CSM, $17.1 USD/kg.
@@ -808,7 +809,7 @@ class PlatformsMainframeCost2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class TransformerCost2015(om.ExplicitComponent):
+class TransformerCost2015(ExplicitComponent):
     """
     Compute transformer cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $18.8 USD/kg.
@@ -842,7 +843,7 @@ class TransformerCost2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class NacelleSystemCostAdder2015(om.ExplicitComponent):
+class NacelleSystemCostAdder2015(ExplicitComponent):
     """
     Aggregates the nacelle system costs into a single component
     that is transported to the project site and could therefore incur additional
@@ -1051,7 +1052,7 @@ class NacelleSystemCostAdder2015(om.ExplicitComponent):
 
 ###### Tower
 # -------------------------------------------------------------------------------
-class TowerCost2015(om.ExplicitComponent):
+class TowerCost2015(ExplicitComponent):
     """
     Compute tower cost in the form of :math:`cost = k*mass`.
     Value of :math:`k` was updated in 2015 to be $2.9 USD/kg.
@@ -1098,7 +1099,7 @@ class TowerCost2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class TowerCostAdder2015(om.ExplicitComponent):
+class TowerCostAdder2015(ExplicitComponent):
     """
     The tower is not aggregated with any other component, but for consistency
     there are allowances for additional costs incurred from transportation and
@@ -1156,7 +1157,7 @@ class TowerCostAdder2015(om.ExplicitComponent):
 
 
 # -------------------------------------------------------------------------------
-class TurbineCostAdder2015(om.ExplicitComponent):
+class TurbineCostAdder2015(ExplicitComponent):
     """
     Aggregates the turbine system costs into a single value with allowances for
     additional costs incurred from transportation and assembly complexity.  Costs
@@ -1247,7 +1248,7 @@ class TurbineCostAdder2015(om.ExplicitComponent):
         outputs["turbine_cost_kW"] = outputs["turbine_cost"] / inputs["machine_rating"]
 
 
-class Outputs2Screen(om.ExplicitComponent):
+class Outputs2Screen(om.ExplicitComponent):  # no outputs, so no derivatives
     """
     Print cost outputs to the terminal
 

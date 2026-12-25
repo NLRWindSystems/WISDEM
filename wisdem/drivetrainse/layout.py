@@ -1,12 +1,12 @@
 #!/usr/bin/env python
 # encoding: utf-8
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
-from scipy.special import ellipeinc
 
 import wisdem.commonse.utilities as util
 from wisdem.commonse.cross_sections import IBeam
+from wisdem.commonse.component import ExplicitComponent
 
 
 def rod_prop(s, Di, ti, rho):
@@ -43,7 +43,7 @@ def rod_prop(s, Di, ti, rho):
     return m, cm, m * I, D, t
 
 
-class Layout(om.ExplicitComponent):
+class Layout(ExplicitComponent):
     """
     Calculate lengths, heights, and diameters of key drivetrain components in a
     direct drive system (valid for upwind or downwind).
@@ -253,25 +253,25 @@ class DirectLayout(Layout):
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         # Unpack inputs
-        L_12 = float(inputs["L_12"][0])
-        L_h1 = float(inputs["L_h1"][0])
-        L_generator = float(inputs["L_generator"][0])
-        L_overhang = float(inputs["overhang"][0])
-        H_drive = float(inputs["drive_height"][0])
-        tilt = float(np.deg2rad(inputs["tilt"][0]))
-        D_access = float(inputs["access_diameter"][0])
+        L_12 = np.scalar(inputs["L_12"][0])
+        L_h1 = np.scalar(inputs["L_h1"][0])
+        L_generator = np.scalar(inputs["L_generator"][0])
+        L_overhang = np.scalar(inputs["overhang"][0])
+        H_drive = np.scalar(inputs["drive_height"][0])
+        tilt = np.scalar(np.deg2rad(inputs["tilt"][0]))
+        D_access = np.scalar(inputs["access_diameter"][0])
         D_nose = inputs["nose_diameter"]
         D_lss = inputs["lss_diameter"]
-        D_top = float(inputs["D_top"][0])
-        D_hub = float(inputs["hub_diameter"][0])
+        D_top = np.scalar(inputs["D_top"][0])
+        D_hub = np.scalar(inputs["hub_diameter"][0])
         t_nose = inputs["nose_wall_thickness"]
         t_lss = inputs["lss_wall_thickness"]
         t_bed = inputs["bedplate_wall_thickness"]
         upwind = discrete_inputs["upwind"]
-        lss_rho = float(inputs["lss_rho"][0])
-        bedplate_rho = float(inputs["bedplate_rho"][0])
-        bedplate_mass_user = float(inputs["bedplate_mass_user"][0])
-        lss_mass_user = float(inputs["lss_mass_user"][0])
+        lss_rho = np.scalar(inputs["lss_rho"][0])
+        bedplate_rho = np.scalar(inputs["bedplate_rho"][0])
+        bedplate_mass_user = np.scalar(inputs["bedplate_mass_user"][0])
+        lss_mass_user = np.scalar(inputs["lss_mass_user"][0])
 
         # ------- Discretization ----------------
         L_grs = 0.5 * L_h1
@@ -356,13 +356,12 @@ class DirectLayout(Layout):
         # This finds the central angle (rad2) given the parametric angle (rad)
         rad2 = np.arctan2(z_c/H_bedplate, dw * x_c/L_bedplate)
 
-        # arc length from eccentricity of the centroidal ellipse using incomplete elliptic integral of the second kind
-        if L_bedplate >= H_bedplate:
-            ecc = np.sqrt(1 - (H_bedplate / L_bedplate) ** 2)
-            arc = L_bedplate * np.diff(ellipeinc(rad2, ecc))
-        else:
-            ecc = np.sqrt(1 - (L_bedplate / H_bedplate) ** 2)
-            arc = H_bedplate * np.diff(ellipeinc(rad2, ecc))
+        # arc length of the segments of the centroidal ellipse, by Gauss-Legendre integration over the parametric angle
+        points, weights = np.polynomial.legendre.leggauss(8)
+        half = 0.5 * np.diff(rad2)[:, np.newaxis]
+        angle = 0.5 * (rad2[1:] + rad2[:-1])[:, np.newaxis] + half * points
+        speed = np.sqrt((L_bedplate * np.sin(angle)) ** 2 + (H_bedplate * np.cos(angle)) ** 2)
+        arc = np.sum(half * weights * speed, axis=1)
 
         # Mass and MoI properties
         x_c_sec = util.nodal2sectional(x_c)[0]
@@ -514,35 +513,35 @@ class GearedLayout(Layout):
         upwind = discrete_inputs["upwind"]
         Cup = -1.0 if upwind else 1.0
 
-        L_12 = float(inputs["L_12"][0])
-        L_h1 = float(inputs["L_h1"][0])
-        L_hss = float(inputs["L_hss"][0])
-        L_gearbox = float(inputs["L_gearbox"][0])
-        L_generator = float(inputs["L_generator"][0])
-        L_overhang = float(inputs["overhang"][0])
-        H_drive = float(inputs["drive_height"][0])
+        L_12 = np.scalar(inputs["L_12"][0])
+        L_h1 = np.scalar(inputs["L_h1"][0])
+        L_hss = np.scalar(inputs["L_hss"][0])
+        L_gearbox = np.scalar(inputs["L_gearbox"][0])
+        L_generator = np.scalar(inputs["L_generator"][0])
+        L_overhang = np.scalar(inputs["overhang"][0])
+        H_drive = np.scalar(inputs["drive_height"][0])
 
-        tilt = float(np.deg2rad(inputs["tilt"][0]))
+        tilt = np.scalar(np.deg2rad(inputs["tilt"][0]))
 
         D_lss = inputs["lss_diameter"]
         t_lss = inputs["lss_wall_thickness"]
         D_hss = inputs["hss_diameter"]
         t_hss = inputs["hss_wall_thickness"]
-        lss_mass_user = float(inputs["lss_mass_user"][0])
-        hss_mass_user = float(inputs["hss_mass_user"][0])
+        lss_mass_user = np.scalar(inputs["lss_mass_user"][0])
+        hss_mass_user = np.scalar(inputs["hss_mass_user"][0])
 
-        D_top = float(inputs["D_top"][0])
-        D_hub = float(inputs["hub_diameter"][0])
+        D_top = np.scalar(inputs["D_top"][0])
+        D_hub = np.scalar(inputs["hub_diameter"][0])
 
-        bed_w_flange = float(inputs["bedplate_flange_width"][0])
-        bed_t_flange = float(inputs["bedplate_flange_thickness"][0])
-        # bed_h_web    = float(inputs['bedplate_web_height'][0])
-        bed_t_web = float(inputs["bedplate_web_thickness"][0])
+        bed_w_flange = np.scalar(inputs["bedplate_flange_width"][0])
+        bed_t_flange = np.scalar(inputs["bedplate_flange_thickness"][0])
+        # bed_h_web    = np.scalar(inputs['bedplate_web_height'][0])
+        bed_t_web = np.scalar(inputs["bedplate_web_thickness"][0])
 
-        lss_rho = float(inputs["lss_rho"][0])
-        hss_rho = float(inputs["hss_rho"][0])
-        bedplate_rho = float(inputs["bedplate_rho"][0])
-        bedplate_mass_user = float(inputs["bedplate_mass_user"][0])
+        lss_rho = np.scalar(inputs["lss_rho"][0])
+        hss_rho = np.scalar(inputs["hss_rho"][0])
+        bedplate_rho = np.scalar(inputs["bedplate_rho"][0])
+        bedplate_mass_user = np.scalar(inputs["bedplate_mass_user"][0])
 
         # ------- Discretization ----------------
         # Length of lss and drivetrain length

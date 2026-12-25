@@ -1,13 +1,14 @@
 import sys
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 import wisdem.commonse.utilities as util
+from wisdem.commonse.component import ExplicitComponent
 import logging
 logger = logging.getLogger("wisdem/weis")
 
-class FindMaxTorque(om.ExplicitComponent):
+class FindMaxTorque(ExplicitComponent):
     """
     Compute the maximum torque from an emergency stop at rated speed in a specified amount of time.
 
@@ -35,11 +36,11 @@ class FindMaxTorque(om.ExplicitComponent):
         self.add_output("max_torque", val=0.0, units="N*m")
 
     def compute(self, inputs, outputs):
-        omega = float(inputs["rated_rpm"][0]) * np.pi / 30.0
-        outputs["max_torque"] = float(inputs["blades_I"][0]) * omega / float(inputs["stop_time"][0])
+        omega = np.scalar(inputs["rated_rpm"][0]) * np.pi / 30.0
+        outputs["max_torque"] = np.scalar(inputs["blades_I"][0]) * omega / np.scalar(inputs["stop_time"][0])
 
 
-class HubShell(om.ExplicitComponent):
+class HubShell(ExplicitComponent):
     """
     Size the wind turbine rotor hub, modeled as a spherical shell
 
@@ -148,7 +149,7 @@ class HubShell(om.ExplicitComponent):
         main_flange_mass = main_flange_vol * inputs["rho"]
 
         # Sum masses flange and hub
-        hub_mass_user = float(inputs["hub_shell_mass_user"][0])
+        hub_mass_user = np.scalar(inputs["hub_shell_mass_user"][0])
         hub_mass = main_flange_mass + sph_hub_mass if hub_mass_user == 0.0 else hub_mass_user
 
         # Compute cost
@@ -169,7 +170,7 @@ class HubShell(om.ExplicitComponent):
         outputs["constr_hub_diameter"] = dsgn_hub_diam - min_hub_diam  # Should be > 0
 
 
-class Spinner(om.ExplicitComponent):
+class Spinner(ExplicitComponent):
     """
     Size the wind turbine rotor hub spinner, modeled as a spherical shell that wraps the hub
 
@@ -340,7 +341,7 @@ class Spinner(om.ExplicitComponent):
         bracket_mass = bracket_volume * inputs["metal_rho"]
         bracket_mass_total = bracket_mass * (discrete_inputs["n_front_brackets"] + discrete_inputs["n_rear_brackets"])
 
-        mass_user = float(inputs["spinner_mass_user"][0])
+        mass_user = np.scalar(inputs["spinner_mass_user"][0])
         mass = spin_shell_mass + bracket_mass_total if mass_user == 0.0 else mass_user
 
         # Compute outputs and assign them to openmdao outputs
@@ -355,7 +356,7 @@ class Spinner(om.ExplicitComponent):
         ]  # Spherical shell
 
 
-class PitchSystem(om.ExplicitComponent):
+class PitchSystem(ExplicitComponent):
     """
     Semi-empirical model to size the pitch system of the wind turbine rotor.
 
@@ -411,7 +412,7 @@ class PitchSystem(om.ExplicitComponent):
             0.22 * inputs["blade_mass"] * discrete_inputs["n_blades"]
             + 12.6 * np.abs(inputs["BRFM"]) * inputs["rho"] / inputs["Xy"]
         )
-        mass_user = float(inputs["pitch_system_mass_user"][0])
+        mass_user = np.scalar(inputs["pitch_system_mass_user"][0])
         mass = mass if mass_user == 0.0 else mass_user
 
         r_hub = 0.5 * inputs["hub_diameter"]
@@ -424,13 +425,13 @@ class PitchSystem(om.ExplicitComponent):
         if self.options["verbosity"]:
             sys.stderr.write(
                 "PitchSystem IN : blade mass {:.1f} kg rbmy {:.1f} Nm\n".format(
-                    float(inputs["blade_mass"][0]), float(inputs["BRFM"][0])
+                    np.scalar(inputs["blade_mass"][0]), np.scalar(inputs["BRFM"][0])
                 )
             )
-            sys.stderr.write("PitchSystem OUT: mass {:.1f} kg\n".format(float(mass)))
+            sys.stderr.write("PitchSystem OUT: mass {:.1f} kg\n".format(np.scalar(mass)))
 
 
-class Hub_Adder(om.ExplicitComponent):
+class Hub_Adder(ExplicitComponent):
     """
     Aggregates components for total hub system mass, center of mass, and mass moment of inertia
 
@@ -498,12 +499,12 @@ class Hub_Adder(om.ExplicitComponent):
 
     def compute(self, inputs, outputs):
         # Unpack inputs
-        m_pitch = float(inputs["pitch_mass"][0])
-        m_hub = float(inputs["hub_mass"][0])
-        m_spin = float(inputs["spinner_mass"][0])
-        m_user = float(inputs["hub_system_mass_user"][0])
-        cm_hub = float(inputs["hub_cm"][0])
-        cm_spin = float(inputs["spinner_cm"][0])
+        m_pitch = np.scalar(inputs["pitch_mass"][0])
+        m_hub = np.scalar(inputs["hub_mass"][0])
+        m_spin = np.scalar(inputs["spinner_mass"][0])
+        m_user = np.scalar(inputs["hub_system_mass_user"][0])
+        cm_hub = np.scalar(inputs["hub_cm"][0])
+        cm_spin = np.scalar(inputs["spinner_cm"][0])
         cm_user = inputs["hub_system_cm_user"]
         I_user = inputs["hub_system_cm_user"]
 

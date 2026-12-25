@@ -1,4 +1,4 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 import wisdem.drivetrainse.layout as lay
@@ -8,8 +8,9 @@ from wisdem.drivetrainse.hub import Hub_System
 from wisdem.drivetrainse.gearbox import Gearbox
 from wisdem.drivetrainse.generator import Generator
 from wisdem.drivetrainse.converter import Converter
+from wisdem.commonse.component import ExplicitComponent
 
-class DriveMaterials(om.ExplicitComponent):
+class DriveMaterials(ExplicitComponent):
     """
     This component sifts through the material database and sets the material property data structures needed in this module
     """

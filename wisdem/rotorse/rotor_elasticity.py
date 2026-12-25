@@ -1,12 +1,13 @@
 import copy
 
-import numpy as np
-from openmdao.api import Group, ExplicitComponent
-from scipy.interpolate import PchipInterpolator
+import wisdem.commonse.cnumpy as np
+from openmdao.api import Group
+from wisdem.commonse.cnumpy import PchipInterpolator
 
 from wisdem.precomp import PreComp, Profile, CompositeSection, Orthotropic2DMaterial
 from wisdem.commonse.utilities import arc_length
 from wisdem.precomp.precomp_to_beamdyn import pc2bd_K, pc2bd_I, TransformCrossSectionMatrix
+from wisdem.commonse.component import ExplicitComponent
 import logging
 logger = logging.getLogger("wisdem/weis")
 
@@ -329,7 +330,7 @@ class RunPreComp(ExplicitComponent):
             ]
 
             # region end points
-            dp = sorted(list(set(start_nd_arc + end_nd_arc)))
+            dp = list(np.unique(np.array(start_nd_arc + end_nd_arc)))
 
             # initialize
             n_plies = []
@@ -397,7 +398,8 @@ class RunPreComp(ExplicitComponent):
             mat_idx = []
 
             if len(web_idx) > 0:
-                dp = np.mean((np.abs(web_start_nd_arc), np.abs(web_start_nd_arc)), axis=0).tolist()
+                dp = np.mean((np.abs(web_start_nd_arc), np.abs(web_start_nd_arc)), axis=0)
+                dp = list(dp)
 
                 dp_all = [
                     [start_nd_arci, end_nd_arci]
@@ -426,7 +428,7 @@ class RunPreComp(ExplicitComponent):
                 theta.append(upperCSi.theta[-1])
                 mat_idx.append(upperCSi.mat_idx[-1])
 
-            dp_out = sorted(list(set(dp)))
+            dp_out = list(np.unique(np.array(dp)))
 
             sec = CompositeSection(dp_out, n_plies, thk, theta, mat_idx, materials)
             return sec
@@ -471,7 +473,7 @@ class RunPreComp(ExplicitComponent):
 
             ## Profiles
             # rotate
-            profile_i = inputs["coord_xy_interp"][i, :, :]
+            profile_i = inputs["coord_xy_interp"][i, :, :].copy()
             profile_i_rot = profile_i
 
             # normalize
@@ -550,7 +552,7 @@ class RunPreComp(ExplicitComponent):
                             ss_idx.append(idx_sec)
                             if inputs["layer_start_nd"][idx_sec, i] < loc_LE:
                                 # ss_start_nd_arc.append(sec['start_nd_arc']['values'][i])
-                                ss_end_nd_arc_temp = float(spline_arc2xnd(inputs["layer_start_nd"][idx_sec, i]))
+                                ss_end_nd_arc_temp = np.scalar(spline_arc2xnd(inputs["layer_start_nd"][idx_sec, i]))
                                 if ss_end_nd_arc_temp > 1:
                                     logger.debug(
                                         "Error in the definition of material "
@@ -586,7 +588,7 @@ class RunPreComp(ExplicitComponent):
                                 ss_end_nd_arc.append(1.0)
                             # ss_end_nd_arc.append(min(sec['end_nd_arc']['values'][i], loc_LE)/loc_LE)
                             if inputs["layer_end_nd"][idx_sec, i] < loc_LE:
-                                ss_start_nd_arc.append(float(spline_arc2xnd(inputs["layer_end_nd"][idx_sec, i])))
+                                ss_start_nd_arc.append(np.scalar(spline_arc2xnd(inputs["layer_end_nd"][idx_sec, i])))
                             else:
                                 ss_start_nd_arc.append(0.0)
 
@@ -599,10 +601,10 @@ class RunPreComp(ExplicitComponent):
                                 inputs["layer_start_nd"][idx_sec, i] > loc_LE
                                 and inputs["layer_end_nd"][idx_sec, i] < loc_LE
                             ):
-                                # ps_start_nd_arc.append(float(remap2grid(profile_i_arc, profile_i_rot[:,0], sec['start_nd_arc']['values'][i])))
+                                # ps_start_nd_arc.append(np.scalar(remap2grid(profile_i_arc, profile_i_rot[:,0], sec['start_nd_arc']['values'][i])))
                                 ps_end_nd_arc.append(1.0)
                             else:
-                                ps_end_nd_arc_temp = float(spline_arc2xnd(inputs["layer_end_nd"][idx_sec, i]))
+                                ps_end_nd_arc_temp = np.scalar(spline_arc2xnd(inputs["layer_end_nd"][idx_sec, i]))
                                 if (
                                     np.isclose(ps_end_nd_arc_temp, profile_i_rot[-1, 0], atol=1.0e-2)
                                     and profile_i_rot[-1, 0] != 1.0
@@ -614,7 +616,7 @@ class RunPreComp(ExplicitComponent):
                             if inputs["layer_start_nd"][idx_sec, i] < loc_LE:
                                 ps_start_nd_arc.append(0.0)
                             else:
-                                ps_start_nd_arc.append(float(spline_arc2xnd(inputs["layer_start_nd"][idx_sec, i])))
+                                ps_start_nd_arc.append(np.scalar(spline_arc2xnd(inputs["layer_start_nd"][idx_sec, i])))
                 else:
                     target_idx = - discrete_inputs["build_layer"][idx_sec] - 1
 
@@ -624,15 +626,15 @@ class RunPreComp(ExplicitComponent):
                         web_start_nd = inputs["web_start_nd"][int(target_idx), i]
                         web_end_nd = inputs["web_end_nd"][int(target_idx), i]
 
-                        start_nd_arc = float(spline_arc2xnd(web_start_nd))
-                        end_nd_arc = float(spline_arc2xnd(web_end_nd))
+                        start_nd_arc = np.scalar(spline_arc2xnd(web_start_nd))
+                        end_nd_arc = np.scalar(spline_arc2xnd(web_end_nd))
 
                         web_start_nd_arc.append(start_nd_arc)
                         web_end_nd_arc.append(end_nd_arc)
 
                         # Compute height the webs along span
-                        id_start = np.argmin(abs(profile_i_arc - web_start_nd))
-                        id_end = np.argmin(abs(profile_i_arc - web_end_nd))
+                        id_start = np.argmin(np.abs(profile_i_arc - web_start_nd))
+                        id_end = np.argmin(np.abs(profile_i_arc - web_end_nd))
                         web_height = np.sqrt((profile_i[id_start, 0] - profile_i[id_end, 0])**2 +
                                              (profile_i[id_start, 1] - profile_i[id_end, 1])**2) * (
                                              chord[i])
@@ -771,7 +773,7 @@ class RunPreComp(ExplicitComponent):
         rhoA_joint = copy.copy(rhoA)
         if inputs["joint_mass"] > 0.0:
             s = (inputs["r"] - inputs["r"][0]) / (inputs["r"][-1] - inputs["r"][0])
-            id_station = np.argmin(abs(inputs["joint_position"] - s))
+            id_station = np.argmin(np.abs(inputs["joint_position"] - s))
             span = np.average(
                 [
                     inputs["r"][id_station] - inputs["r"][id_station - 1],

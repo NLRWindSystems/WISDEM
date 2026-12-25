@@ -1,15 +1,16 @@
 import os
 import logging
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
-from scipy.optimize import brentq
 
 from wisdem.commonse.utilities import arc_length
 from wisdem.glue_code.gc_LoadInputs import WindTurbineOntologyPython
 from wisdem.glue_code.gc_WT_DataStruc import Blade, Materials, ComputeHighLevelBladeProperties
 from wisdem.glue_code.gc_WT_InitModel import assign_blade_values, assign_airfoil_values, assign_material_values
 from wisdem.glue_code.gc_PoseOptimization import PoseOptimization
+from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.solvers import brentq
 
 logger = logging.getLogger("wisdem/weis")
 
@@ -341,7 +342,7 @@ class blade_labor_ct(object):
         self.root_parameters_lp["area"] = (
             self.root_parameters_lp["half_circum"] * self.root_parameters_lp["length"]
         )  # Root PF area [m2]
-        self.root_parameters_lp["fabric2lay"] = round(blade_specs["n_plies_root_lp"] / 2)  # Number of root plies [-]
+        self.root_parameters_lp["fabric2lay"] = np.round(blade_specs["n_plies_root_lp"] / 2)  # Number of root plies [-]
         self.root_parameters_lp["ply_volume"] = blade_specs["volume_root_preform_lp"]  # Ply volume [m3]
         # Root preform high pressure side
         self.root_parameters_hp = {}
@@ -352,7 +353,7 @@ class blade_labor_ct(object):
         self.root_parameters_hp["root_D"] = self.root_parameters_lp["root_D"]  # Root PF diameter [m]
         self.root_parameters_hp["half_circum"] = self.root_parameters_lp["half_circum"]  # 1/2 root circumference [m]
         self.root_parameters_hp["area"] = self.root_parameters_lp["area"]  # Root PF area [m2]
-        self.root_parameters_hp["fabric2lay"] = round(blade_specs["n_plies_root_hp"] / 2)  # Number of root plies [-]
+        self.root_parameters_hp["fabric2lay"] = np.round(blade_specs["n_plies_root_hp"] / 2)  # Number of root plies [-]
         self.root_parameters_hp["ply_volume"] = blade_specs["volume_root_preform_hp"]  # Ply volume [m3]
         # Shear webs
         self.n_webs = blade_specs["n_webs"]
@@ -616,7 +617,7 @@ class blade_labor_ct(object):
             return ct - (gating_time_target - 1.0e-4 - skin_mold_gating_ct[8 + self.n_webs]) * 0.7
 
         try:
-            team_size = brentq(lambda x: min_ct_lp_skin(x, gating_time_target), 0.01, 100.0, xtol=1e-4, disp=False)
+            team_size = brentq(lambda x: min_ct_lp_skin(x, gating_time_target), 0.01, 100.0)
         except:
             team_size = 100.0
             logger.debug(
@@ -646,7 +647,7 @@ class blade_labor_ct(object):
             return ct - (gating_time_target - 1.0e-4 - skin_mold_gating_ct[8 + self.n_webs]) * 0.7
 
         try:
-            team_size = brentq(lambda x: min_ct_hp_skin(x, gating_time_target), 0.01, 100.0, xtol=1e-4)
+            team_size = brentq(lambda x: min_ct_hp_skin(x, gating_time_target), 0.01, 100.0)
         except:
             team_size = 100.0
             logger.debug(
@@ -681,7 +682,7 @@ class blade_labor_ct(object):
             )
 
         try:
-            team_size = brentq(lambda x: min_ct_assembly(x, gating_time_target), 0.01, 100.0, xtol=1e-4)
+            team_size = brentq(lambda x: min_ct_assembly(x, gating_time_target), 0.01, 100.0)
         except:
             team_size = 100.0
             logger.debug(
@@ -2746,7 +2747,7 @@ def compute_direct_labor_cost(self, labor_hours, operation, cum_rejr, verbosity)
         print("Activity: " + operation)
         print(
             "per blade: {:8.2f} $ \t \t --- \t \t per year: {:8.2f} $".format(
-                float(cost_per_blade), float(cost_per_year)
+                np.scalar(cost_per_blade), np.scalar(cost_per_year)
             )
         )
 
@@ -2761,7 +2762,7 @@ def compute_utility_cost(self, ct, power_consumpt, operation, cum_rejr, verbosit
         print("Activity: " + operation)
         print(
             "per blade: {:8.2f} $ \t \t --- \t \t per year: {:8.2f} $".format(
-                float(cost_per_blade), float(cost_per_year)
+                np.scalar(cost_per_blade), np.scalar(cost_per_year)
             )
         )
 
@@ -2777,7 +2778,7 @@ def compute_cost_annuity(self, operation, investment, life, verbosity):
         print("Activity: " + operation)
         print(
             "per blade: {:8.2f} $ \t \t --- \t \t per year: {:8.2f} $ \t \t --- \t \t annuity: {:8.2f} $".format(
-                float(cost_per_blade), float(cost_per_year), float(annuity)
+                np.scalar(cost_per_blade), np.scalar(cost_per_year), np.scalar(annuity)
             )
         )
 
@@ -2792,14 +2793,14 @@ def compute_maintenance_cost(self, operation, investment_eq, investment_to, inve
         print("Activity: " + operation)
         print(
             "per blade: {:8.2f} $ \t \t --- \t \t per year: {:8.2f} $".format(
-                float(cost_per_blade), float(cost_per_year)
+                np.scalar(cost_per_blade), np.scalar(cost_per_year)
             )
         )
 
     return cost_per_blade, cost_per_year
 
 
-class BladeSplit(om.ExplicitComponent):
+class BladeSplit(ExplicitComponent):
     def initialize(self):
         self.options.declare("mod_options")
         self.options.declare("opt_options")
@@ -2957,7 +2958,7 @@ class BladeSplit(om.ExplicitComponent):
         outputs["layer_end_nd_outer"] = inputs["layer_end_nd"][:, self.id_joint_position :]
 
 
-class TotalBladeCosts(om.ExplicitComponent):
+class TotalBladeCosts(ExplicitComponent):
     def initialize(self):
         self.options.declare("modeling_options")
 
@@ -2996,7 +2997,7 @@ class TotalBladeCosts(om.ExplicitComponent):
 
 
 # OpenMDAO component to execute the blade cost model
-class BladeCost(om.ExplicitComponent):
+class BladeCost(ExplicitComponent):
     def initialize(self):
         self.options.declare("mod_options")
         self.options.declare("opt_options")
@@ -3327,7 +3328,7 @@ class BladeCost(om.ExplicitComponent):
         rho_mat = inputs["rho"]
         waste = inputs["waste"]
         build_layer = discrete_inputs["build_layer"]
-        ply_t = inputs["ply_t"]
+        ply_t = inputs["ply_t"].copy()
         # When ply thickness is not defined or set to 0, set to high number to avoid inf laminate thickness later on
         ply_t[ply_t == 0] = 1.0e6
         roll_mass = inputs["roll_mass"]
@@ -3371,8 +3372,8 @@ class BladeCost(om.ExplicitComponent):
 
             # Compute height the webs along span
             for j in range(self.n_webs):
-                id_start = np.argmin(abs(xy_arc_nd_i - web_start_nd[j, i]))
-                id_end = np.argmin(abs(xy_arc_nd_i - web_end_nd[j, i]))
+                id_start = np.argmin(np.abs(xy_arc_nd_i - web_start_nd[j, i]))
+                id_end = np.argmin(np.abs(xy_arc_nd_i - web_end_nd[j, i]))
                 web_height[j, i] = np.sqrt((xy_coord_i[id_start, 0] - xy_coord_i[id_end, 0])**2 +
                                              (xy_coord_i[id_start, 1] - xy_coord_i[id_end, 1])**2) * (
                                              chord[i])
@@ -3707,7 +3708,7 @@ class BladeCost(om.ExplicitComponent):
         n_bolts = np.pi * chord[0] / t_bolt_spacing
         bolts_cost = n_bolts * t_bolt_unit_cost
         nuts_cost = n_bolts * barrel_nut_unit_cost
-        mid_span_station = np.argmin(abs(s - 0.5))
+        mid_span_station = np.argmin(np.abs(s - 0.5))
         # LPS_mass = LPS_unit_mass * (blade_length + chord[mid_span_station])
         LPS_cost = LPS_unit_cost * (blade_length + chord[mid_span_station])
         # tot_metallic_mass = LPS_mass + n_bolts * (t_bolt_unit_mass + barrel_nut_unit_mass)

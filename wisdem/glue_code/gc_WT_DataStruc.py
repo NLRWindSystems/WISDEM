@@ -1,15 +1,16 @@
 import copy
 import logging
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 from moorpy.helpers import getLineProps
-from scipy.interpolate import PchipInterpolator
+from wisdem.commonse.cnumpy import PchipInterpolator
 
 from wisdem.ccblade.Polar import Polar
 from wisdem.commonse.utilities import arc_length, arc_length_deriv
 from wisdem.rotorse.parametrize_rotor import ComputeReynolds, ParametrizeBladeAero, ParametrizeBladeStruct
 from wisdem.rotorse.geometry_tools.geometry import remap2grid, trailing_edge_smoothing
+from wisdem.commonse.component import ExplicitComponent
 
 logger = logging.getLogger("wisdem/weis")
 
@@ -854,7 +855,7 @@ class Blade_Outer_Shape(om.Group):
         )
 
 
-class Blade_Interp_Airfoils(om.ExplicitComponent):
+class Blade_Interp_Airfoils(ExplicitComponent):
     # Openmdao component to interpolate airfoil coordinates and airfoil polars along the span of the blade for a predefined set of airfoils coming from component Airfoils.
     def initialize(self):
         self.options.declare("rotorse_options")
@@ -995,7 +996,7 @@ class Blade_Interp_Airfoils(om.ExplicitComponent):
         outputs["cm_interp"] = cm_interp
 
 
-class Compute_Coord_XY_Dim(om.ExplicitComponent):
+class Compute_Coord_XY_Dim(ExplicitComponent):
     def initialize(self):
         self.options.declare("rotorse_options")
 
@@ -1081,7 +1082,7 @@ class Compute_Coord_XY_Dim(om.ExplicitComponent):
             outputs["projected_area"] = np.trapz(projected_chord, inputs["ref_axis"][:, 2])
 
 
-class Blade_Lofted_Shape(om.ExplicitComponent):
+class Blade_Lofted_Shape(ExplicitComponent):
     # Openmdao component to generate the x, y, z coordinates of the points describing the blade outer shape.
     def initialize(self):
         self.options.declare("rotorse_options")
@@ -1240,7 +1241,7 @@ class Blade_Structure(om.Group):
             promotes=["*"],
         )
 
-class Place_Webs_Caps(om.ExplicitComponent):
+class Place_Webs_Caps(ExplicitComponent):
     def initialize(self):
         self.options.declare("rotorse_options")
 
@@ -1368,33 +1369,30 @@ class Place_Webs_Caps(om.ExplicitComponent):
             x_tmax_interp[mask_below] = x_tmax[0] + slope * (inputs["s"][mask_below] - s_ref[0])
             x_tmax_interp[mask_above] = x_tmax[1] + slope * (inputs["s"][mask_above] - s_ref[1])
 
-            # Start placement logic
-            webs_do_not_fit = True
+            # Distance between the webs, with constant slope extrapolation
             le_coord = inputs["coord_xy_dim"][:, :, 0].min(axis=1)
             te_coord = inputs["coord_xy_dim"][:, :, 0].max(axis=1)
-            # Compute distance between the webs
-            distance_webs = np.abs([inputs["web_offset"][1, id[0]] - inputs["web_offset"][0, id[0]], inputs["web_offset"][1, id[1]] - inputs["web_offset"][0, id[1]]])
-            while webs_do_not_fit:
-                slope = (distance_webs[1] - distance_webs[0]) / (s_ref[1] - s_ref[0])
-                distance_webs_interp = np.interp(inputs["s"], s_ref, distance_webs)
-                
-                # Apply constant slope extrapolation
-                distance_webs_interp[mask_below] = distance_webs[0] + slope * (inputs["s"][mask_below] - s_ref[0])
-                distance_webs_interp[mask_above] = distance_webs[1] + slope * (inputs["s"][mask_above] - s_ref[1])
+            distance_webs = np.abs(inputs["web_offset"][1, id] - inputs["web_offset"][0, id])
+            slope = (distance_webs[1] - distance_webs[0]) / (s_ref[1] - s_ref[0])
+            distance_webs_interp = np.interp(inputs["s"], s_ref, distance_webs)
+            distance_webs_interp[mask_below] = distance_webs[0] + slope * (inputs["s"][mask_below] - s_ref[0])
+            distance_webs_interp[mask_above] = distance_webs[1] + slope * (inputs["s"][mask_above] - s_ref[1])
 
-                for j in range(self.n_webs):
-                    if discrete_inputs["build_web"][j]:
-                        outputs["web_offset_adjusted"][j, :] = x_tmax_interp - distance_webs_interp / 2 + j * distance_webs_interp / (self.n_webs - 1)
+            # The webs must fit within the blade profile with a 5% chord margin from the leading and trailing edge.
+            # If they do not, the distance between them is reduced by the same factor along the blade until they fit.
+            margin = 0.05 * (te_coord - le_coord)
+            room = np.minimum(x_tmax_interp - le_coord, te_coord - x_tmax_interp) - margin
+            need = 0.5 * np.maximum(distance_webs_interp, 1e-6)
+            factor = np.minimum(1.0, np.min(room / need))
+            if factor < 0.1:
+                logger.debug("The webs do not fit within the blade profile, even with a small distance between them. Please adjust the input parameters.")
+                factor = np.maximum(factor, 0.1)
+            distance_webs_interp = factor * distance_webs_interp
 
-                # Check the webs fit within the blade profile with a 5% chord margin from the leading and trailing edge. If not, reduce the distance between the webs and repeat until they fit.
-                if all(all(outputs["web_offset_adjusted"][j, :] > le_coord + 0.05*chord) for j in range(self.n_webs)) and all(all(outputs["web_offset_adjusted"][j, :] < te_coord - 0.05*chord) for j in range(self.n_webs)):
-                    webs_do_not_fit = False
-                if webs_do_not_fit:
-                    distance_webs *= 0.9
-                if any(distance_webs) < 0.:
-                    logger.debug("The distance between the webs has been reduced to less than 0 and it still does not fit within the blade profile. Please adjust the input parameters.")
-                    webs_do_not_fit = False
-            
+            for j in range(self.n_webs):
+                if discrete_inputs["build_web"][j]:
+                    outputs["web_offset_adjusted"][j, :] = x_tmax_interp - distance_webs_interp / 2 + j * distance_webs_interp / (self.n_webs - 1)
+
             outputs["layer_width_adjusted"] = inputs["layer_width"]
             for j in range(self.n_layers):
                 if discrete_inputs["build_layer"][j] in [1, 2]: # from offset and rotation
@@ -1421,7 +1419,7 @@ class Place_Webs_Caps(om.ExplicitComponent):
             outputs["layer_offset_adjusted"] = inputs["layer_offset"]
             outputs["layer_width_adjusted"] = inputs["layer_width"]
 
-class Compute_Blade_Structure(om.ExplicitComponent):
+class Compute_Blade_Structure(ExplicitComponent):
     def initialize(self):
         self.options.declare("rotorse_options")
 
@@ -1543,8 +1541,8 @@ class Compute_Blade_Structure(om.ExplicitComponent):
                 rotation_matrix = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
                 xy_coord_rotated = xy_coord_i @ rotation_matrix.T
                 web_offset = inputs["web_offset_adjusted"][j, i]
-                idx_web_ss = np.argmin(abs(xy_coord_rotated[:idx_le, 0] - web_offset))
-                idx_web_ps = np.argmin(abs(xy_coord_rotated[idx_le:, 0] - web_offset)) + idx_le
+                idx_web_ss = np.argmin(np.abs(xy_coord_rotated[:idx_le, 0] - web_offset))
+                idx_web_ps = np.argmin(np.abs(xy_coord_rotated[idx_le:, 0] - web_offset)) + idx_le
                 xy_arc_i = arc_length(xy_coord_i)
                 web_start_nd[j, i] = xy_arc_i[idx_web_ss] / xy_arc_i[-1]
                 web_end_nd[j, i] = xy_arc_i[idx_web_ps] / xy_arc_i[-1]
@@ -1581,9 +1579,9 @@ class Compute_Blade_Structure(om.ExplicitComponent):
                     xy_coord_rotated = xy_coord_i @ rotation_matrix.T
                     layer_offset = inputs["layer_offset_adjusted"][j, i]
                     if discrete_inputs["build_layer"][j] == 1:  # suction side
-                        idx_layer = np.argmin(abs(xy_coord_rotated[:idx_le, 0] - layer_offset))
+                        idx_layer = np.argmin(np.abs(xy_coord_rotated[:idx_le, 0] - layer_offset))
                     else:  # pressure side
-                        idx_layer = np.argmin(abs(xy_coord_rotated[idx_le:, 0] - layer_offset)) + idx_le
+                        idx_layer = np.argmin(np.abs(xy_coord_rotated[idx_le:, 0] - layer_offset)) + idx_le
                     xy_arc_i = arc_length(xy_coord_i)
                     arc_L_i = xy_arc_i[-1]
                     width_i = inputs["layer_width_adjusted"][j, i]
@@ -1957,7 +1955,7 @@ class Generator(om.Group):
                 ivc.add_output("S_Nmax", val=-0.2)
 
 
-class Compute_Grid(om.ExplicitComponent):
+class Compute_Grid(ExplicitComponent):
     """
     Compute the non-dimensional grid for a tower or monopile.
 
@@ -1999,10 +1997,6 @@ class Compute_Grid(om.ExplicitComponent):
         )
 
         # Declare all partial derivatives.
-        self.declare_partials("height", "ref_axis")
-        self.declare_partials("length", "ref_axis")
-        self.declare_partials("s", "ref_axis")
-        self.declare_partials("foundation_height", "ref_axis")
 
     def compute(self, inputs, outputs):
         # Compute tower height and tower length (a straight tower will be high as long)
@@ -2013,24 +2007,6 @@ class Compute_Grid(om.ExplicitComponent):
 
         if myarc[-1] > 0.0:
             outputs["s"] = myarc / myarc[-1]
-
-    def compute_partials(self, inputs, partials):
-        n_height = self.options["n_height"]
-        partials["height", "ref_axis"] = np.zeros((1, n_height * 3))
-        partials["height", "ref_axis"][0, -1] = 1.0
-        partials["height", "ref_axis"][0, 2] = -1.0
-        partials["foundation_height", "ref_axis"] = np.zeros((1, n_height * 3))
-        partials["foundation_height", "ref_axis"][0, 2] = 1.0
-        arc_distances, d_arc_distances_d_points = arc_length_deriv(inputs["ref_axis"])
-
-        # The length is based on only the final point in the arc,
-        # but that final point has sensitivity to all ref_axis points
-        partials["length", "ref_axis"] = d_arc_distances_d_points[-1, :]
-
-        # Do quotient rule to get the non-dimensional grid derivatives
-        low_d_high = arc_distances[-1] * d_arc_distances_d_points
-        high_d_low = np.outer(arc_distances, d_arc_distances_d_points[-1, :])
-        partials["s", "ref_axis"] = (low_d_high - high_d_low) / arc_distances[-1] ** 2
 
 
 class Monopile(om.Group):
@@ -2311,7 +2287,7 @@ class Floating(om.Group):
 
 
 # Component that links certain nodes together in a specific dimension for optimization
-class NodeDVs(om.ExplicitComponent):
+class NodeDVs(ExplicitComponent):
     def initialize(self):
         self.options.declare("options")
 
@@ -2328,7 +2304,7 @@ class NodeDVs(om.ExplicitComponent):
     def compute(self, inputs, outputs):
         opt = self.options["options"]
 
-        xyz = inputs["location_in"]
+        xyz = inputs["location_in"].copy()
         for i, linked_node_dict in enumerate(opt["design_variable_data"]):
             idx = linked_node_dict["indices"]
             dim = linked_node_dict["dimension"]
@@ -2339,7 +2315,7 @@ class NodeDVs(om.ExplicitComponent):
 
 # Component that interpolates the diameter/thickness nodes to all of the other points needed in the member discretization
 # TODO: This can be cleaned by generalizing the variables, set variables as options and loop all required variables to interpolate
-class MemberGrid(om.ExplicitComponent):
+class MemberGrid(ExplicitComponent):
     def initialize(self):
         self.options.declare("n_layers")
         self.options.declare("n_height")
@@ -2412,7 +2388,7 @@ class MemberGrid(om.ExplicitComponent):
             outputs["layer_thickness"][k, :] = PchipInterpolator(s_in, inputs["layer_thickness_in"][k, :])(s_grid)
 
 
-class AggregateJoints(om.ExplicitComponent):
+class AggregateJoints(ExplicitComponent):
     def initialize(self):
         self.options.declare("floating_init_options")
 
@@ -2452,7 +2428,7 @@ class AggregateJoints(om.ExplicitComponent):
         NULL = -9999.0
 
         # Unpack inputs
-        locations = inputs["location"]
+        locations = inputs["location"].copy()
         joints_xyz = NULL * np.ones(outputs["joints_xyz"].shape)
 
         # Handle relative joints
@@ -2518,7 +2494,7 @@ class AggregateJoints(om.ExplicitComponent):
                     joints_xyz[count, :] = joint1xyz + s_axial * dxyz
 
                     Ra = PchipInterpolator(s, Rk)(s_axial)
-                    node_r[count] = max(node_r[count], Ra)
+                    node_r[count] = np.maximum(node_r[count], Ra)
                     intersects[count] += 1
 
                     count += 1
@@ -2542,8 +2518,8 @@ class AggregateJoints(om.ExplicitComponent):
             # no_intersect flag should be used.  no_intersect should be used for modeling heave plates
             if not floating_init_options["members"]["no_intersect"][k]:
                 Rk = 0.5 * inputs[f"member{k}_{iname}:outer_diameter"]
-                node_r[joint1id] = max(node_r[joint1id], Rk[0])
-                node_r[joint2id] = max(node_r[joint2id], Rk[-1])
+                node_r[joint1id] = np.maximum(node_r[joint1id], Rk[0])
+                node_r[joint2id] = np.maximum(node_r[joint2id], Rk[-1])
                 intersects[joint1id] += 1
                 intersects[joint2id] += 1
 
@@ -2609,7 +2585,7 @@ class Mooring(om.Group):
         self.add_subsystem("moorjoint", MooringJoints(options=self.options["options"]), promotes=["*"])
 
 
-class MooringProperties(om.ExplicitComponent):
+class MooringProperties(ExplicitComponent):
     def initialize(self):
         self.options.declare("mooring_init_options")
 
@@ -2679,7 +2655,7 @@ class MooringProperties(om.ExplicitComponent):
                 outputs["line_tangential_drag"][i_line] = line_props["CdAx"]
 
 
-class MooringJoints(om.ExplicitComponent):
+class MooringJoints(ExplicitComponent):
     def initialize(self):
         self.options.declare("options")
 
@@ -2706,7 +2682,7 @@ class MooringJoints(om.ExplicitComponent):
         n_nodes = mooring_init_options["n_nodes"]
 
         node_joints = discrete_inputs["nodes_joint_name"]
-        node_loc = inputs["nodes_location"]
+        node_loc = inputs["nodes_location"].copy()
         joints_loc = inputs["joints_xyz"]
         idx_map = self.options["options"]["floating"]["joints"]["name2idx"]
 
@@ -2742,7 +2718,7 @@ class MooringJoints(om.ExplicitComponent):
         outputs["anchor_radius"] = np.sqrt(np.sum(node_anch[:, :2] ** 2, axis=1))
 
 
-class ComputeMaterialsProperties(om.ExplicitComponent):
+class ComputeMaterialsProperties(ExplicitComponent):
     # Openmdao component with the wind turbine materials coming from the input yaml file. The inputs and outputs are arrays where each entry represents a material
 
     def initialize(self):
@@ -2831,7 +2807,7 @@ class ComputeMaterialsProperties(om.ExplicitComponent):
                 # Formula to estimate the fiber volume fraction fvf from the laminate and the fiber densities
                 fvf[i] = (inputs["rho"][i] - density_resin) / (inputs["rho_fiber"][i] - density_resin)
                 if inputs["fvf_from_yaml"][i] > 0.0:
-                    if abs(fvf[i] - inputs["fvf_from_yaml"][i]) > 1e-3:
+                    if np.abs(fvf[i] - inputs["fvf_from_yaml"][i]) > 1e-3:
                         raise ValueError(
                             "Error: the fvf of composite "
                             + discrete_inputs["name"][i]
@@ -2853,7 +2829,7 @@ class ComputeMaterialsProperties(om.ExplicitComponent):
                     / (density_resin + ((inputs["rho_fiber"][i] - density_resin) * outputs["fvf"][i]))
                 )
                 if inputs["fwf_from_yaml"][i] > 0.0:
-                    if abs(fwf[i] - inputs["fwf_from_yaml"][i]) > 1e-3:
+                    if np.abs(fwf[i] - inputs["fwf_from_yaml"][i]) > 1e-3:
                         raise ValueError(
                             "Error: the fwf of composite "
                             + discrete_inputs["name"][i]
@@ -2871,7 +2847,7 @@ class ComputeMaterialsProperties(om.ExplicitComponent):
                 # Formula to estimate the plyt thickness ply_t of a laminate from the aerial density, the laminate density and the fiber weight fraction
                 ply_t[i] = inputs["rho_area_dry"][i] / inputs["rho"][i] / outputs["fwf"][i]
                 if inputs["ply_t_from_yaml"][i] > 0.0:
-                    if abs(ply_t[i] - inputs["ply_t_from_yaml"][i]) > 1.0e-4:
+                    if np.abs(ply_t[i] - inputs["ply_t_from_yaml"][i]) > 1.0e-4:
                         raise ValueError(
                             "Error: the ply_t of composite "
                             + discrete_inputs["name"][i]
@@ -3015,7 +2991,7 @@ class Materials(om.Group):
         )
 
 
-class ComputeHighLevelBladeProperties(om.ExplicitComponent):
+class ComputeHighLevelBladeProperties(ExplicitComponent):
     # Openmdao component that computes rotor quantities, such as the rotor coordinate of the blade stations
     def initialize(self):
         self.options.declare("rotorse_options")
@@ -3133,7 +3109,7 @@ class ComputeHighLevelBladeProperties(om.ExplicitComponent):
         outputs["rotor_solidity"] = outputs["blade_solidity"] * discrete_inputs["n_blades"]
 
 
-class ComputeHighLevelTowerProperties(om.ExplicitComponent):
+class ComputeHighLevelTowerProperties(ExplicitComponent):
     # Openmdao component that computes tower quantities, such as the hub height, and the blade-tower clearance
     def initialize(self):
         self.options.declare("modeling_options")
@@ -3201,7 +3177,7 @@ class ComputeHighLevelTowerProperties(om.ExplicitComponent):
             )
 
 
-class Airfoil3DCorrection(om.ExplicitComponent):
+class Airfoil3DCorrection(ExplicitComponent):
     def initialize(self):
         self.options.declare("rotorse_options")
 

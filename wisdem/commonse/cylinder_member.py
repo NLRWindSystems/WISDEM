@@ -1,6 +1,6 @@
 import copy
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 from sortedcontainers import SortedDict
 
@@ -14,6 +14,7 @@ import wisdem.commonse.utilization_constraints as util_con
 from wisdem.commonse import eps, gravity
 from wisdem.commonse.wind_wave_drag import CylinderEnvironment
 from wisdem.commonse.akima import Akima
+from wisdem.commonse.component import ExplicitComponent
 
 NULL = -9999
 MEMMAX = 200
@@ -72,8 +73,8 @@ def rectangular_Ca(AR):
     return ca, dca_dAR
 
 def make_float(x):
-    #return x if isinstance(x, float) else float(x[0])
-    return float(x[0]) if type(x) in [np.ndarray, list] else float(x)
+    #return x if isinstance(x, float) else np.scalar(x[0])
+    return np.scalar(x[0]) if type(x) in [np.ndarray, list] else np.scalar(x)
 
 class CrossSection(object):
     def __init__(
@@ -155,7 +156,7 @@ def I_cyl(r_i, r_o, h, m):
     return np.c_[Ixx, Iyy, J0, np.zeros((n, 3))]
 
 
-class DiscretizationYAML(om.ExplicitComponent):
+class DiscretizationYAML(ExplicitComponent):
 
     """
     Convert the YAML inputs into more native and easy to use variables.
@@ -522,7 +523,7 @@ class DiscretizationYAML(om.ExplicitComponent):
         ax_load2stress = np.zeros([n_height - 1, 6])
         sh_load2stress = np.zeros([n_height - 1, 6])
         if cross_section_xz == 0.0:
-            breakpoint()
+            raise ValueError("The member has no wall thickness")
         ax_load2stress[:, 0] = 1.0 / cross_section_xz
         ax_load2stress[:, 1] = 1.0 / cross_section_xz
         ax_load2stress[:, 2] = 1.0 / isection.Area
@@ -557,7 +558,7 @@ class DiscretizationYAML(om.ExplicitComponent):
         outputs["ballast_unit_cost"] = cost_ballast
 
 
-class MemberDiscretization(om.ExplicitComponent):
+class MemberDiscretization(ExplicitComponent):
     """
     Discretize geometry into finite element nodes
 
@@ -667,7 +668,6 @@ class MemberDiscretization(om.ExplicitComponent):
         self.add_output("nodes_xyz", np.zeros((n_full, 3)), units="m")
         self.add_output("z_global", np.zeros(n_full), units="m")
 
-        # self.declare_partials('*', '*', method='fd', form='central', step=1e-6)
 
     def compute(self, inputs, outputs):
         # Unpack inputs
@@ -722,7 +722,7 @@ class MemberDiscretization(om.ExplicitComponent):
         outputs["z_global"] = xyz[:, -1]
 
 
-class ShellMassCost(om.ExplicitComponent):
+class ShellMassCost(ExplicitComponent):
     """
     Compute cylinder cost and mass properties
 
@@ -962,7 +962,7 @@ class ShellMassCost(om.ExplicitComponent):
         outputs["shell_cost"] = tempSum + K_c
 
 
-class MemberComplex(om.ExplicitComponent):
+class MemberComplex(ExplicitComponent):
     """
     Convert the YAML inputs into more native and easy to use variables.
 
@@ -1743,7 +1743,7 @@ class MemberComplex(om.ExplicitComponent):
         L_stiffener = make_float(inputs["ring_stiffener_spacing"])
 
         n_stiff = 0 if L_stiffener == 0.0 else int(np.floor(1 / L_stiffener))
-        if n_stiff == 0:
+        if n_stiff == 0 or w_flange == 0.0:
             return
 
         web_frac = t_web / w_flange
@@ -1899,7 +1899,7 @@ class MemberComplex(om.ExplicitComponent):
             return
 
         # Move away from ghost regions
-        s_ballast += s_ghost1
+        s_ballast = s_ballast + s_ghost1
         s_ballast = np.minimum(s_ballast, s_ghost2) # TODO: what if s_ghost2 is smaller than s_ballat? Does it mean that we fill the whole member? Should raise warning or error?
 
         # Number of points for volume integration
@@ -1982,7 +1982,7 @@ class MemberComplex(om.ExplicitComponent):
             return
 
         # Move away from ghost regions
-        s_ballast += s_ghost1
+        s_ballast = s_ballast + s_ghost1
         s_ballast = np.minimum(s_ballast, s_ghost2) # TODO: what if s_ghost2 is smaller than s_ballat? Does it mean that we fill the whole member? Should raise warning or error?
 
         # Number of points for volume integration
@@ -2139,7 +2139,7 @@ class MemberComplex(om.ExplicitComponent):
 
         # Convert non-dimensional to dimensional
         s_grid = np.array(list(self.sections.keys()))
-        _, idx = np.unique(s_grid.round(6), return_index=True)  # Ensure no duplicates
+        _, idx = np.unique(np.round(s_grid, 6), return_index=True)  # Ensure no duplicates
         s_grid = s_grid[idx]
         n_nodes = s_grid.size
         nodes = np.outer(s_grid, dxyz) + xyz0[np.newaxis, :]
@@ -2201,7 +2201,7 @@ class MemberComplex(om.ExplicitComponent):
             outputs["section_sigma_y"][k] = self.sections[s].sigy
 
 
-class MemberHydro(om.ExplicitComponent):
+class MemberHydro(ExplicitComponent):
     """
     Compute member substructure elements in floating offshore wind turbines.
 
@@ -2288,7 +2288,7 @@ class MemberHydro(om.ExplicitComponent):
         dxyz = xyz1 - xyz0
         xyz = inputs["nodes_xyz"]
 
-        if dxyz[2] < 0:
+        if np.real(dxyz[2]) < 0:
             raise Exception(f'FloatingSE assumes members go from bottom to top, but joint1 (z = {xyz0[2]}) is above joint2 (z = {xyz1[2]}).')
 
         # Dimensions away from vertical
@@ -2371,7 +2371,7 @@ class MemberHydro(om.ExplicitComponent):
         m_a[5] = 0.0  # A66 yaw
         outputs["added_mass"] = m_a
 
-class RectangularMemberHydro(om.ExplicitComponent):
+class RectangularMemberHydro(ExplicitComponent):
     """
     Compute rectangular member substructure elements in floating offshore wind turbines.
 
@@ -2566,7 +2566,7 @@ class RectangularMemberHydro(om.ExplicitComponent):
             m_a[5] = np.trapz(1.0/8.0*rho_water*np.pi*(a_under**2-b_under**2)**2,z_under) # A66 yaw
         outputs["added_mass"] = m_a
 
-class Global2MemberLoads(om.ExplicitComponent):
+class Global2MemberLoads(ExplicitComponent):
     """
     Converts the loading from the global c.s. to the member (element) c.s.
 
@@ -2676,7 +2676,7 @@ class Global2MemberLoads(om.ExplicitComponent):
         outputs["qdyn"] = qdyn
 
 
-class LoadMux(om.ExplicitComponent):
+class LoadMux(ExplicitComponent):
     """
     Muxes (concatenates) multiple loading cases into one input array
 
@@ -2742,7 +2742,7 @@ class LoadMux(om.ExplicitComponent):
         outputs["qdyn"] = qdyn.reshape((n_dlc, -1)).T
 
 
-class CylinderPostFrame(om.ExplicitComponent):
+class CylinderPostFrame(ExplicitComponent):
     """
     Postprocess results from Frame3DD.
 

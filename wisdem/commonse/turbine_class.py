@@ -1,7 +1,8 @@
 import openmdao.api as om
+from wisdem.commonse.component import ExplicitComponent
 
 
-class TurbineClass(om.ExplicitComponent):
+class TurbineClass(ExplicitComponent):
     """
     Compute velocities based on the chosen turbine class
 
@@ -33,7 +34,6 @@ class TurbineClass(om.ExplicitComponent):
         self.add_output("V_extreme1", 0.0, units="m/s")
         self.add_output("V_extreme50", 0.0, units="m/s")
 
-        # self.declare_partials('*', '*', method='fd', form='central', step=1e-6)
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         turbine_class = discrete_inputs["turbine_class"].upper()

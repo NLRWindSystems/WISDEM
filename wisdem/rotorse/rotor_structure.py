@@ -1,10 +1,9 @@
 import logging
 
-import numpy as np
-from openmdao.api import Group, ExplicitComponent
+import wisdem.commonse.cnumpy as np
+from openmdao.api import Group
 from scipy.interpolate import interp1d
 
-import wisdem.ccblade._bem as _bem
 import wisdem.commonse.utilities as util
 import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
 from wisdem.rotorse import RPM2RS, RS2RPM
@@ -12,6 +11,7 @@ from wisdem.commonse import gravity
 from wisdem.commonse.csystem import DirectionVector
 from wisdem.ccblade.ccblade_component import CCBladeLoads, CCBladeEvaluate
 from wisdem.rotorse.geometry_tools.geometry import remap2grid
+from wisdem.commonse.component import ExplicitComponent
 
 logger = logging.getLogger("wisdem/weis")
 
@@ -55,12 +55,15 @@ class BladeCurvature(ExplicitComponent):
         precone = inputs["precone"]
         r_cg = inputs["blade_cg_hubcs"]
         
-        n = len(r)
-        dx_dx = np.eye(3 * n)
+        # coordinates in the azimuth c.s. without precone
+        x_az, y_az, z_az = precurve, presweep, r
 
-        x_az, x_azd, y_az, y_azd, z_az, z_azd, cone, coned, s, sd = _bem.definecurvature_dv2(
-            r, dx_dx[:, :n], precurve, dx_dx[:, n : 2 * n], presweep, dx_dx[:, 2 * n :], 0.0, np.zeros(3 * n)
-        )
+        # cone angle from the slopes of the segments on both sides
+        slope = np.arctan2(-np.diff(x_az), np.diff(z_az))
+        cone = np.r_[slope[0], 0.5 * (slope[:-1] + slope[1:]), slope[-1]]
+
+        # path length
+        s = np.r_[0.0, np.cumsum(np.sqrt(np.diff(precurve) ** 2 + np.diff(presweep) ** 2 + np.diff(r) ** 2))]
 
         totalCone = precone + np.degrees(cone)
         s = r[0] + s
@@ -390,7 +393,7 @@ class RunFrame3DD(ExplicitComponent):
         # Pinned at root
         rnode = np.array([1])
         rigid = np.array([1e16])
-        reactions = pyframe3dd.ReactionData(rnode, rigid, rigid, rigid, rigid, rigid, rigid, float(rigid[0]))
+        reactions = pyframe3dd.ReactionData(rnode, rigid, rigid, rigid, rigid, rigid, rigid, np.scalar(rigid[0]))
         # -----------------------------------
 
         # ------ frame element data ------------
@@ -465,7 +468,7 @@ class RunFrame3DD(ExplicitComponent):
 
         Px, Py, Pz = Pz_af, Py_af, Px_af  # switch to local c.s.
         xx1 = xy1 = xz1 = np.zeros(n - 1)
-        xx2 = xy2 = xz2 = L - 1e-6  # subtract small number b.c. of precision
+        xx2 = xy2 = xz2 = L
         wx1 = Px[:-1]
         wx2 = Px[1:]
         wy1 = Py[:-1]
@@ -487,7 +490,7 @@ class RunFrame3DD(ExplicitComponent):
         # Mode shapes and frequencies
         n_freq2 = int(self.n_freq / 2)
         freq_x, freq_y, freq_z, mshapes_x, mshapes_y, mshapes_z = util.get_xyz_mode_shapes(
-            r, modal.freq, modal.xdsp, modal.ydsp, modal.zdsp, modal.xmpf, modal.ympf, modal.zmpf,
+            r, modal.freq, modal.xdsp, modal.ydsp, modal.zdsp, modal.xmpf, modal.ympf, modal.zmpf, energy=modal.energy, zrot=modal.zrot,
         )
         freq_x = freq_x[:n_freq2]
         freq_y = freq_y[:n_freq2]
@@ -956,12 +959,12 @@ class DesignConstraints(ExplicitComponent):
         max_strainU_te = inputs["max_strainU_te"]
         max_strainL_te = inputs["max_strainL_te"]
 
-        # outputs['constr_min_strainU_spar'] = abs(np.interp(s_opt_spar_cap_ss, s, strainU_spar)) / abs(min_strainU_spar)
-        # outputs['constr_min_strainL_spar'] = abs(np.interp(s_opt_spar_cap_ps, s, strainL_spar)) / abs(min_strainL_spar)
-        outputs["constr_max_strainU_spar"] = abs(np.interp(s_opt_spar_cap_ss, s, strainU_spar)) / max_strainU_spar
-        outputs["constr_max_strainL_spar"] = abs(np.interp(s_opt_spar_cap_ps, s, strainL_spar)) / max_strainL_spar
-        outputs["constr_max_strainU_te"] = abs(np.interp(s_opt_te_ss, s, strainU_te)) / max_strainU_te
-        outputs["constr_max_strainL_te"] = abs(np.interp(s_opt_te_ps, s, strainL_te)) / max_strainL_te
+        # outputs['constr_min_strainU_spar'] = np.abs(np.interp(s_opt_spar_cap_ss, s, strainU_spar)) / np.abs(min_strainU_spar)
+        # outputs['constr_min_strainL_spar'] = np.abs(np.interp(s_opt_spar_cap_ps, s, strainL_spar)) / np.abs(min_strainL_spar)
+        outputs["constr_max_strainU_spar"] = np.abs(np.interp(s_opt_spar_cap_ss, s, strainU_spar)) / max_strainU_spar
+        outputs["constr_max_strainL_spar"] = np.abs(np.interp(s_opt_spar_cap_ps, s, strainL_spar)) / max_strainL_spar
+        outputs["constr_max_strainU_te"] = np.abs(np.interp(s_opt_te_ss, s, strainU_te)) / max_strainU_te
+        outputs["constr_max_strainL_te"] = np.abs(np.interp(s_opt_te_ps, s, strainL_te)) / max_strainL_te
 
         # Constraints on blade frequencies
         threeP = discrete_inputs["blade_number"] * inputs["rated_Omega"] / 60.0

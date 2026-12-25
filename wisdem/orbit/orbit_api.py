@@ -12,6 +12,8 @@ import sys
 from warnings import warn
 
 import openmdao.api as om
+
+from wisdem.commonse.component import ExplicitComponent
 from ORBIT import ProjectManager
 
 
@@ -77,8 +79,11 @@ class Orbit(om.Group):
         )
 
 
-class OrbitWisdem(om.ExplicitComponent):
+class OrbitWisdem(ExplicitComponent):
     """ORBIT-WISDEM Fixed Substructure API."""
+
+    derivative_method = "fd"  # the model rounds and works with tables, so that complex step is not possible
+    fd_step = 1e-2
 
     def initialize(self):
         """Initialize the API."""

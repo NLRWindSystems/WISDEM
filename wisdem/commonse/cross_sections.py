@@ -1,6 +1,6 @@
 import abc
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 
 
 class CrossSectionBase(metaclass=abc.ABCMeta):

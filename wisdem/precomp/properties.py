@@ -1,4 +1,4 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 
 eps = 1e-10
 
@@ -226,311 +226,88 @@ def properties(chord, tw_aero_d, tw_prime_d, le_loc, xnode, ynode, e1, e2, g12, 
 
     isur, idsect, yseg, zseg, wseg, sthseg, cthseg, s2thseg, c2thseg = seg_info(chord, le_loc, nseg, nseg_u, nseg_p, xnode_u, ynode_u, xnode_l, ynode_l, ndl1, ndu1, loc_web, weby_u, weby_l, n_scts, xsec_node)
 
-    # Initialize variables
-    sigma = 0.0
-    eabar = 0.0
-    q11ya = 0.0
-    q11za = 0.0
-    
-    #   segments loop for sc
-    for iseg in range(nseg_p):
-        # Initialize segment properties
-        ks = isur[iseg]
-        idsec = idsect[iseg]
-        ysg = yseg[iseg]
-        zsg = zseg[iseg]
-        w = wseg[iseg]
-        sths = sthseg[iseg]
-        cths = cthseg[iseg]
-        nlam = n_laminas[ks, idsec]
+    def reduced_stiffness(t, thp, mat):
+        """Stiffness times thickness of all plies, for laminates without hoop stress"""
+        qtil = q_tildas(*q_bars(thp, q11[mat], q22[mat], q12[mat], q66[mat]))
+        return qtil[0] * t, qtil[1] * t, qtil[2] * t
 
-        # initialization for seg (sc)
-        tbar = 0.0
-        q11t = 0.0
-        q11yt_u = 0.0
-        q11zt_u = 0.0
-        q11yt_l = 0.0
-        q11zt_l = 0.0
-        
-        # Vectorized
-        t = tlam[ks, idsec, :]       # thickness
-        thp = tht_lam[ks, idsec, :]  # ply angle
-        mat = mat_id[ks, idsec, :]   # material no.
-        tbar = np.cumsum(np.r_[0, t[:-1]]) + (t / 2.0) # Just need half of the current increment
-        y0 = ysg - ((-1.0) ** (ks+1)) * tbar * sths
-        z0 = zsg + ((-1.0) ** (ks+1)) * tbar * cths
-        
-        qbar11, qbar22, qbar12, qbar16, qbar26, qbar66 = q_bars(thp, q11[mat], q22[mat], q12[mat], q66[mat])
-        qtil = q_tildas(qbar11, qbar22, qbar12, qbar16, qbar26, qbar66)
+    def middle(t):
+        """Distance of the middle of the plies from the outer surface"""
+        return np.cumsum(t, axis=-1) - 0.5 * t
 
-        qtil11t = np.squeeze(qtil[0, 0, :] * t)
-        q11t = np.sum(qtil11t)
-
-        if iseg < nseg_u:
-            q11yt_u = np.sum(qtil11t * y0)
-            q11zt_u = np.sum(qtil11t * z0)
-        else:
-            q11yt_l = np.sum(qtil11t * y0)
-            q11zt_l = np.sum(qtil11t * z0)
-
-        tbar = t.sum() # Now need the full thing
-        '''
-        # Original python port with inner loop
-        for ilam in range(nlam):
-            t = tlam[ks, idsec, ilam]       # thickness
-            thp = tht_lam[ks, idsec, ilam]  # ply angle
-            mat = mat_id[ks, idsec, ilam]   # material no.
-
-            tbar = tbar + t / 2.0
-            y0 = ysg - ((-1.0) ** (ks+1)) * tbar * sths
-            z0 = zsg + ((-1.0) ** (ks+1)) * tbar * cths
-
-            # Call function q_bars and q_tildas
-            qbar11, qbar22, qbar12, qbar16, qbar26, qbar66 = q_bars(thp, q11[mat], q22[mat], q12[mat], q66[mat])
-            qtil = q_tildas(qbar11, qbar22, qbar12, qbar16, qbar26, qbar66)
-
-            qtil11t = qtil[0, 0] * t
-            q11t = q11t + qtil11t
-
-            if iseg < nseg_u:
-                q11yt_u = q11yt_u + qtil11t * y0
-                q11zt_u = q11zt_u + qtil11t * z0
-            else:
-                q11yt_l = q11yt_l + qtil11t * y0
-                q11zt_l = q11zt_l + qtil11t * z0
-
-            tbar = tbar + t / 2.0
-        '''
-
-        # add seg contributions (sc)
-        sigma = sigma + w * np.abs(zsg + ((-1.0) ** (ks+1)) * 0.5 * tbar * cths) * cths
-        eabar = eabar + q11t * w
-        q11ya = q11ya + (q11yt_u + q11yt_l) * w
-        q11za = q11za + (q11zt_u + q11zt_l) * w
+    # Arrays of shape (segments, plies); missing plies have no thickness.  First the shell segments
+    ks, idsec = isur[:nseg_p], idsect[:nseg_p]
+    ysg, zsg, w, sths, cths = (x[:nseg_p, np.newaxis] for x in (yseg, zseg, wseg, sthseg, cthseg))
+    inward = np.where(ks == 0, -1.0, 1.0)[:, np.newaxis]
+    t = tlam[ks, idsec, :]
+    tbar = middle(tlam)[ks, idsec, :]
+    qt11, qt12, qt22 = (q[ks, idsec, :] for q in reduced_stiffness(tlam, tht_lam, mat_id))
+    y_ply = ysg - inward * tbar * sths
+    z_ply = zsg + inward * tbar * cths
 
     # get section sc
-    y_sc = q11ya / eabar
-    z_sc = q11za / eabar
+    sigma = np.sum(w * np.abs(zsg + inward * 0.5 * np.sum(t, axis=1, keepdims=True) * cths) * cths)
+    ea_shell = np.sum(w * qt11)
+    y_sc = np.sum(w * qt11 * y_ply) / ea_shell
+    z_sc = np.sum(w * qt11 * z_ply) / ea_shell
     #---------------- end section sc -----------
 
-    #   initializations for section (properties)
-    eabar = 0.0
-    q11ya = 0.0
-    q11za = 0.0
-    ap = 0.0
-    bp = 0.0
-    cp = 0.0
-    dp = 0.0
-    ep = 0.0
-    q11ysqa = 0.0
-    q11zsqa = 0.0
-    q11yza = 0.0
-    mass = 0.0
-    area = 0.0
-    rhoya = 0.0
-    rhoza = 0.0
-    rhoysqa = 0.0
-    rhozsqa = 0.0
-    rhoyza = 0.0
-    
-    #   segments loop (for properties)
-    for iseg in range(nseg):
-        # Initialize segment properties
-        ks = isur[iseg]
-        idsec = idsect[iseg]
-        ysg = yseg[iseg]
-        zsg = zseg[iseg]
-        w = wseg[iseg]
-        sths = sthseg[iseg]
-        cths = cthseg[iseg]
-        s2ths = s2thseg[iseg]
-        c2ths = c2thseg[iseg]
+    # section properties: all plies of shell and webs, with respect to the shear center
+    y0, z0 = y_ply - y_sc, z_ply - z_sc
 
-        nlam = n_laminas[ks, idsec] if ks >= 0 else n_weblams[idsec]
+    q2bar = np.sum(qt22, axis=1)
+    wdq2bar = w[:, 0] / q2bar
+    ap = np.sum(wdq2bar)
+    bp = np.sum(wdq2bar * np.sum(qt12, axis=1))
+    cp = np.sum(wdq2bar * np.sum(qt12 * (y0**2 + z0**2) * tphip * t, axis=1))
+    dp = np.sum(wdq2bar * np.sum(z0 * qt12, axis=1))
+    ep = np.sum(wdq2bar * np.sum(y0 * qt12, axis=1))
 
-        tbar = 0.0
-        q11t = 0.0
-        q11yt = 0.0
-        q11zt = 0.0
-        dtbar = 0.0
-        q2bar = 0.0
-        zbart = 0.0
-        ybart = 0.0
-        tbart = 0.0
-        q11ysqt = 0.0
-        q11zsqt = 0.0
-        q11yzt = 0.0
-        rhot = 0.0
-        rhoyt = 0.0
-        rhozt = 0.0
-        rhoysqt = 0.0
-        rhozsqt = 0.0
-        rhoyzt = 0.0
+    plies = [(w, t, y0, z0, qt11, density[mat_id[ks, idsec, :]] * t, slice(0, nseg_p))]
+    if webs_exist:
+        iweb = idsect[nseg_p:]
+        t = twlam[iweb, :]
+        ones = np.ones(t.shape)
+        plies.append(
+            (
+                wseg[nseg_p:, np.newaxis],
+                t,
+                yseg[nseg_p:, np.newaxis] - middle(t) / 2.0 - y_sc,
+                zseg[nseg_p:, np.newaxis] * ones - z_sc,
+                reduced_stiffness(twlam, tht_wlam, wmat_id)[0][iweb, :],
+                density[wmat_id[iweb, :]] * t,
+                slice(nseg_p, nseg),
+            )
+        )
 
-        # Vectorized
-        if ks >= 0:
-            t = tlam[ks, idsec, :]       # thickness
-            thp = tht_lam[ks, idsec, :]  # ply angle
-            mat = mat_id[ks, idsec, :]   # material no.
-            tbar = np.cumsum(np.r_[0, t[:-1]]) + (t / 2.0) # Just need half of the current increment
-            y0 = ysg - ((-1.0) ** (ks+1)) * tbar * sths - y_sc
-            z0 = zsg + ((-1.0) ** (ks+1)) * tbar * cths - z_sc
-        else:
-            t = twlam[idsec, :]
-            thp = tht_wlam[idsec, :]
-            mat = wmat_id[idsec, :]
-            tbar = np.cumsum(np.r_[0, t[:-1]]) + (t / 2.0) # Just need half of the current increment
-            y0 = ysg - tbar / 2.0 - y_sc
-            z0 = zsg - z_sc
-
-        y0sq = y0 * y0
-        z0sq = z0 * z0
-
-        qbar11, qbar22, qbar12, qbar16, qbar26, qbar66 = q_bars(thp, q11[mat], q22[mat], q12[mat], q66[mat])
-        qtil = q_tildas(qbar11, qbar22, qbar12, qbar16, qbar26, qbar66)
-
+    eabar = q11ya = q11za = q11ysqa = q11zsqa = q11yza = 0.0
+    mass = rhoya = rhoza = rhoysqa = rhozsqa = rhoyza = 0.0
+    for w, t, y0, z0, qt11, rot, at in plies:
         ieta1 = (t ** 2) / 12.0
         izeta1 = (w ** 2) / 12.0
         iepz = 0.5 * (ieta1 + izeta1)
         iemz = 0.5 * (ieta1 - izeta1)
-        ipp = iepz + iemz * c2ths
-        iqq = iepz - iemz * c2ths
-        ipq = iemz * s2ths
-        qtil11t = np.squeeze(qtil[0, 0, :] * t)
-        rot = density[mat] * t
+        ipp = iepz + iemz * c2thseg[at, np.newaxis]
+        iqq = iepz - iemz * c2thseg[at, np.newaxis]
+        ipq = iemz * s2thseg[at, np.newaxis]
+        yy, zz, yz = y0 * y0 + iqq, z0 * z0 + ipp, y0 * z0 + ipq
 
-        if ks >= 0:
-            qtil12t = np.squeeze(qtil[0, 1, :]) * t
-            qtil22t = np.squeeze(qtil[1, 1, :]) * t
+        ea = qt11 * w
+        eabar = eabar + np.sum(ea)
+        q11ya = q11ya + np.sum(ea * y0)
+        q11za = q11za + np.sum(ea * z0)
+        q11ysqa = q11ysqa + np.sum(ea * yy)
+        q11zsqa = q11zsqa + np.sum(ea * zz)
+        q11yza = q11yza + np.sum(ea * yz)
 
-            q11t = np.sum(qtil11t)
-            q11yt = np.sum(qtil11t * y0)
-            q11zt = np.sum(qtil11t * z0)
-            dtbar = np.sum(qtil12t * (y0sq + z0sq) * tphip * t)
-            q2bar = np.sum(qtil22t)
-            zbart = np.sum(z0 * qtil12t)
-            ybart = np.sum(y0 * qtil12t)
-            tbart = np.sum(qtil12t)
-            q11ysqt = np.sum(qtil11t * (y0sq + iqq))
-            q11zsqt = np.sum(qtil11t * (z0sq + ipp))
-            q11yzt = np.sum(qtil11t * (y0 * z0 + ipq))
-            rhot = np.sum(rot)
-            rhoyt = np.sum(rot * y0)
-            rhozt = np.sum(rot * z0)
-            rhoysqt = np.sum(rot * (y0sq + iqq))
-            rhozsqt = np.sum(rot * (z0sq + ipp))
-            rhoyzt = np.sum(rot * (y0 * z0 + ipq))
-        else:
-            q11t = np.sum(qtil11t)
-            q11yt = np.sum(qtil11t * y0)
-            q11zt = np.sum(qtil11t * z0)
-            q11ysqt = np.sum(qtil11t * (y0sq + iqq))
-            q11zsqt = np.sum(qtil11t * (z0sq + ipp))
-            q11yzt = np.sum(qtil11t * (y0 * z0 + ipq))
-            rhot = np.sum(rot)
-            rhoyt = np.sum(rot * y0)
-            rhozt = np.sum(rot * z0)
-            rhoysqt = np.sum(rot * (y0sq + iqq))
-            rhozsqt = np.sum(rot * (z0sq + ipp))
-            rhoyzt = np.sum(rot * (y0 * z0 + ipq))
-            
-        tbar = t.sum() # Now need the full thing
-
-        # Loop over laminates
-        '''
-        for ilam in range(nlam):
-            if ks >= 0:
-                t = tlam[ks, idsec, ilam]
-                thp = tht_lam[ks, idsec, ilam]
-                mat = mat_id[ks, idsec, ilam]
-                tbar = tbar + t / 2.0
-                y0 = ysg - ((-1.0) ** (ks+1)) * tbar * sths - y_sc
-                z0 = zsg + ((-1.0) ** (ks+1)) * tbar * cths - z_sc
-            else:
-                t = twlam[idsec, ilam]
-                thp = tht_wlam[idsec, ilam]
-                mat = wmat_id[idsec, ilam]
-                tbar = tbar + t / 2.0
-                y0 = ysg - tbar / 2.0 - y_sc
-                z0 = zsg - z_sc
-
-            y0sq = y0 * y0
-            z0sq = z0 * z0
-
-            # Call function q_bars and q_tildas
-            qbar11, qbar22, qbar12, qbar16, qbar26, qbar66 = q_bars(thp, q11[mat], q22[mat], q12[mat], q66[mat])
-            qtil = q_tildas(qbar11, qbar22, qbar12, qbar16, qbar26, qbar66)
-
-            ieta1 = (t ** 2) / 12.0
-            izeta1 = (w ** 2) / 12.0
-            iepz = 0.5 * (ieta1 + izeta1)
-            iemz = 0.5 * (ieta1 - izeta1)
-            ipp = iepz + iemz * c2ths
-            iqq = iepz - iemz * c2ths
-            ipq = iemz * s2ths
-            qtil11t = qtil[0, 0] * t
-            rot = density[mat] * t
-
-            if ks >= 0:
-                qtil12t = qtil[0, 1] * t
-                qtil22t = qtil[1, 1] * t
-
-                q11t = q11t + qtil11t
-                q11yt = q11yt + qtil11t * y0
-                q11zt = q11zt + qtil11t * z0
-                dtbar = dtbar + qtil12t * (y0sq + z0sq) * tphip * t
-                q2bar = q2bar + qtil22t
-                zbart = zbart + z0 * qtil12t
-                ybart = ybart + y0 * qtil12t
-                tbart = tbart + qtil12t
-                q11ysqt = q11ysqt + qtil11t * (y0sq + iqq)
-                q11zsqt = q11zsqt + qtil11t * (z0sq + ipp)
-                q11yzt = q11yzt + qtil11t * (y0 * z0 + ipq)
-                rhot = rhot + rot
-                rhoyt = rhoyt + rot * y0
-                rhozt = rhozt + rot * z0
-                rhoysqt = rhoysqt + rot * (y0sq + iqq)
-                rhozsqt = rhozsqt + rot * (z0sq + ipp)
-                rhoyzt = rhoyzt + rot * (y0 * z0 + ipq)
-            else:
-                q11t = q11t + qtil11t
-                q11yt = q11yt + qtil11t * y0
-                q11zt = q11zt + qtil11t * z0
-                q11ysqt = q11ysqt + qtil11t * (y0sq + iqq)
-                q11zsqt = q11zsqt + qtil11t * (z0sq + ipp)
-                q11yzt = q11yzt + qtil11t * (y0 * z0 + ipq)
-                rhot = rhot + rot
-                rhoyt = rhoyt + rot * y0
-                rhozt = rhozt + rot * z0
-                rhoysqt = rhoysqt + rot * (y0sq + iqq)
-                rhozsqt = rhozsqt + rot * (z0sq + ipp)
-                rhoyzt = rhoyzt + rot * (y0 * z0 + ipq)
-
-            tbar = tbar + t / 2.0
-        '''
-
-        eabar = eabar + q11t * w
-        q11ya = q11ya + q11yt * w
-        q11za = q11za + q11zt * w
-        q11ysqa = q11ysqa + q11ysqt * w
-        q11zsqa = q11zsqa + q11zsqt * w
-        q11yza = q11yza + q11yzt * w
-
-        if ks >= 0:
-            wdq2bar = w / q2bar
-            ap = ap + wdq2bar
-            bp = bp + wdq2bar * tbart
-            cp = cp + wdq2bar * dtbar
-            dp = dp + wdq2bar * zbart
-            ep = ep + wdq2bar * ybart
-
-        area = area + w
-        mass = mass + rhot * w
-        rhoya = rhoya + rhoyt * w
-        rhoza = rhoza + rhozt * w
-        rhoysqa = rhoysqa + rhoysqt * w
-        rhozsqa = rhozsqa + rhozsqt * w
-        rhoyza = rhoyza + rhoyzt * w
+        rhoa = rot * w
+        mass = mass + np.sum(rhoa)
+        rhoya = rhoya + np.sum(rhoa * y0)
+        rhoza = rhoza + np.sum(rhoa * z0)
+        rhoysqa = rhoysqa + np.sum(rhoa * yy)
+        rhozsqa = rhozsqa + np.sum(rhoa * zz)
+        rhoyza = rhoyza + np.sum(rhoa * yz)
+    area = np.sum(wseg)
 
     y_tc = q11ya / eabar
     z_tc = q11za / eabar
@@ -829,11 +606,9 @@ def q_bars(thp, q11, q22, q12, q66):
 
 
 def q_tildas(qbar11, qbar22, qbar12, qbar16, qbar26, qbar66):
-    n = qbar11.size if isinstance(qbar11, type(np.array([]))) else 1        
-    qtil = np.zeros((2, 2, n))
-
-    qtil[0, 0, :] = qbar11 - qbar12**2 / qbar22
-    qtil[0, 1, :] = qbar16 - qbar12 * qbar26 / qbar22
-    qtil[1, 1, :] = qbar66 - qbar26**2 / qbar22
-    
-    return qtil
+    """Entries 11, 12 and 22 of the reduced stiffness"""
+    return (
+        qbar11 - qbar12**2 / qbar22,
+        qbar16 - qbar12 * qbar26 / qbar22,
+        qbar66 - qbar26**2 / qbar22,
+    )

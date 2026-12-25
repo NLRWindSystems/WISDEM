@@ -1,15 +1,16 @@
 import copy
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import pandas as pd
 import openmdao.api as om
 
 import wisdem.commonse.utilities as util
+from wisdem.commonse.component import ExplicitComponent
 
 # -------------------------------------------------------------------------
 
 
-class MainBearing(om.ExplicitComponent):
+class MainBearing(ExplicitComponent):
     """
     MainBearings class is used to represent the main bearing components of a wind turbine drivetrain.
     This is a simple, regression-based sizing tool for the main bearings.  The same function is called once
@@ -54,7 +55,7 @@ class MainBearing(om.ExplicitComponent):
             raise ValueError("Bearing type input must be a string")
         btype = discrete_inputs["bearing_type"].upper()
         D_shaft = inputs["D_shaft"]
-        mass_user = float(inputs["mb_mass_user"][0])
+        mass_user = np.scalar(inputs["mb_mass_user"][0])
 
         # assume low load rating for bearing
         if btype == "CARB":  # p = Fr, so X=1, Y=0
@@ -109,7 +110,7 @@ class MainBearing(om.ExplicitComponent):
 # -------------------------------------------------------------------
 
 
-class Brake(om.ExplicitComponent):
+class Brake(ExplicitComponent):
     """
     The brake attaches to the high speed shaft for geared configurations or directly on the
     low speed shaft for direct drive configurations.  It is regression based, but also allows
@@ -161,11 +162,11 @@ class Brake(om.ExplicitComponent):
 
     def compute(self, inputs, outputs):
         # Unpack inputs
-        D_rotor = float(inputs["rotor_diameter"][0])
-        Q_rotor = float(inputs["rated_torque"][0])
-        m_brake = float(inputs["brake_mass_user"][0])
-        s_rotor = float(inputs["s_rotor"][0])
-        s_gearbox = float(inputs["s_gearbox"][0])
+        D_rotor = np.scalar(inputs["rotor_diameter"][0])
+        Q_rotor = np.scalar(inputs["rated_torque"][0])
+        m_brake = np.scalar(inputs["brake_mass_user"][0])
+        s_rotor = np.scalar(inputs["s_rotor"][0])
+        s_gearbox = np.scalar(inputs["s_gearbox"][0])
 
         # Regression based sizing derived by J.Keller under FOA 1981 support project
         if m_brake == 0.0:
@@ -188,7 +189,7 @@ class Brake(om.ExplicitComponent):
 # ----------------------------------------------------------------------------------------------
 
 
-class RPM_Input(om.ExplicitComponent):
+class RPM_Input(ExplicitComponent):
     """
     Generates vector of possible rpm values from min to max.
     The max value is assumed to be the rated rpm value.
@@ -221,9 +222,9 @@ class RPM_Input(om.ExplicitComponent):
         self.add_output("hss_rpm", val=np.zeros(n_pc), units="rpm")
 
     def compute(self, inputs, outputs):
-        min_rpm = np.maximum(0.1, float(inputs["minimum_rpm"][0]))
-        max_rpm = float(inputs["rated_rpm"][0])
-        ratio = float(inputs["gear_ratio"][0])
+        min_rpm = np.maximum(0.1, np.scalar(inputs["minimum_rpm"][0]))
+        max_rpm = np.scalar(inputs["rated_rpm"][0])
+        ratio = np.scalar(inputs["gear_ratio"][0])
         rpm_full = np.linspace(min_rpm, max_rpm, self.options["n_pc"])
         outputs["lss_rpm"] = rpm_full
         outputs["hss_rpm"] = ratio * rpm_full
@@ -232,7 +233,7 @@ class RPM_Input(om.ExplicitComponent):
 # ----------------------------------------------------------------------------------------------
 
 
-class GeneratorSimple(om.ExplicitComponent):
+class GeneratorSimple(ExplicitComponent):
     """
     The Generator class is used to represent the generator of a wind turbine drivetrain
     using simple scaling laws.  For a more detailed electromagnetic and structural design,
@@ -297,13 +298,13 @@ class GeneratorSimple(om.ExplicitComponent):
 
     def compute(self, inputs, outputs):
         # Unpack inputs
-        rating = float(inputs["machine_rating"][0])
-        D_rotor = float(inputs["rotor_diameter"][0])
-        Q_rotor = float(inputs["rated_torque"][0])
-        R_generator = float(inputs["generator_radius_user"][0])
-        mass = float(inputs["generator_mass_user"][0])
+        rating = np.scalar(inputs["machine_rating"][0])
+        D_rotor = np.scalar(inputs["rotor_diameter"][0])
+        Q_rotor = np.scalar(inputs["rated_torque"][0])
+        R_generator = np.scalar(inputs["generator_radius_user"][0])
+        mass = np.scalar(inputs["generator_mass_user"][0])
         eff_user = inputs["generator_efficiency_user"]
-        length = float(inputs["L_generator"][0])
+        length = np.scalar(inputs["L_generator"][0])
 
         if mass == 0.0:
             if self.options["direct_drive"]:
@@ -354,7 +355,7 @@ class GeneratorSimple(om.ExplicitComponent):
 # -------------------------------------------------------------------------------
 
 
-class Electronics(om.ExplicitComponent):
+class Electronics(ExplicitComponent):
     """
     Estimate mass of electronics based on rating, rotor diameter, and tower top diameter.
     Empirical only, no load analysis.
@@ -405,11 +406,11 @@ class Electronics(om.ExplicitComponent):
 
     def compute(self, inputs, outputs):
         # Unpack inputs
-        rating = float(inputs["machine_rating"][0])
-        D_rotor = float(inputs["rotor_diameter"][0])
-        D_top = float(inputs["D_top"][0])
-        m_conv_usr = float(inputs["converter_mass_user"][0])
-        m_trans_usr = float(inputs["transformer_mass_user"][0])
+        rating = np.scalar(inputs["machine_rating"][0])
+        D_rotor = np.scalar(inputs["rotor_diameter"][0])
+        D_top = np.scalar(inputs["D_top"][0])
+        m_conv_usr = np.scalar(inputs["converter_mass_user"][0])
+        m_trans_usr = np.scalar(inputs["transformer_mass_user"][0])
 
         # Correlation based trends, assume box
         m_converter = (
@@ -437,7 +438,7 @@ class Electronics(om.ExplicitComponent):
 # ---------------------------------------------------------------------------------------------------------------
 
 
-class YawSystem(om.ExplicitComponent):
+class YawSystem(ExplicitComponent):
     """
     Estimate mass of yaw system based on rotor diameter and tower top diameter.
     Empirical only, no load analysis.
@@ -475,10 +476,10 @@ class YawSystem(om.ExplicitComponent):
 
     def compute(self, inputs, outputs):
         # Unpack inputs
-        D_rotor = float(inputs["rotor_diameter"][0])
-        D_top = float(inputs["D_top"][0])
-        rho = float(inputs["rho"][0])
-        m_yaw_usr = float(inputs["yaw_system_mass_user"][0])
+        D_rotor = np.scalar(inputs["rotor_diameter"][0])
+        D_top = np.scalar(inputs["D_top"][0])
+        rho = np.scalar(inputs["rho"][0])
+        m_yaw_usr = np.scalar(inputs["yaw_system_mass_user"][0])
 
         # Estimate the number of yaw motors (borrowed from old DriveSE utilities)
         n_motors = 2 * np.ceil(D_rotor / 30.0) - 2
@@ -500,7 +501,7 @@ class YawSystem(om.ExplicitComponent):
 # ---------------------------------------------------------------------------------------------------------------
 
 
-class MiscNacelleComponents(om.ExplicitComponent):
+class MiscNacelleComponents(ExplicitComponent):
     """
     Estimate mass properties of miscellaneous other ancillary components in the nacelle.
 
@@ -597,18 +598,18 @@ class MiscNacelleComponents(om.ExplicitComponent):
         # Unpack inputs
         direct = self.options["direct_drive"]
         upwind = discrete_inputs["upwind"]
-        rating = float(inputs["machine_rating"][0])
-        coeff = float(inputs["hvac_mass_coeff"][0])
-        H_bedplate = float(inputs["H_bedplate"][0])
-        D_top = float(inputs["D_top"][0])
-        L_bedplate = float(inputs["L_bedplate"][0])
-        R_generator = float(inputs["R_generator"][0])
-        overhang = float(inputs["overhang"][0])
-        s_generator = float(inputs["generator_cm"][0])
-        rho_fiberglass = float(inputs["rho_fiberglass"][0])
-        rho_castiron = float(inputs["rho_castiron"][0])
-        platform_mass_user = float(inputs["platform_mass_user"][0])
-        cover_mass_user = float(inputs["cover_mass_user"][0])
+        rating = np.scalar(inputs["machine_rating"][0])
+        coeff = np.scalar(inputs["hvac_mass_coeff"][0])
+        H_bedplate = np.scalar(inputs["H_bedplate"][0])
+        D_top = np.scalar(inputs["D_top"][0])
+        L_bedplate = np.scalar(inputs["L_bedplate"][0])
+        R_generator = np.scalar(inputs["R_generator"][0])
+        overhang = np.scalar(inputs["overhang"][0])
+        s_generator = np.scalar(inputs["generator_cm"][0])
+        rho_fiberglass = np.scalar(inputs["rho_fiberglass"][0])
+        rho_castiron = np.scalar(inputs["rho_castiron"][0])
+        platform_mass_user = np.scalar(inputs["platform_mass_user"][0])
+        cover_mass_user = np.scalar(inputs["cover_mass_user"][0])
 
         # For the nacelle cover, imagine a box from the bedplate to the hub in length and around the generator in width, height, with 10% margin in each dim
         L_cover = 1.1 * L_bedplate if direct else 1.1 * (overhang + D_top)
@@ -668,7 +669,7 @@ class MiscNacelleComponents(om.ExplicitComponent):
 
 
 # --------------------------------------------
-class NacelleSystemAdder(om.ExplicitComponent):  # added to drive to include electronics
+class NacelleSystemAdder(ExplicitComponent):  # added to drive to include electronics
     """
     The Nacelle class is used to represent the overall nacelle of a wind turbine.
 
@@ -879,7 +880,7 @@ class NacelleSystemAdder(om.ExplicitComponent):  # added to drive to include ele
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         Cup = -1.0 if discrete_inputs["upwind"] else 1.0
-        tilt = float(np.deg2rad(inputs["tilt"][0]))
+        tilt = np.scalar(np.deg2rad(inputs["tilt"][0]))
 
         components = [
             "mb1",
@@ -932,7 +933,7 @@ class NacelleSystemAdder(om.ExplicitComponent):  # added to drive to include ele
         I_cm_list = np.zeros((len(components) + 3, 6))
         I_TT_list = np.zeros((len(components) + 3, 6))
         for ic, c in enumerate(components):
-            m_i = float(inputs[c + "_mass"][0])
+            m_i = np.scalar(inputs[c + "_mass"][0])
             cm_i = inputs["generator_cm"] if c.find("generator") >= 0 else inputs[c + "_cm"]
             I_i = inputs[c + "_I"]
 
@@ -958,7 +959,7 @@ class NacelleSystemAdder(om.ExplicitComponent):  # added to drive to include ele
             I_i = inputs[c + "_I"]
             I_cm_list[ic, :] = I_i if I_i.size == 6 else np.r_[I_i, np.zeros(3)]
 
-        m_nac_usr = float(inputs["above_yaw_mass_user"][0])
+        m_nac_usr = np.scalar(inputs["above_yaw_mass_user"][0])
         coeff = 1.0 if m_nac_usr == 0.0 else m_nac_usr / m_nac
         m_nac *= coeff
         I_nac *= coeff
@@ -1041,7 +1042,7 @@ class NacelleSystemAdder(om.ExplicitComponent):  # added to drive to include ele
 # --------------------------------------------
 
 
-class RNA_Adder(om.ExplicitComponent):
+class RNA_Adder(ExplicitComponent):
     """
     Compute mass and moments of inertia for RNA system.
 
@@ -1108,7 +1109,7 @@ class RNA_Adder(om.ExplicitComponent):
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         Cup = -1.0 if discrete_inputs["upwind"] else 1.0
-        tilt = float(np.deg2rad(inputs["tilt"][0]))
+        tilt = np.scalar(np.deg2rad(inputs["tilt"][0]))
 
         hub_mass = inputs["hub_system_mass"]
         blades_mass = inputs["blades_mass"]
@@ -1147,7 +1148,7 @@ class RNA_Adder(om.ExplicitComponent):
 # --------------------------------------------
 
 
-class DriveDynamics(om.ExplicitComponent):
+class DriveDynamics(ExplicitComponent):
     """
     Compute equivalent spring constant and damping for the drivetrain system
 
@@ -1200,7 +1201,7 @@ class DriveDynamics(om.ExplicitComponent):
 
         # springs in series, should be n^2*k1*k2/(k1+n^2*k2)
         # https://www.nrel.gov/docs/fy09osti/41160.pdf
-        k_drive = k_lss if gbr == 1.0 else 1.0 / (1 / k_lss + 1 / k_hss / gbr / gbr)
+        k_drive = k_lss if np.real(gbr) == 1.0 else 1.0 / (1 / k_lss + 1 / k_hss / gbr / gbr)
         outputs["drivetrain_spring_constant"] = k_user if k_user != 0.0 else k_drive
 
         # Critical damping value

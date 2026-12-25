@@ -4,6 +4,8 @@ from math import ceil
 import numpy as np
 import openmdao.api as om
 
+from wisdem.commonse.component import ExplicitComponent
+
 from wisdem.landbosse.model.Manager import Manager
 from wisdem.landbosse.model.DefaultMasterInputDict import DefaultMasterInputDict
 from wisdem.landbosse.landbosse_omdao.OpenMDAODataframeCache import OpenMDAODataframeCache
@@ -47,7 +49,11 @@ class LandBOSSE(om.Group):
         self.add_subsystem("landbosse", LandBOSSE_API(), promotes=["*"])
 
 
-class LandBOSSE_API(om.ExplicitComponent):
+class LandBOSSE_API(ExplicitComponent):
+    derivative_method = "fd"  # the model rounds and works with tables, so that complex step is not possible
+    fd_step = 1e-5
+    fd_form = "forward"
+
     def setup(self):
         # Clear the cache
         OpenMDAODataframeCache._cache = {}

@@ -1,4 +1,5 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
+from wisdem.commonse.component import ExplicitComponent
 import openmdao.api as om
 
 import moorpy as mp
@@ -9,7 +10,7 @@ NLINES_MAX = 15
 NPTS_PLOT = 101
 
 
-class Mooring(om.ExplicitComponent):
+class Mooring(ExplicitComponent):
     """
     Sets mooring line properties then writes MAP input file and executes MAP.
 
@@ -90,6 +91,8 @@ class Mooring(om.ExplicitComponent):
 
     """
 
+    derivative_method = "fd"  # MoorPy only works with real numbers
+
     def initialize(self):
         self.options.declare("options")
         self.options.declare("gamma")
@@ -151,28 +154,28 @@ class Mooring(om.ExplicitComponent):
 
     def evaluate_mooring(self, inputs, outputs):
         # Unpack variables
-        water_depth = float(inputs["water_depth"][0])
-        fairlead_depth = float(inputs["fairlead"][0])
-        R_fairlead = float(inputs["fairlead_radius"][0])
-        R_anchor = float(inputs["anchor_radius"][0])
-        heel = float(inputs["operational_heel"][0])
-        max_heel = float(inputs["survival_heel"][0])
-        d = float(inputs["line_diameter"][0])
-        L_mooring = float(inputs["line_length"][0])
+        water_depth = np.scalar(inputs["water_depth"][0])
+        fairlead_depth = np.scalar(inputs["fairlead"][0])
+        R_fairlead = np.scalar(inputs["fairlead_radius"][0])
+        R_anchor = np.scalar(inputs["anchor_radius"][0])
+        heel = np.scalar(inputs["operational_heel"][0])
+        max_heel = np.scalar(inputs["survival_heel"][0])
+        d = np.scalar(inputs["line_diameter"][0])
+        L_mooring = np.scalar(inputs["line_length"][0])
         gamma = self.options["gamma"]
         n_attach = self.options["options"]["n_attach"]
         n_lines = self.options["options"]["n_anchors"]
-        offset = float(inputs["max_surge_fraction"][0]) * water_depth
+        offset = np.scalar(inputs["max_surge_fraction"][0]) * water_depth
         n_anchors = self.options["options"]["n_anchors"]
         ratio = int(n_anchors / n_attach)
 
         line_props = None
         line_mat = self.options["options"]["line_material"][0]
         if line_mat == "custom":
-            min_break_load = float(inputs["line_breaking_load_coeff"][0]) * d**2
-            mass_den = float(inputs["line_mass_density_coeff"][0]) * d**2
-            ea_stiff = float(inputs["line_stiffness_coeff"][0]) * d**2
-            cost_rate = float(inputs["line_cost_rate_coeff"][0]) * d**2
+            min_break_load = np.scalar(inputs["line_breaking_load_coeff"][0]) * d**2
+            mass_den = np.scalar(inputs["line_mass_density_coeff"][0]) * d**2
+            ea_stiff = np.scalar(inputs["line_stiffness_coeff"][0]) * d**2
+            cost_rate = np.scalar(inputs["line_cost_rate_coeff"][0]) * d**2
         elif line_mat == "chain_stud":
             line_props = getLineProps(1e3 * d/1.89, material='chain_studlink', source='default')
         else:
@@ -308,7 +311,7 @@ class Mooring(om.ExplicitComponent):
             fbody = ms.mooringEq([surge, sway, 0, 0, 0, 0], DOFtype="coupled")
             Frestore[ia] = np.dot(fbody[:2], idir)
             for k in range(n_lines):
-                f = ms.lineList[0].TB
+                f = ms.lineList[k].TB
                 Fa[k] = np.sqrt(np.sum(f**2))
 
             Tmax[ia] = np.abs(Fa).max()
@@ -321,14 +324,14 @@ class Mooring(om.ExplicitComponent):
 
     def compute_cost(self, inputs, outputs):
         # Unpack variables
-        L_mooring = float(inputs["line_length"][0])
-        d = float(inputs["line_diameter"][0])
+        L_mooring = np.scalar(inputs["line_length"][0])
+        d = np.scalar(inputs["line_diameter"][0])
         gamma = self.options["gamma"]
 
         anchor_type = self.options["options"]["line_anchor"][0]
         if anchor_type == "custom":
-            anchor_rate = float(inputs["anchor_cost"][0])
-            anchor_mass = float(inputs["anchor_mass"][0])
+            anchor_rate = np.scalar(inputs["anchor_cost"][0])
+            anchor_mass = np.scalar(inputs["anchor_mass"][0])
         else:
             # Do empirical sizing with MoorPy
             fx = (inputs["anchor_max_lateral_load"] - outputs["constr_anchor_lateral"].min()) / gamma
@@ -340,8 +343,8 @@ class Mooring(om.ExplicitComponent):
         line_props = None
         line_mat = self.options["options"]["line_material"][0]
         if line_mat == "custom":
-            mass_den = float(inputs["line_mass_density_coeff"][0]) * d**2
-            cost_rate = float(inputs["line_cost_rate_coeff"][0]) * d**2
+            mass_den = np.scalar(inputs["line_mass_density_coeff"][0]) * d**2
+            cost_rate = np.scalar(inputs["line_cost_rate_coeff"][0]) * d**2
         elif line_mat == "chain_stud":
             line_props = getLineProps(1e3 * d/1.89, material='chain_studlink', source='default')
         else:

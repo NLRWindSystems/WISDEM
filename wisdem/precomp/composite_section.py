@@ -1,6 +1,6 @@
 import os
 import copy
-import numpy as np
+import wisdem.commonse.cnumpy as np
 
 
 def skipLines(f, n):
@@ -309,7 +309,7 @@ class CompositeSection:
 
     def _preCompFormat(self):
         n = len(self.theta)
-        n_lamina = np.zeros(n)
+        n_lamina = np.zeros(n, dtype=np.int_)
 
         if n == 0:
             return self.loc, n_lamina, self.n_plies, self.t, self.theta, self.mat_idx

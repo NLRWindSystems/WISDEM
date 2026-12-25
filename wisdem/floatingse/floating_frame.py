@@ -1,4 +1,4 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 import wisdem.commonse.utilities as util
@@ -9,9 +9,10 @@ import wisdem.commonse.utilization_eurocode as util_euro
 from wisdem.commonse import NFREQ, gravity
 from wisdem.commonse.cylinder_member import NULL, MEMMAX, MemberLoads, get_nfull
 from wisdem.floatingse.floating_system import RIGID, NELEM_MAX, NNODES_MAX
+from wisdem.commonse.component import ExplicitComponent
 
 
-class PlatformLoads(om.ExplicitComponent):
+class PlatformLoads(ExplicitComponent):
     def initialize(self):
         self.options.declare("options")
 
@@ -96,7 +97,7 @@ class PlatformLoads(om.ExplicitComponent):
         outputs["platform_elem_qdyn"][:nelem, :] = elem_qdyn
 
 
-class FrameAnalysis(om.ExplicitComponent):
+class FrameAnalysis(ExplicitComponent):
     def initialize(self):
         self.options.declare("options")
 
@@ -162,9 +163,9 @@ class FrameAnalysis(om.ExplicitComponent):
         n_attach = opt["mooring"]["n_attach"]
         n_dlc = opt["WISDEM"]["n_dlc"]
 
-        m_trans = float(inputs["transition_piece_mass"][0])
+        m_trans = np.scalar(inputs["transition_piece_mass"][0])
         I_trans = inputs["transition_piece_I"]
-        m_variable = float(inputs["variable_ballast_mass"][0])
+        m_variable = np.scalar(inputs["variable_ballast_mass"][0])
         cg_variable = inputs["variable_center_of_mass"]
         I_variable = inputs["variable_I"]
 
@@ -180,10 +181,10 @@ class FrameAnalysis(om.ExplicitComponent):
         itrans = util.closest_node(nodes, inputs["transition_node"])
         ivariable = util.closest_node(nodes, cg_variable)
 
-        N1 = np.int_(inputs["platform_elem_n1"])
+        N1 = np.int_(np.real(inputs["platform_elem_n1"]))
         nelem = np.where(N1 == NULL)[0][0]
         N1 = N1[:nelem]
-        N2 = np.int_(inputs["platform_elem_n2"][:nelem])
+        N2 = np.int_(np.real(inputs["platform_elem_n2"][:nelem]))
         A = inputs["platform_elem_A"][:nelem]
         Asx = inputs["platform_elem_Asx"][:nelem]
         Asy = inputs["platform_elem_Asy"][:nelem]
@@ -244,7 +245,7 @@ class FrameAnalysis(om.ExplicitComponent):
 
         # Initialize loading with gravity, mooring line forces, and buoyancy (already in nodal forces)
         Mnode = np.zeros((nnode, 3))
-        Fnode = inputs["platform_Fnode"][:nnode, :]
+        Fnode = inputs["platform_Fnode"][:nnode, :].copy()
         for k in range(n_attach):
             ind = util.closest_node(nodes, fairlead_joints[k, :])
             Fnode[ind, :] += mooringF[k, :]
@@ -264,7 +265,7 @@ class FrameAnalysis(om.ExplicitComponent):
 
             # trapezoidally distributed loads
             xx1 = xy1 = xz1 = np.zeros(ielem.size)
-            xx2 = xy2 = xz2 = 0.99 * L  # multiply slightly less than unity b.c. of precision
+            xx2 = xy2 = xz2 = L
             wx1 = inputs["platform_elem_Px1"][:nelem, k]
             wx2 = inputs["platform_elem_Px2"][:nelem, k]
             wy1 = inputs["platform_elem_Py1"][:nelem, k]
@@ -304,7 +305,7 @@ class FrameAnalysis(om.ExplicitComponent):
             outputs["platform_Mzz"][:nelem, k] = forces.Txx[k, 1::2]
 
 
-class TowerModal(om.ExplicitComponent):
+class TowerModal(ExplicitComponent):
     """
     Run Frame3DD on the floating tower for frequencies and mode shapes only
 
@@ -401,16 +402,41 @@ class TowerModal(om.ExplicitComponent):
         nodes = pyframe3dd.NodeData(node, xyz[:, 0], xyz[:, 1], xyz[:, 2], r)
         # -----------------------------------
 
+        # ------ platform and RNA, as rigid masses ------------
+        # Scale the physical mass and moment of inertia with the added mass
+        m_platform = np.scalar(inputs["platform_mass"])
+        m_fact1 = (inputs["platform_added_mass"][:3] / m_platform).max()
+        m_fact2 = (inputs["platform_added_mass"][3:] / inputs["platform_I_total"][:3]).max()
+        m_add = np.array([(1 + m_fact1) * m_platform, np.scalar(inputs["rna_mass"])])
+        # Offsets of the mass centers from the nodes, and moments of inertia about the nodes
+        cg_platform = inputs["platform_total_center_of_mass"] - xyz[0, :]
+        I_platform = util.assembleI((1 + m_fact2) * inputs["platform_I_total"]) + m_add[0] * (
+            np.dot(cg_platform, cg_platform) * np.eye(3) - np.outer(cg_platform, cg_platform)
+        )
+        cg_add = np.c_[cg_platform, inputs["rna_cg"]]
+        I_add = np.c_[util.unassembleI(I_platform), inputs["rna_I"]]
+
+        # Weight of tower and RNA, which the platform carries: the weight compresses the tower and lowers its frequencies
+        L = np.sqrt(np.sum(np.diff(xyz, axis=0) ** 2, axis=1))
+        m_tower = inputs["tower_rho"] * inputs["tower_A"] * L
+        arms = np.r_[0.5 * (xyz[1:, :] + xyz[:-1, :]), [xyz[-1, :] + inputs["rna_cg"]]] - xyz[0, :]
+        weights = np.zeros((n, 3))
+        weights[:, 2] = -gravity * np.r_[m_tower, inputs["rna_mass"]]
+        support_F = -np.sum(weights, axis=0)
+        support_M = -np.sum(np.cross(arms, weights), axis=0)
+        # -----------------------------------
+
         # ------ reaction data ------------
-        # free-free (no reactions)
-        rnode = np.array([], dtype=np.int_)
-        kx = ky = kz = ktx = kty = ktz = rnode
-        reactions = pyframe3dd.ReactionData(rnode, kx, ky, kz, ktx, kty, ktz, rigid=RIGID)
-        # rnode = np.array([1], dtype=np.int_)
-        # moorK = np.abs(np.diag(inputs["mooring_stiffness"]))
-        # reactions = pyframe3dd.ReactionData(
-        #    rnode, [moorK[0]], [moorK[1]], [moorK[2]], [moorK[3]], [moorK[4]], [moorK[5]], rigid=RIGID
-        # )
+        # The support forces keep the balance.  Weak springs in place of the hydrostatic and mooring stiffness make the
+        # structure stable.  They give rigid-body frequencies far below those of the tower.
+        omega = 2 * np.pi * 0.005
+        k_move = np.sum(m_add) * omega**2
+        k_turn = -2.0 * np.sum(arms[:, 2] * weights[:, 2])
+        k_yaw = (I_platform[2, 2] + inputs["rna_I"][2]) * omega**2
+        rnode = np.array([1], dtype=np.int_)
+        reactions = pyframe3dd.ReactionData(
+            rnode, *[np.array([k]) for k in (k_move, k_move, k_move, k_turn, k_turn, k_yaw)], rigid=RIGID
+        )
         # -----------------------------------
 
         # ------ frame element data ------------
@@ -450,75 +476,52 @@ class TowerModal(om.ExplicitComponent):
         # ----------------------------
 
         # ------ static load case 1 ------------
-        # gravity in the X, Y, Z, directions (global)
-        gx = 0.0
-        gy = 0.0
-        gz = -gravity
-        load = pyframe3dd.StaticLoadCase(gx, gy, gz)
+        load = pyframe3dd.StaticLoadCase(0.0, 0.0, -gravity)
+        load.changePointLoads(rnode, *[np.array([f]) for f in (*support_F, *support_M)])
         myframe.addLoadCase(load)
 
-        # Added mass
-        cg_add = np.c_[inputs["platform_total_center_of_mass"], inputs["rna_cg"]]
-        add_gravity = False
-        mID = np.array([1, n - 1], dtype=np.int_)
-        # Scale the physical mass with the added mass
-        m_fact1 = (inputs["platform_added_mass"][:3] / inputs["platform_mass"][0]).max()
-        m_add = np.r_[(1 + m_fact1) * inputs["platform_mass"], inputs["rna_mass"]].flatten()
-        # Scale the physical moment of inertia with the added mass
-        m_fact2 = (inputs["platform_added_mass"][3:] / inputs["platform_I_total"][:3]).max()
-        I_add = np.c_[(1 + m_fact2) * inputs["platform_I_total"], inputs["rna_I"]]
-        myframe.changeExtraNodeMass(
-            mID,
-            m_add,
-            I_add[0, :],
-            I_add[1, :],
-            I_add[2, :],
-            I_add[3, :],
-            I_add[4, :],
-            I_add[5, :],
-            cg_add[0, :],
-            cg_add[1, :],
-            cg_add[2, :],
-            add_gravity,
-        )
+        # The weight of the platform is in balance with buoyancy
+        myframe.changeExtraNodeMass(np.array([1, n], dtype=np.int_), m_add, *I_add, *cg_add, [False, True])
 
         # Debugging
         # myframe.write("floating_tower_debug.3dd")
         # -----------------------------------
         # run the analysis
-        try:
-            _, _, _, _, _, modal = myframe.run()
+        _, _, _, _, _, modal = myframe.run()
 
-            # natural frequncies
-            freq = modal.freq
-            freq = freq[freq > 1e-1]
-            if len(freq) >= NFREQ:
-                outputs["f1"] = freq[0]
-                outputs["f2"] = freq[1]
-                outputs["structural_frequencies"] = freq[:NFREQ]
+        # natural frequencies without the rigid-body modes
+        freq = modal.freq
+        freq = freq[freq > 1e-1]
+        outputs["f1"] = freq[0]
+        outputs["f2"] = freq[1]
+        outputs["structural_frequencies"] = freq[:NFREQ]
 
-                # Get all mode shapes in batch
-                NFREQ2 = int(NFREQ / 2)
-                myzmpf = 1e-7*modal.zmpf # zmpf is buggy here, so suppressing it
-                freq_x, freq_y, freq_z, mshapes_x, mshapes_y, mshapes_z = util.get_xyz_mode_shapes(
-                    xyz[:, 2], modal.freq,
-                    modal.xdsp, modal.ydsp, modal.zdsp,
-                    modal.xmpf, modal.ympf, myzmpf, #modal.zmpf,
-                    base_slope0=False,
-                    skip_duplicates=frame3dd_opt["skip_duplicate_modes"]
-                )
+        # Get all mode shapes in batch
+        NFREQ2 = int(NFREQ / 2)
+        freq_x, freq_y, freq_z, mshapes_x, mshapes_y, mshapes_z = util.get_xyz_mode_shapes(
+            xyz[:, 2],
+            modal.freq,
+            modal.xdsp,
+            modal.ydsp,
+            modal.zdsp,
+            modal.xmpf,
+            modal.ympf,
+            modal.zmpf,
+            base_slope0=False,
+            skip_duplicates=frame3dd_opt["skip_duplicate_modes"],
+            energy=modal.energy,
+            zrot=modal.zrot,
+        )
 
-                outputs["fore_aft_freqs"] = freq_x[:NFREQ2]
-                outputs["side_side_freqs"] = freq_y[:NFREQ2]
-                outputs["torsion_freqs"] = freq_z[:NFREQ2]
-                outputs["fore_aft_modes"] = mshapes_x[:NFREQ2, :]
-                outputs["side_side_modes"] = mshapes_y[:NFREQ2, :]
-                outputs["torsion_modes"] = mshapes_z[:NFREQ2, :]
-        except Exception:
-            pass
+        outputs["fore_aft_freqs"] = freq_x[:NFREQ2]
+        outputs["side_side_freqs"] = freq_y[:NFREQ2]
+        outputs["torsion_freqs"] = freq_z[:NFREQ2]
+        outputs["fore_aft_modes"] = mshapes_x[:NFREQ2, :]
+        outputs["side_side_modes"] = mshapes_y[:NFREQ2, :]
+        outputs["torsion_modes"] = mshapes_z[:NFREQ2, :]
 
 
-class FloatingPost(om.ExplicitComponent):
+class FloatingPost(ExplicitComponent):
     # Perform post structural design checks for the floating platform frame (all members)
     # Mainly vonMises stress criteria and buckling check
     # Every member has diameter and side lengths (a and b) variables but circular members have zeros for side-lengths

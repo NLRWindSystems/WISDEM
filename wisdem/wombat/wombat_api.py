@@ -1,6 +1,8 @@
 """Provides WISDEM's WOMBAT API."""
 
 import openmdao.api as om
+
+from wisdem.commonse.component import ExplicitComponent
 from wombat import Simulation
 from wombat.core.library import DEFAULT_DATA, load_yaml, load_weather
 
@@ -32,8 +34,11 @@ class Wombat(om.Group):
         )
 
 
-class WombatWisdem(om.ExplicitComponent):
+class WombatWisdem(ExplicitComponent):
     """WOMBAT-WISDEM Fixed Substructure API."""
+
+    derivative_method = "fd"  # the model rounds and works with tables, so that complex step is not possible
+    fd_step = 1e-3
 
     def initialize(self):
         """Initialize the API."""

@@ -3,7 +3,7 @@ Simple interpolant based on Andrew Ning's implementation of Akima splines.
 Includes derivatives wrt training points.  Akima spline is regenerated during each compute.
 https://github.com/andrewning/akima
 """
-import numpy as np
+import wisdem.commonse.cnumpy as np
 
 
 def abs_smooth_dv(x, x_deriv, delta_x):

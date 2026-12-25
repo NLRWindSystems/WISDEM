@@ -1,10 +1,11 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 import logging
 
 import wisdem.commonse.utilities as util
 from wisdem.commonse import gravity
 from wisdem.commonse.cylinder_member import NULL, MEMMAX
+from wisdem.commonse.component import ExplicitComponent
 
 NNODES_MAX = 500  # 1000
 NELEM_MAX = 500  # 1000
@@ -13,7 +14,7 @@ EPS = 1e-6
 
 logger = logging.getLogger("wisdem/weis")
 
-class PlatformFrame(om.ExplicitComponent):
+class PlatformFrame(ExplicitComponent):
     def initialize(self):
         self.options.declare("options")
 
@@ -145,7 +146,8 @@ class PlatformFrame(om.ExplicitComponent):
             nodes_temp = np.append(nodes_temp, inode_xyz, axis=0)
 
         # Reveal connectivity by using mapping to unique node positions
-        nodes, idx, inv = np.unique(nodes_temp.round(8), axis=0, return_index=True, return_inverse=True)
+        _, idx, inv = np.unique(np.round(nodes_temp, 8), axis=0, return_index=True, return_inverse=True)
+        nodes = nodes_temp[idx, :]
         nnode = nodes.shape[0]
         outputs["platform_nodes"] = NULL * np.ones((NNODES_MAX, 3))
         outputs["platform_nodes"][:nnode, :] = nodes
@@ -188,13 +190,13 @@ class PlatformFrame(om.ExplicitComponent):
         Fnode = np.zeros((nnode, 3))
         for k in range(n_member):
             kname = opt['floating']['members']['name'][k]
-            icb = int(inputs[f"member{k}_{kname}:idx_cb"][0])
+            icb = int(np.real(inputs[f"member{k}_{kname}:idx_cb"][0]))
             iglob = self.node_mem2glob[(k, icb)]
             Fnode[iglob, 2] += inputs[f"member{k}_{kname}:buoyancy_force"][0]
 
         # Get transition piece inertial properties
         itrans_platform = util.closest_node(node_platform, inputs["transition_node"])
-        m_trans = float(inputs["transition_piece_mass"][0])
+        m_trans = np.scalar(inputs["transition_piece_mass"][0])
         r_trans = Rnode[itrans_platform]
         I_trans = m_trans * r_trans**2.0 * np.r_[0.5, 0.5, 1.0, np.zeros(3)]
         outputs["transition_piece_I"] = I_trans
@@ -399,7 +401,7 @@ class PlatformFrame(om.ExplicitComponent):
         outputs["platform_variable_capacity"] = variable_capacity
 
 
-class PlatformTurbineSystem(om.ExplicitComponent):
+class PlatformTurbineSystem(ExplicitComponent):
     def initialize(self):
         self.options.declare("options")
 

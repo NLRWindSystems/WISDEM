@@ -1,7 +1,9 @@
 import openmdao.api as om
 
+from wisdem.commonse.component import ExplicitComponent
 
-class PlantFinance(om.ExplicitComponent):
+
+class PlantFinance(ExplicitComponent):
     """
     Compute LCOE for the wind plant, formulas from https://doi.org/10.1016/j.tej.2021.106931
 
@@ -146,8 +148,6 @@ class PlantFinance(om.ExplicitComponent):
             desc="Profitability adjusted PLCOE is the product of a benchmark price and CBR, which is equal to LCOE divided by value factor. A lower PLCOE is more competitive. PLCOE ≤ benchmark price for economic viability.",
         )
 
-        self.declare_partials("*", "*")
-
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         # Unpack parameters
         t_rating = inputs["machine_rating"]
@@ -193,32 +193,15 @@ class PlantFinance(om.ExplicitComponent):
                     "WARNING: AEP is not computed properly or it is not connected to PlantFinanceSE. Both turbine_aep and park_aep are currently equal to 0 Wh. Check the connections to Plant_FinanceSE"
                 )
             park_aep = n_turbine * turb_aep * (1.0 - wlf)
-            dpark_dtaep = n_turbine * (1.0 - wlf)
-            dpark_dnturb = turb_aep * (1.0 - wlf)
-            dpark_dwlf = -n_turbine * turb_aep
-            dpark_dpaep = 0.0
         else:
             park_aep = inputs["plant_aep_in"]
-            dpark_dpaep = 1.0
-            dpark_dtaep = dpark_dnturb = dpark_dwlf = 0.0
 
         npr = n_turbine * t_rating  # net park rating, used in net energy capture calculation below
-        dnpr_dnturb = t_rating
-        dnpr_dtrating = n_turbine
 
         nec = park_aep / npr  # net energy rating, per COE report
-        dnec_dwlf = dpark_dwlf / npr
-        dnec_dtaep = dpark_dtaep / npr
-        dnec_dpaep = dpark_dpaep / npr
-        dnec_dnturb = dpark_dnturb / npr - dnpr_dnturb * nec / npr
-        dnec_dtrating = -dnpr_dtrating * nec / npr
 
         icc = (c_turbine + c_bos_turbine) / t_rating  # $/kW, changed per COE report
         c_opex = (c_opex_turbine) / t_rating  # $/kW, changed per COE report
-
-        dicc_dtrating = -icc / t_rating
-        dcopex_dtrating = -c_opex / t_rating
-        dicc_dcturb = dicc_dcbos = dcopex_dcopex = 1.0 / t_rating
 
         C = icc * fcr + c_opex
         E = nec
@@ -249,20 +232,6 @@ class PlantFinance(om.ExplicitComponent):
         outputs["roi"] = roi
         outputs["pm"] = pm
         outputs["plcoe"] = plcoe
-
-        self.J = {}
-        self.J["lcoe", "tcc_per_kW"] = dicc_dcturb * fcr / nec
-        self.J["lcoe", "turbine_number"] = -dnec_dnturb * lcoe / nec
-        self.J["lcoe", "bos_per_kW"] = dicc_dcbos * fcr / nec
-        self.J["lcoe", "opex_per_kW"] = dcopex_dcopex / nec
-        self.J["lcoe", "fixed_charge_rate"] = icc / nec
-        self.J["lcoe", "wake_loss_factor"] = -dnec_dwlf * lcoe / nec
-        self.J["lcoe", "turbine_aep"] = -dnec_dtaep * lcoe / nec
-        self.J["lcoe", "plant_aep_in"] = -dnec_dpaep * lcoe / nec
-        self.J["lcoe", "machine_rating"] = (dicc_dtrating * fcr + dcopex_dtrating) / nec - dnec_dtrating * lcoe / nec
-
-    def compute_partials(self, inputs, J, discrete_inputs):
-        J = self.J
 
 
 # OpenMDAO group to execute the plant finance SE model as a standalone

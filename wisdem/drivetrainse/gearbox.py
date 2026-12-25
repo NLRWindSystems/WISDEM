@@ -1,4 +1,5 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
+from wisdem.commonse.component import ExplicitComponent
 import openmdao.api as om
 from scipy.optimize import minimize
 
@@ -68,7 +69,7 @@ def volumeEPP(x, n_planets, torque, Kr1=Kr):
 # -----------------------------------
 
 
-class Gearbox(om.ExplicitComponent):
+class Gearbox(ExplicitComponent):
     """
     The gearbox design follows the general approach of the previous DriveSE implementation, however
     with code improvements, the results will likely be different than prior versions.  The gearbox is
@@ -149,9 +150,9 @@ class Gearbox(om.ExplicitComponent):
         config = discrete_inputs["gear_configuration"]
         # shaft_factor = discrete_inputs['shaft_factor']
         n_planets = np.maximum(1.0, np.array(discrete_inputs["planet_numbers"]))
-        gear_ratio = float(inputs["gear_ratio"][0])
-        torque = float(inputs["rated_torque"][0])
-        rating = float(inputs["machine_rating"][0])
+        gear_ratio = np.scalar(inputs["gear_ratio"][0])
+        torque = np.scalar(inputs["rated_torque"][0])
+        rating = np.scalar(inputs["machine_rating"][0])
         n_stage = 3
         
         # Other gearbox elements that are just estimates: shrink disc and carrier
@@ -160,13 +161,13 @@ class Gearbox(om.ExplicitComponent):
         outputs["carrier_mass"] = m_shrink_disc + m_carrier
         
         # calculate mass properties
-        D_rotor = float(inputs["rotor_diameter"][0])
+        D_rotor = np.scalar(inputs["rotor_diameter"][0])
         
-        R_gearbox = float(inputs["gearbox_radius_user"][0])
+        R_gearbox = np.scalar(inputs["gearbox_radius_user"][0])
         if R_gearbox == 0.0:
             R_gearbox = 0.006 * D_rotor # assumed to be 0.6% of wind turbine rotor diameter, regression from Jan 30th, 2024
                 
-        L_gearbox = float(inputs["gearbox_length_user"][0])
+        L_gearbox = np.scalar(inputs["gearbox_length_user"][0])
         if L_gearbox == 0.0:
             L_gearbox = 0.015 * D_rotor # assumed to be 1.5% of wind turbine rotor diameter, regression from Jan 30th, 2024
 
@@ -181,7 +182,7 @@ class Gearbox(om.ExplicitComponent):
         outputs["carrier_I"] = outputs["carrier_mass"] * I[0] * np.array([1.0, 0.5, 0.5])  # Solid disk
 
         # Now determine gearbox mass
-        m_gearbox = float(inputs["gearbox_mass_user"][0])
+        m_gearbox = np.scalar(inputs["gearbox_mass_user"][0])
         
         if m_gearbox == 0.0 and self.options["gearbox_torque_density"] > 0.:
             # NOTE THIS IS DEFAULT BECAUSE WE TRUST IT MORE AND IT IS MUCH QUICKER
@@ -201,22 +202,24 @@ class Gearbox(om.ExplicitComponent):
             def constr2(x, ratio):
                 return ratio - np.prod(x)
 
-            x0 = gear_ratio ** (1.0 / n_stage) * np.ones(n_stage)
+            # The optimizer works with real numbers
+            ratio_goal, torque_goal = np.real(gear_ratio), np.real(torque)
+            x0 = np.real(ratio_goal ** (1.0 / n_stage) * np.ones(n_stage))
             bounds = [[2.01, 20.0], [2.01, 20.0], [2.01, 20.0]]
             const = [{}, {}]
             const[0]["type"] = "ineq"
             const[0]["fun"] = constr1
-            const[0]["args"] = [gear_ratio]
+            const[0]["args"] = [ratio_goal]
             const[1]["type"] = "ineq"
             const[1]["fun"] = constr2
-            const[1]["args"] = [gear_ratio]
+            const[1]["args"] = [ratio_goal]
             method = "cobyla"
             tol = 1e-3
 
             if config.lower() == "eep":
                 bounds[2][0] = 1.0
                 result = minimize(
-                    lambda x: volumeEEP(x, n_planets, torque),
+                    lambda x: np.real(volumeEEP(x, n_planets, torque_goal)),
                     x0,
                     method=method,  # bounds=bounds,
                     tol=tol,
@@ -227,10 +230,10 @@ class Gearbox(om.ExplicitComponent):
 
             elif config == "eep_3":
                 # fixes last stage ratio at 3
-                const[0]["args"] = const[1]["args"] = [gear_ratio / 3.0]
+                const[0]["args"] = const[1]["args"] = [ratio_goal / 3.0]
                 bounds[2][0] = 1.0
                 result = minimize(
-                    lambda x: volumeEEP(np.r_[x, 3.0], n_planets, torque),
+                    lambda x: np.real(volumeEEP(np.r_[x, 3.0], n_planets, torque_goal)),
                     x0[:2],
                     method=method,  # bounds=bounds,
                     tol=tol,
@@ -241,10 +244,10 @@ class Gearbox(om.ExplicitComponent):
 
             elif config == "eep_2":
                 # fixes final stage ratio at 2
-                const[0]["args"] = const[1]["args"] = [gear_ratio / 2.0]
+                const[0]["args"] = const[1]["args"] = [ratio_goal / 2.0]
                 bounds[2][0] = 1.0
                 result = minimize(
-                    lambda x: volumeEEP(np.r_[x, 2.0], n_planets, torque),
+                    lambda x: np.real(volumeEEP(np.r_[x, 2.0], n_planets, torque_goal)),
                     x0[:2],
                     method=method,  # bounds=bounds,
                     tol=tol,
@@ -257,7 +260,7 @@ class Gearbox(om.ExplicitComponent):
                 bounds[1][0] = 1.0
                 bounds[2][0] = 1.0
                 result = minimize(
-                    lambda x: volumeEPP(x, n_planets, torque),
+                    lambda x: np.real(volumeEPP(x, n_planets, torque_goal)),
                     x0,
                     method=method,  # bounds=bounds,
                     tol=tol,
@@ -265,6 +268,12 @@ class Gearbox(om.ExplicitComponent):
                     options={"maxiter": 100, "disp": False},
                 )
                 ratio_stage = result.x
+
+            # At the optimum, the mass changes in the same way for all changes of the stages that give the wanted ratio
+            free = 2 if config in ["eep_2", "eep_3"] else n_stage
+            ratio_stage = ratio_stage * np.r_[
+                np.ones(free) * (gear_ratio / ratio_goal) ** (1.0 / free), np.ones(n_stage - free)
+            ]
 
             # Get final volume
             if config.lower().find("eep") >= 0:

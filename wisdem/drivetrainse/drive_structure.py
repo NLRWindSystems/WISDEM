@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # encoding: utf-8
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 import wisdem.pyframe3dd.pyframe3dd as frame3dd
@@ -10,6 +10,7 @@ from wisdem.commonse.csystem import DirectionVector
 from wisdem.commonse.utilities import find_nearest, nodal2sectional
 from wisdem.commonse.cross_sections import Tube, IBeam
 from wisdem.commonse.utilization_constraints import TubevonMisesStressUtilization
+from wisdem.commonse.component import ExplicitComponent
 
 RIGID = 1
 FREE = 0
@@ -32,7 +33,7 @@ def tube_prop(s, Di, ti):
     return Tube(nodal2sectional(D)[0], nodal2sectional(t)[0])
 
 
-class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
+class Hub_Rotor_LSS_Frame(ExplicitComponent):
     """
     Run structural analysis of hub system with the generator rotor and main (LSS) shaft.
 
@@ -177,43 +178,43 @@ class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
         # Unpack inputs
         upwind = discrete_inputs["upwind"]
         Cup = -1.0 if upwind else 1.0
-        tilt = float(np.deg2rad(inputs["tilt"][0]))
+        tilt = np.scalar(np.deg2rad(inputs["tilt"][0]))
 
         s_lss = inputs["s_lss"]
         D_lss = inputs["lss_diameter"]
         t_lss = inputs["lss_wall_thickness"]
 
-        s_mb1 = float(inputs["s_mb1"][0])
-        s_mb2 = float(inputs["s_mb2"][0])
+        s_mb1 = np.scalar(inputs["s_mb1"][0])
+        s_mb2 = np.scalar(inputs["s_mb2"][0])
 
         if self.options["direct_drive"]:
-            s_rotor = float(inputs["s_rotor"][0])
-            m_rotor = float(inputs["generator_rotor_mass"][0])
+            s_rotor = np.scalar(inputs["s_rotor"][0])
+            m_rotor = np.scalar(inputs["generator_rotor_mass"][0])
             I_rotor = inputs["generator_rotor_I"]
 
-            m_brake = float(inputs["brake_mass"][0])
+            m_brake = np.scalar(inputs["brake_mass"][0])
             I_brake = inputs["brake_I"]
         else:
-            m_gearbox = float(inputs["gearbox_mass"][0])
+            m_gearbox = np.scalar(inputs["gearbox_mass"][0])
             I_gearbox = inputs["gearbox_I"]
 
-            m_carrier = float(inputs["carrier_mass"][0])
+            m_carrier = np.scalar(inputs["carrier_mass"][0])
             I_carrier = inputs["carrier_I"]
 
-        rho = float(inputs["lss_rho"][0])
-        E = float(inputs["lss_E"][0])
-        G = float(inputs["lss_G"][0])
-        sigma_y = float(inputs["lss_Xy"][0])
-        gamma_f = float(self.options["modeling_options"]["gamma_f"])
-        gamma_m = float(self.options["modeling_options"]["gamma_m"])
-        gamma_n = float(self.options["modeling_options"]["gamma_n"])
+        rho = np.scalar(inputs["lss_rho"][0])
+        E = np.scalar(inputs["lss_E"][0])
+        G = np.scalar(inputs["lss_G"][0])
+        sigma_y = np.scalar(inputs["lss_Xy"][0])
+        gamma_f = np.scalar(self.options["modeling_options"]["gamma_f"])
+        gamma_m = np.scalar(self.options["modeling_options"]["gamma_m"])
+        gamma_n = np.scalar(self.options["modeling_options"]["gamma_n"])
         gamma = gamma_f * gamma_m * gamma_n
 
-        m_hub = float(inputs["hub_system_mass"][0])
-        cm_hub = Cup*float(inputs["hub_system_cm"][0])
+        m_hub = np.scalar(inputs["hub_system_mass"][0])
+        cm_hub = Cup*np.scalar(inputs["hub_system_cm"][0])
         I_hub = inputs["hub_system_I"]
-        m_blades = float(inputs['blades_mass'][0])
-        cm_blades = Cup*float(inputs["blades_cm"][0])
+        m_blades = np.scalar(inputs['blades_mass'][0])
+        cm_blades = Cup*np.scalar(inputs["blades_cm"][0])
         I_blades = inputs["blades_I"]
         m_blades_hub = m_blades + m_hub + 1e-10
         cm_blades_hub = (m_blades*cm_blades + m_hub*cm_hub) / m_blades_hub
@@ -221,8 +222,8 @@ class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
         F_hub = inputs["F_aero_hub"]
         M_hub = inputs["M_aero_hub"]
 
-        torq_defl_allow = float(inputs["shaft_deflection_allowable"][0])
-        torq_angle_allow = float(inputs["shaft_angle_allowable"][0])
+        torq_defl_allow = np.scalar(inputs["shaft_deflection_allowable"][0])
+        torq_angle_allow = np.scalar(inputs["shaft_angle_allowable"][0])
 
         # ------- node data ----------------
         n = len(s_lss)
@@ -314,7 +315,7 @@ class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
         # ------------------------------------
 
         # ------- NO dynamic analysis ----------
-        # myframe.enableDynamics(NFREQ, discrete_inputs['Mmethod'], discrete_inputs['lump'], float(inputs['tol']), float(inputs['shift']))
+        # myframe.enableDynamics(NFREQ, discrete_inputs['Mmethod'], discrete_inputs['lump'], np.scalar(inputs['tol']), np.scalar(inputs['shift']))
         # ----------------------------
 
         # ------ static load cases ------------
@@ -416,7 +417,7 @@ class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
         outputs["lss_shear_load2stress"] = sh_load2stress
 
 
-class HSS_Frame(om.ExplicitComponent):
+class HSS_Frame(ExplicitComponent):
     """
     Run structural analysis of high speed shaft (HSS) between gearbox and generator (only for geared configurations).
 
@@ -499,30 +500,30 @@ class HSS_Frame(om.ExplicitComponent):
 
     def compute(self, inputs, outputs):
         # Unpack inputs
-        tilt = float(np.deg2rad(inputs["tilt"][0]))
+        tilt = np.scalar(np.deg2rad(inputs["tilt"][0]))
 
         s_hss = inputs["s_hss"]
         D_hss = inputs["hss_diameter"]
         t_hss = inputs["hss_wall_thickness"]
 
-        s_generator = float(inputs["s_generator"][0])
-        m_generator = float(inputs["generator_mass"][0])
+        s_generator = np.scalar(inputs["s_generator"][0])
+        m_generator = np.scalar(inputs["generator_mass"][0])
         I_generator = inputs["generator_I"]
 
-        m_brake = float(inputs["brake_mass"][0])
+        m_brake = np.scalar(inputs["brake_mass"][0])
         I_brake = inputs["brake_I"]
 
-        rho = float(inputs["hss_rho"][0])
-        E = float(inputs["hss_E"][0])
-        G = float(inputs["hss_G"][0])
-        sigma_y = float(inputs["hss_Xy"][0])
-        gamma_f = float(self.options["modeling_options"]["gamma_f"])
-        gamma_m = float(self.options["modeling_options"]["gamma_m"])
-        gamma_n = float(self.options["modeling_options"]["gamma_n"])
+        rho = np.scalar(inputs["hss_rho"][0])
+        E = np.scalar(inputs["hss_E"][0])
+        G = np.scalar(inputs["hss_G"][0])
+        sigma_y = np.scalar(inputs["hss_Xy"][0])
+        gamma_f = np.scalar(self.options["modeling_options"]["gamma_f"])
+        gamma_m = np.scalar(self.options["modeling_options"]["gamma_m"])
+        gamma_n = np.scalar(self.options["modeling_options"]["gamma_n"])
         gamma = gamma_f * gamma_m * gamma_n
 
         M_hub = inputs["M_aero_hub"]
-        gear_ratio = float(inputs["gear_ratio"][0])
+        gear_ratio = np.scalar(inputs["gear_ratio"][0])
 
         # ------- node data ----------------
         n = len(s_hss)
@@ -645,7 +646,7 @@ class HSS_Frame(om.ExplicitComponent):
             )
 
 
-class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
+class Nose_Stator_Bedplate_Frame(ExplicitComponent):
     """
     Run structural analysis of nose/turret with the generator stator and bedplate
 
@@ -822,7 +823,7 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
         # Unpack inputs
         upwind = discrete_inputs["upwind"]
         Cup = -1.0 if upwind else 1.0
-        tiltD = float(inputs["tilt"][0])
+        tiltD = np.scalar(inputs["tilt"][0])
         tiltR = np.deg2rad(tiltD)
 
         x_c = inputs["x_bedplate"]
@@ -841,24 +842,24 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
         x_nose *= Cup
         x_nose += x_c[-1]
 
-        s_mb1 = float(inputs["s_mb1"][0])
-        s_mb2 = float(inputs["s_mb2"][0])
-        m_mb1 = float(inputs["mb1_mass"][0])
-        m_mb2 = float(inputs["mb2_mass"][0])
+        s_mb1 = np.scalar(inputs["s_mb1"][0])
+        s_mb2 = np.scalar(inputs["s_mb2"][0])
+        m_mb1 = np.scalar(inputs["mb1_mass"][0])
+        m_mb2 = np.scalar(inputs["mb2_mass"][0])
         I_mb1 = inputs["mb1_I"]
         I_mb2 = inputs["mb2_I"]
 
-        s_stator = float(inputs["s_stator"][0])
-        m_stator = float(inputs["generator_stator_mass"][0])
+        s_stator = np.scalar(inputs["s_stator"][0])
+        m_stator = np.scalar(inputs["generator_stator_mass"][0])
         I_stator = inputs["generator_stator_I"]
 
-        rho = float(inputs["bedplate_rho"][0])
-        E = float(inputs["bedplate_E"][0])
-        G = float(inputs["bedplate_G"][0])
-        sigma_y = float(inputs["bedplate_Xy"][0])
-        gamma_f = float(self.options["modeling_options"]["gamma_f"])
-        gamma_m = float(self.options["modeling_options"]["gamma_m"])
-        gamma_n = float(self.options["modeling_options"]["gamma_n"])
+        rho = np.scalar(inputs["bedplate_rho"][0])
+        E = np.scalar(inputs["bedplate_E"][0])
+        G = np.scalar(inputs["bedplate_G"][0])
+        sigma_y = np.scalar(inputs["bedplate_Xy"][0])
+        gamma_f = np.scalar(self.options["modeling_options"]["gamma_f"])
+        gamma_m = np.scalar(self.options["modeling_options"]["gamma_m"])
+        gamma_n = np.scalar(self.options["modeling_options"]["gamma_n"])
         gamma = gamma_f * gamma_m * gamma_n
 
         F_mb1 = inputs["F_mb1"]
@@ -868,9 +869,9 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
         M_mb2 = inputs["M_mb2"]
         M_torq = inputs["M_torq"]
 
-        m_other = float(inputs["other_mass"][0])
-        stator_defl_allow = float(inputs["stator_deflection_allowable"][0])
-        stator_angle_allow = float(inputs["stator_angle_allowable"][0])
+        m_other = np.scalar(inputs["other_mass"][0])
+        stator_defl_allow = np.scalar(inputs["stator_deflection_allowable"][0])
+        stator_angle_allow = np.scalar(inputs["stator_angle_allowable"][0])
 
         # ------- node data ----------------
         n = len(x_c) + len(x_nose)
@@ -940,7 +941,7 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
         # ------------------------------------
 
         # ------- NO dynamic analysis ----------
-        # myframe.enableDynamics(NFREQ, discrete_inputs['Mmethod'], discrete_inputs['lump'], float(inputs['tol']), float(inputs['shift']))
+        # myframe.enableDynamics(NFREQ, discrete_inputs['Mmethod'], discrete_inputs['lump'], np.scalar(inputs['tol']), np.scalar(inputs['shift']))
         # ----------------------------
 
         # ------ static load cases ------------
@@ -1063,7 +1064,7 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
         outputs["constr_stator_angle"] = gamma * outputs["stator_angle"] / stator_angle_allow
 
 
-class Bedplate_IBeam_Frame(om.ExplicitComponent):
+class Bedplate_IBeam_Frame(ExplicitComponent):
     """
     Run structural analysis of bedplate in geared configuration with 2 X 2 parallel I beams providing support
 
@@ -1212,33 +1213,33 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
         # Unpack inputs
         upwind = discrete_inputs["upwind"]
         Cup = -1.0 if upwind else 1.0
-        D_top = float(inputs["D_top"][0])
-        tiltD = float(inputs["tilt"][0])
+        D_top = np.scalar(inputs["D_top"][0])
+        tiltD = np.scalar(inputs["tilt"][0])
         tiltR = np.deg2rad(tiltD)
         s_drive = inputs["s_drive"]
 
-        s_gear = float(inputs["s_gearbox"][0])
-        s_gen = float(inputs["s_generator"][0])
+        s_gear = np.scalar(inputs["s_gearbox"][0])
+        s_gen = np.scalar(inputs["s_generator"][0])
 
-        s_mb1 = float(inputs["s_mb1"][0])
-        s_mb2 = float(inputs["s_mb2"][0])
-        m_mb1 = float(inputs["mb1_mass"][0])
-        m_mb2 = float(inputs["mb2_mass"][0])
+        s_mb1 = np.scalar(inputs["s_mb1"][0])
+        s_mb2 = np.scalar(inputs["s_mb2"][0])
+        m_mb1 = np.scalar(inputs["mb1_mass"][0])
+        m_mb2 = np.scalar(inputs["mb2_mass"][0])
         I_mb1 = inputs["mb1_I"]
         I_mb2 = inputs["mb2_I"]
 
-        bed_w_flange = float(inputs["bedplate_flange_width"][0])
-        bed_t_flange = float(inputs["bedplate_flange_thickness"][0])
-        bed_h_web = float(inputs["bedplate_web_height"][0])
-        bed_t_web = float(inputs["bedplate_web_thickness"][0])
+        bed_w_flange = np.scalar(inputs["bedplate_flange_width"][0])
+        bed_t_flange = np.scalar(inputs["bedplate_flange_thickness"][0])
+        bed_h_web = np.scalar(inputs["bedplate_web_height"][0])
+        bed_t_web = np.scalar(inputs["bedplate_web_thickness"][0])
 
-        rho = float(inputs["bedplate_rho"][0])
-        E = float(inputs["bedplate_E"][0])
-        G = float(inputs["bedplate_G"][0])
-        sigma_y = float(inputs["bedplate_Xy"][0])
-        gamma_f = float(self.options["modeling_options"]["gamma_f"])
-        gamma_m = float(self.options["modeling_options"]["gamma_m"])
-        gamma_n = float(self.options["modeling_options"]["gamma_n"])
+        rho = np.scalar(inputs["bedplate_rho"][0])
+        E = np.scalar(inputs["bedplate_E"][0])
+        G = np.scalar(inputs["bedplate_G"][0])
+        sigma_y = np.scalar(inputs["bedplate_Xy"][0])
+        gamma_f = np.scalar(self.options["modeling_options"]["gamma_f"])
+        gamma_m = np.scalar(self.options["modeling_options"]["gamma_m"])
+        gamma_n = np.scalar(self.options["modeling_options"]["gamma_n"])
         gamma = gamma_f * gamma_m * gamma_n
 
         F_mb1 = inputs["F_mb1"]
@@ -1250,9 +1251,9 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
         M_gear = inputs["M_torq"]
         M_gen = inputs["M_generator"]
 
-        m_other = float(inputs["other_mass"][0])
-        stator_defl_allow = float(inputs["stator_deflection_allowable"][0])
-        stator_angle_allow = float(inputs["stator_angle_allowable"][0])
+        m_other = np.scalar(inputs["other_mass"][0])
+        stator_defl_allow = np.scalar(inputs["stator_deflection_allowable"][0])
+        stator_angle_allow = np.scalar(inputs["stator_angle_allowable"][0])
 
         # ------- node data ----------------
         n = len(s_drive)
@@ -1295,7 +1296,7 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
 
         A_plate = As_plate = S_plate = C_plate = I_plate = 1e3 * plate1s
         rho_plate = 1e-6 * plate1s
-        E_plate = G_plate = 1e16 * plate1s
+        E_plate = G_plate = 1e12 * plate1s  # with the large section, 1e4 times stiffer than the beams; more only adds rounding errors
 
         Ax = np.r_[myI.Area * myones, myI.Area * myones, A_plate, A_plate]
         Asy = np.r_[myI.Asx * myones, myI.Asx * myones, As_plate, As_plate]
@@ -1340,7 +1341,7 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
         # ------------------------------------
 
         # ------- NO dynamic analysis ----------
-        # myframe.enableDynamics(NFREQ, discrete_inputs['Mmethod'], discrete_inputs['lump'], float(inputs['tol']), float(inputs['shift']))
+        # myframe.enableDynamics(NFREQ, discrete_inputs['Mmethod'], discrete_inputs['lump'], np.scalar(inputs['tol']), np.scalar(inputs['shift']))
         # ----------------------------
 
         # ------ static load cases ------------

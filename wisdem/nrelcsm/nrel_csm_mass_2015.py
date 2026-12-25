@@ -4,14 +4,15 @@ Copyright (c) NREL. All rights reserved.
 
 from __future__ import print_function
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 from wisdem.nrelcsm.nrel_csm_cost_2015 import Turbine_CostsSE_2015
+from wisdem.commonse.component import ExplicitComponent
 
 
 # --------------------------------------------------------------------
-class BladeMass(om.ExplicitComponent):
+class BladeMass(ExplicitComponent):
     """
     Compute blade mass of the form :math:`mass = k*diameter^b`.
     Value of :math:`k` was updated in 2015 to be 0.5.
@@ -76,7 +77,7 @@ class BladeMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class HubMass(om.ExplicitComponent):
+class HubMass(ExplicitComponent):
     """
     Compute hub mass in the form of :math:`mass = k*m_{blade} + b`.
     Value of :math:`k` was updated in 2015 to be 2.3.
@@ -116,7 +117,7 @@ class HubMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class PitchSystemMass(om.ExplicitComponent):
+class PitchSystemMass(ExplicitComponent):
     """
     Compute pitch bearing mass in the form of :math:`m_{bearing} = k*m_{blade}*nblade + b1`.
     Then compute pitch system mass, with bearing housing in the form of :math:`mass = (1+h)*m_{bearing} + b2`.
@@ -172,7 +173,7 @@ class PitchSystemMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class SpinnerMass(om.ExplicitComponent):
+class SpinnerMass(ExplicitComponent):
     """
     Compute spinner (nose cone) mass in the form of :math:`mass = k*diameter + b`.
     Value of :math:`k` was updated in 2015 to be 15.5.
@@ -211,7 +212,7 @@ class SpinnerMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class LowSpeedShaftMass(om.ExplicitComponent):
+class LowSpeedShaftMass(ExplicitComponent):
     """
     Compute low speed shaft mass in the form of :math:`mass = k*(m_{blade}*power)^b1 + b2`.
     Value of :math:`k` was updated in 2015 to be 13.
@@ -261,7 +262,7 @@ class LowSpeedShaftMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class BearingMass(om.ExplicitComponent):
+class BearingMass(ExplicitComponent):
     """
     Compute main bearing mass (single bearing) in the form of :math:`mass = k*diameter^b`.
     Value of :math:`k` was updated in 2015 to be 1e-4.
@@ -301,7 +302,7 @@ class BearingMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class RotorTorque(om.ExplicitComponent):
+class RotorTorque(ExplicitComponent):
     """
     Computed rated rpm and rotor torque from rated power, rotor diameter, max tip speed, and drivetrain efficiency.
     Rotor torque will be used to size other drivetrain components, such as the generator.
@@ -347,7 +348,7 @@ class RotorTorque(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class GearboxMass(om.ExplicitComponent):
+class GearboxMass(ExplicitComponent):
     """
     Compute gearbox mass in the form of :math:`mass = k*torque^b`.
     Value of :math:`k` was updated in 2015 to be 113.
@@ -380,7 +381,7 @@ class GearboxMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class BrakeMass(om.ExplicitComponent):
+class BrakeMass(ExplicitComponent):
     """
     Compute brake mass in the form of :math:`mass = k*torque`.
     Value of :math:`k` was updated in 2020 to be 0.00122.
@@ -414,7 +415,7 @@ class BrakeMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class HighSpeedShaftMass(om.ExplicitComponent):
+class HighSpeedShaftMass(ExplicitComponent):
     """
     Compute high speed shaft mass in the form of :math:`mass = k*power`.
     Value of :math:`k` was updated in 2015 to be 0.19894.
@@ -447,7 +448,7 @@ class HighSpeedShaftMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class GeneratorMass(om.ExplicitComponent):
+class GeneratorMass(ExplicitComponent):
     """
     Compute generator mass in the form of :math:`mass = k*power + b`.
     Value of :math:`k` was updated in 2015 to be 2.3 (for rating in kW).
@@ -486,7 +487,7 @@ class GeneratorMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class BedplateMass(om.ExplicitComponent):
+class BedplateMass(ExplicitComponent):
     """
     Compute bedplate mass in the form of :math:`mass = diameter^b`.
     Value of :math:`b` was updated in 2015 to be 2.2.
@@ -520,7 +521,7 @@ class BedplateMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class YawSystemMass(om.ExplicitComponent):
+class YawSystemMass(ExplicitComponent):
     """
     Compute yaw system mass in the form of :math:`mass = k*diameter^b`.
     The values of the constants were NOT updated in 2015 and are the same as the original CSM.
@@ -565,7 +566,7 @@ class YawSystemMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class HydraulicCoolingMass(om.ExplicitComponent):
+class HydraulicCoolingMass(ExplicitComponent):
     """
     Compute hydraulic cooling mass in the form of :math:`mass = k*power`.
     The values of the constants were NOT updated in 2015 and are the same as the original CSM.
@@ -600,7 +601,7 @@ class HydraulicCoolingMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class NacelleCoverMass(om.ExplicitComponent):
+class NacelleCoverMass(ExplicitComponent):
     """
     Compute nacelle cover mass in the form of :math:`mass = k*power + b`.
     The values of the constants were NOT updated in 2015 and are the same as the original CSM.
@@ -643,7 +644,7 @@ class NacelleCoverMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class PlatformsMainframeMass(om.ExplicitComponent):
+class PlatformsMainframeMass(ExplicitComponent):
     """
     Compute platforms mass in the form of :math:`mass = k*m_{bedplate}` and
     crane mass as 3000kg, if flagged by the user.
@@ -698,7 +699,7 @@ class PlatformsMainframeMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class TransformerMass(om.ExplicitComponent):
+class TransformerMass(ExplicitComponent):
     """
     Compute transformer mass in the form of :math:`mass = k*power + b`.
     Value of :math:`k` was updated in 2015 to be 1.915 (for rating in kW).
@@ -737,7 +738,7 @@ class TransformerMass(om.ExplicitComponent):
 
 
 # --------------------------------------------------------------------
-class TowerMass(om.ExplicitComponent):
+class TowerMass(ExplicitComponent):
     """
     Compute tower mass in the form of :math:`mass = k*H_{hub}^b`.
     Value of :math:`k` was updated in 2015 to be 19.828.
@@ -776,7 +777,7 @@ class TowerMass(om.ExplicitComponent):
 
 
 # Turbine mass adder
-class TurbineMassAdder(om.ExplicitComponent):
+class TurbineMassAdder(ExplicitComponent):
     """
     Aggregates all components masses into category labels of hub system, rotor, nacelle, and tower.
 

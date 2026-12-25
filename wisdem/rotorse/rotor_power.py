@@ -5,20 +5,22 @@ Nikhar J. Abbas, Pietro Bortolotti
 January 2020
 """
 
+import functools
 import logging
 
-import numpy as np
-from openmdao.api import Group, ExplicitComponent
-from scipy.optimize import brentq, minimize, minimize_scalar
-from scipy.interpolate import PchipInterpolator
+import wisdem.commonse.cnumpy as np
+from openmdao.api import Group
+from scipy.optimize import minimize_scalar
+from wisdem.commonse.cnumpy import PchipInterpolator
 
 from wisdem.ccblade.Polar import Polar
-from wisdem.ccblade.ccblade import CCBlade, CCAirfoil
-from wisdem.commonse.utilities import smooth_abs, smooth_min, linspace_with_deriv
+from wisdem.ccblade.ccblade_component import make_rotor
+from wisdem.commonse.utilities import smooth_abs, smooth_min
 from wisdem.commonse.distribution import WeibullWithMeanCDF
+from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.solvers import brentq
 
 logger = logging.getLogger("wisdem/weis")
-TOL = 1e-3
 
 
 class RotorPower(Group):
@@ -103,8 +105,8 @@ class GustETM(ExplicitComponent):
         self.add_output("V_gust", val=0.0, units="m/s", desc="gust wind speed")
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
-        V_mean = float(inputs["V_mean"][0])
-        V_hub = float(inputs["V_hub"][0])
+        V_mean = np.scalar(inputs["V_mean"][0])
+        V_hub = np.scalar(inputs["V_hub"][0])
         std = self.options["std"]
         turbulence_class = discrete_inputs["turbulence_class"]
 
@@ -153,6 +155,7 @@ class ComputePowerCurve(ExplicitComponent):
         self.fix_pitch_regI12 = modeling_options["WISDEM"]["RotorSE"]["fix_pitch_regI12"]
         self.n_pc = modeling_options["WISDEM"]["RotorSE"]["n_pc"]
         self.n_pc_spline = modeling_options["WISDEM"]["RotorSE"]["n_pc_spline"]
+        self._solution = None  # the last operating points
 
         # parameters
         self.add_input("v_min", val=0.0, units="m/s", desc="cut-in wind speed")
@@ -282,7 +285,6 @@ class ComputePowerCurve(ExplicitComponent):
         )
         self.add_output("rated_efficiency", val=1.0, desc="Efficiency at rated conditions")
 
-        # self.declare_partials('*', '*', method='fd', form='central', step=1e-6)
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         # Saving out inputs for easy debugging of troublesome cases
@@ -324,480 +326,111 @@ class ComputePowerCurve(ExplicitComponent):
                 shearExp=inputs["shearExp"],
                 nBlades=discrete_inputs["nBlades"],
             )
-        # Create Airfoil class instances
-        af = [None] * self.n_span
-        for i in range(self.n_span):
-            af[i] = CCAirfoil(
-                inputs["airfoils_aoa"],
-                inputs["airfoils_Re"],
-                inputs["airfoils_cl"][i, :, :],
-                inputs["airfoils_cd"][i, :, :],
-                inputs["airfoils_cm"][i, :, :],
-            )
+        self.ccblade = make_rotor(inputs, discrete_inputs)
+        one = lambda name: inputs[name][0]
 
-        self.ccblade = CCBlade(
-            inputs["r"],
-            inputs["chord"],
-            inputs["theta"],
-            af,
-            inputs["Rhub"][0],
-            inputs["Rtip"][0],
-            discrete_inputs["nBlades"],
-            inputs["rho"][0],
-            inputs["mu"][0],
-            inputs["precone"][0],
-            inputs["tilt"][0],
-            inputs["yaw"][0],
-            inputs["shearExp"][0],
-            inputs["hub_height"][0],
-            discrete_inputs["nSector"],
-            inputs["precurve"],
-            inputs["precurveTip"][0],
-            inputs["presweep"],
-            inputs["presweepTip"][0],
-            discrete_inputs["tiploss"],
-            discrete_inputs["hubloss"],
-            discrete_inputs["wakerotation"],
-            discrete_inputs["usecd"],
-        )
-
-        # JPJ: what is this grid for? Seems to be a special distribution of velocities
-        # for the hub
+        # Wind speeds, closer together in the middle of the range
         grid0 = np.cumsum(np.abs(np.diff(np.cos(np.linspace(-np.pi / 4.0, np.pi / 2.0, self.n_pc)))))
         grid1 = (grid0 - grid0[0]) / (grid0[-1] - grid0[0])
-        Uhub = grid1 * (inputs["v_max"][0] - inputs["v_min"][0]) + inputs["v_min"][0]
+        U = grid1 * (one("v_max") - one("v_min")) + one("v_min")
 
-        P_aero = np.zeros(Uhub.shape)
-        Cp_aero = np.zeros(Uhub.shape)
-        Ct_aero = np.zeros(Uhub.shape)
-        Cq_aero = np.zeros(Uhub.shape)
-        Cm_aero = np.zeros(Uhub.shape)
-        P = np.zeros(Uhub.shape)
-        Cp = np.zeros(Uhub.shape)
-        T = np.zeros(Uhub.shape)
-        Q = np.zeros(Uhub.shape)
-        M = np.zeros(Uhub.shape)
-        min_pitch = inputs["control_pitch"][0]
-        pitch = np.zeros(Uhub.shape) + min_pitch
-
-        # Unpack variables
-        P_rated = float(inputs["rated_power"][0])
-        # Rtip is passed without cone to CCBlade, which multiplies it by the cos(cone) internally, 
+        # Rtip is passed without cone to CCBlade, which multiplies it by the cos(cone) internally,
         # but it is also multiplied by cos(cone) to be used correctly in this script
-        Rtip_cone = float(inputs["Rtip"][0]) * np.cos(np.deg2rad(float(inputs["precone"][0])))
-        tsr = float(inputs["tsr_operational"][0])
-        driveType = discrete_inputs["drivetrainType"]
+        Rtip_cone = one("Rtip") * np.cos(np.deg2rad(one("precone")))
+        tsr = one("tsr_operational")
 
-        ## POWERCURVE PRELIMS ##
-        # Set rotor speed based on TSR
-        Omega_tsr = Uhub * tsr / Rtip_cone
+        # Maximum rotor speed (rad/s)- either by TS or by control input
+        limits = []
+        if one("max_allowable_blade_tip_speed") > 0.0:
+            limits.append(one("max_allowable_blade_tip_speed") / Rtip_cone)
+        if one("omega_max") > 0.0:
+            limits.append(one("omega_max") * np.pi / 30.0)
+        Omega_max = functools.reduce(np.minimum, limits, np.inf)
+        Omega_min = one("omega_min") * np.pi / 30.0
+        U_limit = Omega_max * Rtip_cone / tsr  # wind speed where the rotor reaches its maximum speed
 
-        # Determine maximum rotor speed (rad/s)- either by TS or by control input
-        if inputs["max_allowable_blade_tip_speed"][0] > 0.0 and inputs["omega_max"][0] > 0.0:
-            Omega_max = min([inputs["max_allowable_blade_tip_speed"][0] / Rtip_cone,
-                         float(inputs["omega_max"][0]) * np.pi / 30.0])
-        elif inputs["omega_max"][0] > 0.0:
-            Omega_max = float(inputs["omega_max"][0]) * np.pi / 30.0
-        elif inputs["max_allowable_blade_tip_speed"][0] > 0.0:
-            Omega_max = inputs["max_allowable_blade_tip_speed"][0] / Rtip_cone
-        else:
-            Omega_max = np.inf
+        # Rotor speed (rpm) from the tip speed ratio within the limits
+        def speed(U):
+            return np.maximum(np.minimum(U * tsr / Rtip_cone, Omega_max), Omega_min) * 30.0 / np.pi
 
-        # Apply maximum and minimum rotor speed limits
-        Omega_min = float(inputs["omega_min"][0]) * np.pi / 30.0
-        Omega = np.maximum(np.minimum(Omega_tsr, Omega_max), Omega_min)
-        Omega_rpm = Omega * 30.0 / np.pi
-
-        # Create table lookup of total drivetrain efficiency, where rpm is first column and second column is gearbox*generator
+        # Drivetrain efficiency as function of the rotor speed
         lss_rpm = inputs["lss_rpm"]
         gen_eff = inputs["generator_efficiency"]
         if not np.any(lss_rpm):
-            lss_rpm = np.linspace(np.maximum(0.1, Omega_rpm[0]), Omega_rpm[-1], self.n_pc - 1)
+            lss_rpm = np.linspace(np.maximum(0.1, speed(U[0])), speed(U[-1]), self.n_pc - 1)
             _, gen_eff = compute_P_and_eff(
-                P_rated * lss_rpm / lss_rpm[-1],
-                P_rated,
+                one("rated_power") * lss_rpm / lss_rpm[-1],
+                one("rated_power"),
                 np.zeros(self.n_pc - 1),
-                driveType,
+                discrete_inputs["drivetrainType"],
                 np.zeros((self.n_pc - 1, 2)),
             )
+        driveEta = one("gearbox_efficiency") * gen_eff
 
-        # driveEta  = np.c_[lss_rpm, float(inputs['gearbox_efficiency'])*gen_eff]
-        driveEta = float(inputs["gearbox_efficiency"][0]) * gen_eff
+        # The operating points are found with real numbers.  They are kept because derivatives are asked for at the same
+        # inputs many times.
+        key = [np.real(inputs[k]).ravel() for k in inputs] + [[hash(str(sorted(dict(discrete_inputs).items())))]]
+        key = np.concatenate(key)
+        if self._solution is None or not np.array_equal(key, self._solution[0]):
+            real = {k: np.real(inputs[k]) for k in inputs}
+            curve = _PowerCurve(make_rotor(real, discrete_inputs).rotor, np.real(lss_rpm), np.real(driveEta), real)
+            curve.speed = lambda U: np.real(speed(U))
+            curve.U_limit = np.real(U_limit)
+            self._solution = key, curve.find(np.real(U), self.fix_pitch_regI12, self.regulation_reg_III)
+        points = self._solution[1]
 
-        # Set baseline power production
-        myout, derivs = self.ccblade.evaluate(Uhub, Omega_tsr * 30.0 / np.pi, pitch, coefficients=True)
-        P_aero, T, Q, M, Cp_aero, Ct_aero, Cq_aero, Cm_aero = [
-            myout[key] for key in ["P", "T", "Q", "Mb", "CP", "CT", "CQ", "CMb"]
-        ]
-        # P, eff  = compute_P_and_eff(P_aero, P_rated, Omega_rpm, driveType, driveEta)
-        eff = np.interp(Omega_rpm, lss_rpm, driveEta)
-        P = P_aero * eff
-        Cp = Cp_aero * eff
-
-        # Find rated index and guess at rated speed
-        if P_aero[-1] > P_rated:
-            U_rated = np.interp(P_rated, P, Uhub)
-            i_rated = np.nonzero(U_rated <= Uhub)[0][0]
-        else:
-            U_rated = Uhub[-1] + 1e-6
-
-        # Find Region 3 index
-        found_rated = P_aero[-1] > P_rated
-        region3 = len(np.nonzero(P >= P_rated)[0]) > 0
-
-        # Guess at Region 2.5, but we will do a more rigorous search below
-        if Omega_max < Omega_tsr[-1]:
-            U_2p5 = np.interp(Omega[-1], Omega_tsr, Uhub)
-            outputs["V_R25"] = U_2p5
-        else:
-            U_2p5 = U_rated
-        region2p5 = U_2p5 < U_rated
-
-        # Initialize peak shaving thrust value, will be updated later
-        if inputs["peak_thrust_shaving"][0] < 1.:
-            peak_thrust_shaving = True
-            pts = inputs["peak_thrust_shaving"][0]
-        else:
-            peak_thrust_shaving = False
-        max_T = pts * T.max() if peak_thrust_shaving and found_rated else 1e16
-
-        ## REGION II.5 and RATED ##
-        # Solve for rated velocity
-        if found_rated:
-            i = i_rated
-
-            def const_Urated(x):
-                pitch_i = x[0]
-                Uhub_i = x[1]
-                Omega_i = min([Uhub_i * tsr / Rtip_cone, Omega_max])
-                Omega_i_rpm = Omega_i * 30.0 / np.pi
-                myout, _ = self.ccblade.evaluate([Uhub_i], [Omega_i_rpm], [pitch_i], coefficients=False)
-                P_aero_i = float(myout["P"][0])
-                # P_i,_  = compute_P_and_eff(P_aero_i.flatten(), P_rated, Omega_i_rpm, driveType, driveEta)
-                eff_i = np.interp(Omega_i_rpm, lss_rpm, driveEta)
-                if isinstance(eff_i, type(np.array([]))): eff_i = eff_i[0]
-                P_i = float(P_aero_i * eff_i)
-                return 1e-4 * (P_i - P_rated)
-
-            if region2p5:
-                # Have to search over both pitch and speed
-                x0 = [0.0, U_rated]
-                imin = max(i - 3, 0)
-                imax = min(i + 2, len(Uhub) - 1)
-                bnds = [[min_pitch, 15.0], [Uhub[imin] + TOL, Uhub[imax] - TOL]]
-                const = {}
-                const["type"] = "eq"
-                const["fun"] = const_Urated
-                params_rated = minimize(
-                    lambda x: x[1], x0, method="slsqp", bounds=bnds, constraints=const, tol=TOL, options={"maxiter": 20, "disp": False}
-                )
-
-                if params_rated.success and not np.isnan(params_rated.x[1]):
-                    U_rated = params_rated.x[1]
-                    pitch_rated = params_rated.x[0]
-                else:
-                    U_rated = U_rated  # Use guessed value earlier
-                    pitch_rated = min_pitch
-            else:
-                # Just search over speed
-                pitch_rated = min_pitch
-                i_Uhub = np.max([0, i - 2])
-                try:
-                    U_rated = brentq(
-                        lambda x: const_Urated([0.0, x]),
-                        Uhub[i_Uhub],
-                        Uhub[i + 2],
-                        xtol=1e-1 * TOL,
-                        rtol=1e-2 * TOL,
-                        maxiter=40,
-                        disp=False,
-                    )
-                except ValueError:
-                    U_rated = minimize_scalar(
-                        lambda x: np.abs(const_Urated([0.0, x])),
-                        bounds=[Uhub[i_Uhub], Uhub[i + 2]],
-                        method="bounded",
-                        options={"disp": False, "xatol": TOL, "maxiter": 40},
-                    )["x"]
-
-            Omega_tsr_rated = U_rated * tsr / Rtip_cone
-            Omega_rated = np.minimum(Omega_tsr_rated, Omega_max)
-            Omega_rpm_rated = Omega_rated * 30.0 / np.pi
-            myout, _ = self.ccblade.evaluate([U_rated], [Omega_rpm_rated], [pitch_rated], coefficients=True)
-            (
-                P_aero_rated,
-                T_rated,
-                Q_rated,
-                M_rated,
-                Cp_aero_rated,
-                Ct_aero_rated,
-                Cq_aero_rated,
-                Cm_aero_rated,
-            ) = [float(myout[key][0]) for key in ["P", "T", "Q", "Mb", "CP", "CT", "CQ", "CMb"]]
-            eff_rated = np.interp(Omega_rpm_rated, lss_rpm, driveEta)
-            Cp_rated = Cp_aero_rated * eff_rated
-            P_rated = P_rated
-
-            ## REGION II.5 and RATED with peak shaving##
-            if peak_thrust_shaving:
-                max_T = pts * T_rated
-
-                def const_Urated_Tpeak(x):
-                    pitch_i = x[0]
-                    Uhub_i = x[1]
-                    Omega_i = min([Uhub_i * tsr / Rtip_cone, Omega_max])
-                    Omega_i_rpm = Omega_i * 30.0 / np.pi
-                    myout, _ = self.ccblade.evaluate([Uhub_i], [Omega_i_rpm], [pitch_i], coefficients=False)
-                    P_aero_i = float(myout["P"][0])
-                    # P_i,_  = compute_P_and_eff(P_aero_i.flatten(), P_rated, Omega_i_rpm, driveType, driveEta)
-                    eff_i = np.interp(Omega_i_rpm, lss_rpm, driveEta)
-                    if isinstance(eff_i, type(np.array([]))): eff_i = eff_i[0]
-                    P_i = float(P_aero_i * eff_i)
-                    T_i = float(myout["T"][0])
-                    return 1e-4 * (P_i - P_rated), 1e-4 * (T_i - max_T)
-
-                # Have to search over both pitch and speed
-                x0 = [0.0, U_rated]
-                i_Uhub = np.max([0, i - 2])
-                bnds = [[min_pitch, 15.0], [Uhub[i_Uhub] + TOL, Uhub[-1] - TOL]]
-                const = {}
-                const["type"] = "eq"
-                const["fun"] = const_Urated_Tpeak
-                params_rated = minimize(
-                    lambda x: x[1], x0, method="slsqp", bounds=bnds, constraints=const, tol=TOL, options={"maxiter": 20, "disp": False}
-                )
-
-                if params_rated.success and not np.isnan(params_rated.x[1]):
-                    U_rated = params_rated.x[1]
-                    pitch_rated = params_rated.x[0]
-                else:
-                    U_rated = U_rated  # Use guessed value earlier
-                    pitch_rated = min_pitch
-
-                Omega_tsr_rated = U_rated * tsr / Rtip_cone
-                Omega_rated = np.minimum(Omega_tsr_rated, Omega_max)
-                Omega_rpm_rated = Omega_rated * 30.0 / np.pi
-                myout, _ = self.ccblade.evaluate([U_rated], [Omega_rpm_rated], [pitch_rated], coefficients=True)
-                (
-                    P_aero_rated,
-                    T_rated,
-                    Q_rated,
-                    M_rated,
-                    Cp_aero_rated,
-                    Ct_aero_rated,
-                    Cq_aero_rated,
-                    Cm_aero_rated,
-                ) = [float(myout[key][0]) for key in ["P", "T", "Q", "Mb", "CP", "CT", "CQ", "CMb"]]
-                eff_rated = np.interp(Omega_rpm_rated, lss_rpm, driveEta)
-                Cp_rated = Cp_aero_rated * eff_rated
-                P_rated = P_rated
-
+        # One Newton iteration, with complex numbers if the inputs are complex, makes them accurate and gives them the
+        # derivatives that follow from their equations.
+        curve = _PowerCurve(self.ccblade.rotor, lss_rpm, driveEta, inputs)
+        curve.speed, curve.U_limit = speed, U_limit
+        P_rated = one("rated_power")
+        if points["found"]:
+            max_T = None
+            if points["unshaved"] is not None:
+                U_rated, pitch_rated = curve.refine_rated(*points["unshaved"], max_T)
+                max_T = one("peak_thrust_shaving") * curve.run(U_rated, speed(U_rated), pitch_rated).T
+            U_rated, pitch_rated = curve.refine_rated(*points["rated"], max_T)
         else:
             # No rated conditions, so just assume last values
-            U_rated = Uhub[-1] + 1e-6
-            Omega_tsr_rated = Omega_tsr[-1]
-            Omega_rated = Omega[-1]
-            Omega_rpm_rated = Omega_rpm[-1]
-            pitch_rated = pitch[-1]
-            P_aero_rated = P_aero[-1]
-            P_rated = P[-1]
-            T_rated = T[-1]
-            Q_rated = Q[-1]
-            M_rated = M[-1]
-            Cp_rated = Cp[-1]
-            Cp_aero_rated = Cp_aero[-1]
-            Ct_aero_rated = Ct_aero[-1]
-            Cq_aero_rated = Cq_aero[-1]
-            Cm_aero_rated = Cm_aero[-1]
-            eff_rated = eff[-1]
+            max_T, U_rated, pitch_rated = None, U[-1] + 1e-6, None
+        Omega_rated = speed(U_rated if points["found"] else U[-1])
 
-        # Store rated speed in array
-        Uhub = np.r_[Uhub, U_rated]
-        isort = np.argsort(Uhub)
-        Uhub = Uhub[isort]
+        i_rated = points["i_rated"]
+        Uhub = np.r_[U[:i_rated], U_rated, U[i_rated:]]
+        Omega_rpm = np.r_[speed(U[:i_rated]), np.ones(self.n_pc - i_rated) * Omega_rated]
+        pitch = curve.refine_pitch(Uhub, Omega_rpm, points["pitch"], points["kind"], max_T)
+        if pitch_rated is not None:
+            pitch[i_rated] = pitch_rated
 
-        Omega_tsr = np.r_[Omega_tsr, Omega_tsr_rated][isort]
-        Omega = np.r_[Omega, Omega_rated][isort]
-        Omega_rpm = np.r_[Omega_rpm, Omega_rpm_rated][isort]
-        pitch = np.r_[pitch, pitch_rated][isort]
-        P_aero = np.r_[P_aero, P_aero_rated][isort]
-        P = np.r_[P, P_rated][isort]
-        T = np.r_[T, T_rated][isort]
-        Q = np.r_[Q, Q_rated][isort]
-        M = np.r_[M, M_rated][isort]
-        Cp = np.r_[Cp, Cp_rated][isort]
-        Cp_aero = np.r_[Cp_aero, Cp_aero_rated][isort]
-        Ct_aero = np.r_[Ct_aero, Ct_aero_rated][isort]
-        Cq_aero = np.r_[Cq_aero, Cq_aero_rated][isort]
-        Cm_aero = np.r_[Cm_aero, Cm_aero_rated][isort]
-        eff = np.r_[eff, eff_rated][isort]
-
-        i_rated = np.where(Uhub == U_rated)[0][0]
-        i_3 = np.minimum(i_rated + 1, self.n_pc)
-
-        # Set rated conditions for rest of powercurve
-        Omega[i_rated:] = Omega_rated  # Stay at this speed if hit rated too early
-        Omega_rpm = Omega * 30.0 / np.pi
-
-        ## REGION II ##
-        # Functions to be used inside of power maximization until Region 3
-        def maximizePower(pitch_i, Uhub_i, Omega_rpm_i, scaling_power):
-            myout, _ = self.ccblade.evaluate([Uhub_i], [Omega_rpm_i], [pitch_i], coefficients=False)
-            return -myout["P"] / scaling_power
-
-        def constr_Tmax(pitch_i, Uhub_i, Omega_rpm_i, scaling_thrust):
-            myout, _ = self.ccblade.evaluate([Uhub_i], [Omega_rpm_i], [pitch_i], coefficients=False)
-            return (max_T - float(myout["T"][0])) / scaling_thrust
-
-        # Maximize power until rated
-        for i in range(i_3):
-            # No need to optimize if already doing well or if flag
-            # fix_pitch_regI12, which locks pitch in region I 1/2, is on
-            # For the 1.04 value on thrust shaving, that is about the level of compliance we see for the Region 2.5
-            # points coming out of the optimization routines in the next block of code. This way, a Region 2 point that is
-            # at optimal TSR-rpm and 0-deg pitch but 1% over the thrust target can be allowed to stand.
-            if (
-                ((Omega[i] == Omega_tsr[i]) and not peak_thrust_shaving)
-                or ((Omega[i] == Omega_tsr[i]) and peak_thrust_shaving and (T[i]/max_T <= 1.04))
-                or ((Omega[i] == Omega_min) and self.fix_pitch_regI12)
-                or (found_rated and (i == i_rated))
-            ):
-                continue
-
-            # Find pitch value that gives highest power rating
-            pitch0 = pitch[i] if i == 0 else pitch[i - 1]
-            bnds = [max([min_pitch, pitch0 - 10.0]), max([min_pitch, pitch0 + 10.0])]
-            # For a successfull minimization, find the initial power value to nondimensionalize power and bring the figure of merit close to 1
-            myout, _ = self.ccblade.evaluate(Uhub[i], Omega_rpm[i], pitch0, coefficients=False)
-            # For better conditioning near cut-in, use rated values
-            scaling_power = 0.1*P_rated #myout["P"]
-            scaling_thrust = 0.1*T_rated #myout["T"]
-            if peak_thrust_shaving and found_rated and (Omega[i] <= Omega_tsr[i]):
-                # Have to constrain thrust in Region II.5
-                const = {}
-                const["type"] = "ineq"
-                const["fun"] = lambda x: constr_Tmax(x, Uhub[i], Omega_rpm[i], scaling_thrust)
-                params = minimize(
-                    lambda x: maximizePower(x, Uhub[i], Omega_rpm[i], scaling_power),
-                    pitch0,
-                    method="slsqp", #"cobyla",
-                    bounds=[bnds],
-                    constraints=const,
-                    tol=TOL,
-                    options={"maxiter": 20, "disp": False},  #'catol':0.01*max_T},
-                )
-                pitch[i] = params.x[0]
-            else:
-                # Only adjust pitch- should be mostly region I.5 for peak shaving and also II.5 for non-peak shaving
-                pitch[i] = minimize_scalar(
-                    lambda x: maximizePower(x, Uhub[i], Omega_rpm[i], scaling_power),
-                    bounds=bnds,
-                    method="bounded",
-                    options={"disp": False, "xatol": TOL, "maxiter": 40},
-                )["x"][0]
-                
-            # Find associated power
-            myout, _ = self.ccblade.evaluate([Uhub[i]], [Omega_rpm[i]], [pitch[i]], coefficients=True)
-            P_aero[i], T[i], Q[i], M[i], Cp_aero[i], Ct_aero[i], Cq_aero[i], Cm_aero[i] = [
-                myout[key][0] for key in ["P", "T", "Q", "Mb", "CP", "CT", "CQ", "CMb"]
-            ]
-            # P[i], eff[i] = compute_P_and_eff(P_aero[i], P_rated, Omega_rpm[i], driveType, driveEta)
-            eff[i] = np.interp(Omega_rpm[i], lss_rpm, driveEta)
-            P[i] = P_aero[i] * eff[i]
-            Cp[i] = Cp_aero[i] * eff[i]
-
-        ## REGION III ##
-        # JPJ: this part can be converted into a BalanceComp with a solver.
-        # This will be less expensive and allow us to get derivatives through the process.
-        if region3:
-            # Function to be used to stay at rated power in Region 3
-            def rated_power_dist(pitch_i, Uhub_i, Omega_rpm_i):
-                myout, _ = self.ccblade.evaluate([Uhub_i], [Omega_rpm_i], [pitch_i], coefficients=False)
-                P_aero_i = myout["P"]
-                eff_i = np.interp(Omega_rpm_i, lss_rpm, driveEta)
-                P_i = P_aero_i * eff_i
-                return 1e-4 * (P_i[0] - P_rated)
-
-            # Solve for Region 3 pitch
-            if self.regulation_reg_III:
-                for i in range(i_3, self.n_pc):
-                    pitch0 = pitch[i - 1]
-                    bnds = ([pitch0, pitch0 + 15.0],)
-                    try:
-                        pitch[i] = brentq(
-                            lambda x: rated_power_dist(x, Uhub[i], Omega_rpm[i]),
-                            bnds[0][0],
-                            bnds[0][1],
-                            xtol=1e-1 * TOL,
-                            rtol=1e-2 * TOL,
-                            maxiter=40,
-                            disp=False,
-                        )
-                    except ValueError:
-                        pitch[i] = minimize_scalar(
-                            lambda x: np.abs(rated_power_dist(x, Uhub[i], Omega_rpm[i])),
-                            bounds=bnds[0],
-                            method="bounded",
-                            options={"disp": False, "xatol": TOL, "maxiter": 40},
-                        )["x"]
-
-                    myout, _ = self.ccblade.evaluate([Uhub[i]], [Omega_rpm[i]], [pitch[i]], coefficients=True)
-                    P_aero[i], T[i], Q[i], M[i], Cp_aero[i], Ct_aero[i], Cq_aero[i], Cm_aero[i] = [
-                        myout[key][0] for key in ["P", "T", "Q", "Mb", "CP", "CT", "CQ", "CMb"]
-                    ]
-                    eff[i] = np.interp(Omega_rpm[i], lss_rpm, driveEta)
-                    P[i] = P_aero[i] * eff[i]
-                    Cp[i] = Cp_aero[i] * eff[i]
-                    # P[i]        = P_rated
-
-                    # If we are thrust shaving, then check if this is a point that must be modified
-                    if peak_thrust_shaving and T[i] >= max_T:
-                        myout, _ = self.ccblade.evaluate(Uhub[i], Omega_rpm[i], pitch0, coefficients=False)
-                        scaling_thrust = 0.1*float(myout["T"][0])
-                        const = {}
-                        const["type"] = "ineq"
-                        const["fun"] = lambda x: constr_Tmax(x, Uhub[i], Omega_rpm[i], scaling_thrust)
-                        params = minimize(
-                            lambda x: np.abs(rated_power_dist(x, Uhub[i], Omega_rpm[i])),
-                            pitch0,
-                            method="slsqp",
-                            bounds=bnds,
-                            constraints=const,
-                            tol=TOL,
-                            options={"maxiter": 20, "disp": False},
-                        )
-                        if params.success and not np.isnan(params.x[0]):
-                            pitch[i] = params.x[0]
-
-                        myout, _ = self.ccblade.evaluate([Uhub[i]], [Omega_rpm[i]], [pitch[i]], coefficients=True)
-                        P_aero[i], T[i], Q[i], M[i], Cp_aero[i], Ct_aero[i], Cq_aero[i], Cm_aero[i] = [
-                            myout[key][0] for key in ["P", "T", "Q", "Mb", "CP", "CT", "CQ", "CMb"]
-                        ]
-                        eff[i] = np.interp(Omega_rpm[i], lss_rpm, driveEta)
-                        P[i] = P_aero[i] * eff[i]
-                        Cp[i] = Cp_aero[i] * eff[i]
-                        # P[i]        = P_rated
-
-            else:
-                P[i_3:] = P_rated
-                P_aero[i_3:] = P_aero[i_3 - 1]
-                T[i_3:] = 0
-                Q[i_3:] = P[i_3:] / Omega[i_3:]
-                M[i_3:] = 0
-                pitch[i_3:] = 0
-                Cp[i_3:] = P[i_3:] / (0.5 * inputs["rho"][0]* np.pi * Rtip_cone**2 * Uhub[i_3:] ** 3)
-                Cp_aero[i_3:] = P_aero[i_3:] / (0.5 * inputs["rho"][0] * np.pi * Rtip_cone**2 * Uhub[i_3:] ** 3)
-                Ct_aero[i_3:] = 0
-                Cq_aero[i_3:] = 0
-                Cm_aero[i_3:] = 0
-
-        ## END POWERCURVE ##
+        # ---- evaluate all points ----
+        out = self.ccblade.rotor.evaluate(Uhub, Omega_rpm, pitch, coefficients="turbine")
+        eff = np.interp(Omega_rpm, lss_rpm, driveEta)
+        T, Q, M, P_aero, Cp_aero, Ct_aero, Cq_aero, Cm_aero = [
+            np.array(out[key]) for key in ["T", "Q", "Mb", "P", "CP", "CT", "CQ", "CMb"]
+        ]
+        P = P_aero * eff
+        Cp = Cp_aero * eff
+        if not points["found"]:  # a repeated point
+            for x in (T, Q, M, P_aero, P, Cp, Cp_aero, Ct_aero, Cq_aero, Cm_aero):
+                x[-1] = x[-2]
+        if points["found"] and not self.regulation_reg_III:
+            i_3 = np.arange(self.n_pc) > i_rated
+            wind = 0.5 * one("rho") * np.pi * Rtip_cone**2 * Uhub[i_3] ** 3
+            P[i_3] = P_rated
+            P_aero[i_3] = P_aero[i_rated]
+            Q[i_3] = P_rated / (Omega_rpm[i_3] * np.pi / 30.0)
+            Cp[i_3] = P_rated / wind
+            Cp_aero[i_3] = P_aero[i_rated] / wind
+            for x in (T, M, pitch, Ct_aero, Cq_aero, Cm_aero):
+                x[i_3] = 0.0
 
         # Store outputs
+        outputs["V"] = Uhub
+        outputs["Omega"] = Omega_rpm
+        outputs["pitch"] = pitch
         outputs["T"] = T
         outputs["Q"] = Q
-        outputs["Omega"] = Omega_rpm
-
+        outputs["M"] = M
         outputs["P"] = P
         outputs["Cp"] = Cp
         outputs["P_aero"] = P_aero
@@ -805,40 +438,156 @@ class ComputePowerCurve(ExplicitComponent):
         outputs["Ct_aero"] = Ct_aero
         outputs["Cq_aero"] = Cq_aero
         outputs["Cm_aero"] = Cm_aero
-        outputs["V"] = Uhub
-        outputs["M"] = M
-        outputs["pitch"] = pitch
 
-        outputs["rated_V"] = np.float64(U_rated)
-        outputs["rated_Omega"] = Omega_rpm_rated
-        outputs["rated_pitch"] = pitch_rated
-        outputs["rated_T"] = T_rated
-        outputs["rated_Q"] = Q_rated
-        outputs["rated_mech"] = P_aero_rated
-        outputs["rated_efficiency"] = eff_rated
+        if U_limit < U[-1]:
+            outputs["V_R25"] = U_limit
+        outputs["rated_V"] = U_rated
+        outputs["rated_Omega"] = Omega_rated
+        outputs["rated_pitch"] = pitch[i_rated]
+        outputs["rated_T"] = T[i_rated]
+        outputs["rated_Q"] = Q[i_rated]
+        outputs["rated_mech"] = P_aero[i_rated]
+        outputs["rated_efficiency"] = eff[i_rated]
 
-        self.ccblade.induction_inflow = True
-        tsr_vec = Omega_rpm / 30.0 * np.pi * Rtip_cone / Uhub
-        id_regII = np.argmin(abs(tsr_vec - inputs["tsr_operational"][0]))
-        ax_induct_rotor = np.zeros_like(Uhub)
-        for i in range(len(Uhub)):
-            loads, _ = self.ccblade.distributedAeroLoads(Uhub[i], Omega_rpm[i], pitch[i], 0.0)
+        # Flow along the blade
+        r = inputs["r"]
+        loads = self.ccblade.rotor.loads(Uhub, Omega_rpm, pitch, 0.0)
+        a = loads.a * r
+        outputs["ax_induct_rotor"] = np.sum(0.5 * (a[:, 1:] + a[:, :-1]) * np.diff(r), axis=1) * 2.0 / r[-1] ** 2.0
+        i = np.argmin(np.abs(Omega_rpm / 30.0 * np.pi * Rtip_cone / Uhub - tsr))
+        outputs["ax_induct_regII"] = loads.a[i]
+        outputs["tang_induct_regII"] = loads.ap[i]
+        outputs["aoa_regII"] = loads.alpha[i]
+        outputs["cl_regII"] = loads.cl[i]
+        outputs["cd_regII"] = loads.cd[i]
+        outputs["L_D"] = loads.cl[i] / loads.cd[i]
+        outputs["Cp_regII"] = Cp_aero[i]
+        outputs["Ct_regII"] = Ct_aero[i]
+
+
+class _PowerCurve:
+    """Pitch angles and rated wind speed of a regulated rotor.
+
+    The pitch angle at a wind speed is of one of these kinds:
+
+    - "fixed": the minimum pitch angle, where the rotor turns with the optimal tip speed ratio
+    - "best": maximum power, where the rotor speed is at one of its limits below rated power
+    - "thrust": the thrust is at its limit
+    - "power": rated power
+    - "limit": rated power at the wind speed where the rotor reaches its maximum speed
+    """
+
+    H = 1e-2  # step in the pitch angle (deg) for differences
+
+    def __init__(self, rotor, lss_rpm, efficiency, inputs):
+        self.rotor, self.lss_rpm, self.efficiency = rotor, lss_rpm, efficiency
+        self.P_rated, self.min_pitch = inputs["rated_power"][0], inputs["control_pitch"][0]
+        self.shaving = inputs["peak_thrust_shaving"][0]
+        self.Omega_min = inputs["omega_min"][0]
+        self.tsr, self.Rtip = inputs["tsr_operational"][0], inputs["Rtip"][0] * np.cos(np.deg2rad(inputs["precone"][0]))
+
+    def run(self, U, rpm, pitch):
+        res = self.rotor.evaluate(U, rpm, pitch)
+        res["P"] = res["P"] * np.interp(rpm, self.lss_rpm, self.efficiency)
+        return res
+
+    # ---- search with real numbers ----
+    def _pitch(self, U, start, max_T, fix_low_speed, rated_rpm=None):
+        """Pitch angle and kind at one wind speed.  Rated power is kept if rated_rpm, the rated rotor speed, is given."""
+        rpm = self.speed(U) if rated_rpm is None else rated_rpm
+        if rated_rpm is not None:
+            f = lambda x: self.run(U, rpm, x).P / self.P_rated - 1.0
             try:
-                # Numpy v1/2 clash
-                ax_induct_rotor[i] = 2. / inputs["r"][-1]**2. * np.trapezoid(loads['a'] * inputs["r"], inputs["r"])
-            except AttributeError:
-                ax_induct_rotor[i] = 2. / inputs["r"][-1]**2. * np.trapz(loads['a'] * inputs["r"], inputs["r"])
-            if i == id_regII:
-                # outputs
-                outputs["ax_induct_regII"] = loads["a"]
-                outputs["tang_induct_regII"] = loads["ap"]
-                outputs["aoa_regII"] = loads["alpha"]
-                outputs["cl_regII"] = loads["Cl"]
-                outputs["cd_regII"] = loads["Cd"]
-                outputs["L_D"] = loads["Cl"] / loads["Cd"]
-                outputs["Cp_regII"] = Cp_aero[i]
-                outputs["Ct_regII"] = Ct_aero[i]
-        outputs["ax_induct_rotor"] = ax_induct_rotor
+                pitch, kind = brentq(f, start, start + 15.0), "power"
+            except ValueError:
+                pitch, kind = minimize_scalar(lambda x: np.abs(f(x)), bounds=(start, start + 15.0), method="bounded").x, "fixed"
+        elif np.abs(rpm - U * self.tsr / self.Rtip * 30.0 / np.pi) < 1e-9 * rpm or (fix_low_speed and rpm <= self.Omega_min):
+            pitch, kind = self.min_pitch, "fixed"
+        else:
+            f = lambda x: -self.run(U, rpm, x).P / np.abs(self.P_rated)
+            bounds = self.min_pitch, max(self.min_pitch, start) + 10.0
+            pitch, kind = minimize_scalar(f, bounds=bounds, method="bounded", options={"xatol": 1e-5}).x, "best"
+            if pitch < self.min_pitch + 2 * self.H or f(self.min_pitch) <= f(pitch):
+                pitch, kind = self.min_pitch, "fixed"
+        if max_T is not None and self.run(U, rpm, pitch).T > max_T:
+            f = lambda x: self.run(U, rpm, x).T / max_T - 1.0
+            pitch, kind = brentq(f, pitch, pitch + 30.0), "thrust"
+        return pitch, kind
+
+    def _below_rated(self, U, max_T, fix):
+        """Points below rated power, and wind speed, pitch angle and kind at rated power or None."""
+        points = []
+        for i, Ui in enumerate(U):
+            x = self._pitch(Ui, points[-1][0] if points else self.min_pitch, max_T, fix)
+            if self.run(Ui, self.speed(Ui), x[0]).P >= self.P_rated:
+                if i == 0:
+                    raise ValueError("The rotor reaches rated power at the lowest wind speed")
+                start = points[-1][0]
+                at = lambda u: self._pitch(u, start, max_T, fix)
+                f = lambda u: self.run(u, self.speed(u), at(u)[0]).P / self.P_rated - 1.0
+                if U[i - 1] < self.U_limit <= Ui and f(self.U_limit * (1 - 1e-7)) < 0.0 <= f(self.U_limit * (1 + 1e-7)):
+                    # Power jumps where the rotor reaches its maximum speed, because the pitch angle changes from the
+                    # minimum to the best one.  Rated power is in between.
+                    pitch = [at(self.U_limit * (1 + x))[0] for x in (-1e-7, 1e-7)]
+                    g = lambda x: self.run(self.U_limit, self.speed(self.U_limit), x).P / self.P_rated - 1.0
+                    return points, (self.U_limit, brentq(g, *pitch), "limit")
+                U_rated = brentq(f, U[i - 1], Ui, xtol=1e-9)
+                return points, (U_rated, *at(U_rated))
+            points.append(x)
+        return points, None
+
+    def find(self, U, fix, region3):
+        points, rated = self._below_rated(U, None, fix)
+        found, unshaved, max_T = rated is not None, None, None
+        if found and self.shaving < 1.0:
+            unshaved = rated
+            max_T = self.shaving * self.run(rated[0], self.speed(rated[0]), rated[1]).T
+            points, rated = self._below_rated(U, max_T, fix)
+            if rated is None:  # the thrust limit keeps the rotor below rated power
+                raise ValueError("The rotor does not reach rated power with the limit on thrust from peak_thrust_shaving")
+        i_rated = len(points)
+        points.append((rated[1], rated[2].replace("limit", "power")) if found else points[-1])
+        if found:
+            rpm = self.speed(rated[0])
+            for Ui in U[i_rated:]:
+                points.append(self._pitch(Ui, points[-1][0], max_T, fix, rpm) if region3 else (0.0, "fixed"))
+        pitch, kind = map(np.array, zip(*points))
+        return dict(found=found, unshaved=unshaved, rated=rated, i_rated=i_rated, pitch=pitch, kind=kind)
+
+    # ---- one Newton iteration, also with complex numbers ----
+    def refine_pitch(self, U, rpm, pitch, kind, max_T):
+        """Pitch angles closer to the solutions of their equations."""
+        U, rpm, pitch, kind = map(np.atleast_1d, (U, rpm, pitch, kind))
+        out = pitch + 0.0 * self.min_pitch
+        at_minimum = (kind == "fixed") & (pitch == np.real(self.min_pitch))
+        out[at_minimum] = self.min_pitch
+        i = np.flatnonzero(kind != "fixed")
+        if len(i) == 0:
+            return out
+        U, rpm, x, kind, n, h = U[i], rpm[i], pitch[i], kind[i], len(i), self.H
+        res = self.run(np.tile(U, 3), np.tile(rpm, 3), np.r_[x - h, x, x + h])
+        P, T = np.reshape(res.P, (3, n)) / self.P_rated, np.reshape(res.T, (3, n))
+        limit = np.inf if max_T is None else max_T
+        residual = np.where(kind == "best", (P[2] - P[0]) / (2 * h), np.where(kind == "power", P[1] - 1.0, T[1] / limit - 1.0))
+        slope = np.where(
+            kind == "best",
+            (P[2] - 2 * P[1] + P[0]) / h**2,
+            np.where(kind == "power", (P[2] - P[0]) / (2 * h), (T[2] - T[0]) / (2 * h * limit)),
+        )
+        slope = np.real(slope)
+        out[i] = x - residual / np.where(slope == 0.0, np.inf, slope)
+        return out
+
+    def refine_rated(self, U, pitch, kind, max_T):
+        """Rated wind speed and its pitch angle, closer to the solution."""
+        if kind == "limit":
+            return self.U_limit, self.refine_pitch(self.U_limit, self.speed(self.U_limit), pitch, "power", None)[0]
+        h = 1e-4 * U
+        at = lambda u: self.refine_pitch(u, self.speed(u), pitch, kind, max_T)[0]
+        f = lambda u: self.run(u, self.speed(u), at(u)).P / self.P_rated - 1.0
+        U = U - f(U) / np.real((f(U + h) - f(U - h)) / (2 * h))
+        return U, at(U)
+
 
 class ComputeSplines(ExplicitComponent):
     """
@@ -863,19 +612,6 @@ class ComputeSplines(ExplicitComponent):
         self.add_output("P_spline", val=np.zeros(self.n_pc_spline), units="W", desc="rotor electrical power")
         self.add_output("Omega_spline", val=np.zeros(self.n_pc_spline), units="rpm", desc="omega")
 
-        self.declare_partials(of="V_spline", wrt="v_min")
-        self.declare_partials(of="V_spline", wrt="v_max")
-
-        self.declare_partials(of="P_spline", wrt="v_min", method="fd")
-        self.declare_partials(of="P_spline", wrt="v_max", method="fd")
-        self.declare_partials(of="P_spline", wrt="V", method="fd")
-        self.declare_partials(of="P_spline", wrt="P", method="fd")
-
-        self.declare_partials(of="Omega_spline", wrt="v_min", method="fd")
-        self.declare_partials(of="Omega_spline", wrt="v_max", method="fd")
-        self.declare_partials(of="Omega_spline", wrt="V", method="fd")
-        self.declare_partials(of="Omega_spline", wrt="Omega", method="fd")
-
     def compute(self, inputs, outputs):
         # Fit spline to powercurve for higher grid density
         V_spline = np.linspace(inputs["v_min"][0], inputs["v_max"][0], self.n_pc_spline)
@@ -889,17 +625,22 @@ class ComputeSplines(ExplicitComponent):
         outputs["P_spline"] = P_spline.flatten()
         outputs["Omega_spline"] = Omega_spline.flatten()
 
-    def compute_partials(self, inputs, partials):
-        linspace_with_deriv
-        V_spline, dy_dstart, dy_dstop = linspace_with_deriv(inputs["v_min"][0], inputs["v_max"][0], self.n_pc_spline)
-        partials["V_spline", "v_min"] = dy_dstart
-        partials["V_spline", "v_max"] = dy_dstop
-
 
 # Class to define a constraint so that the blade cannot operate in stall conditions
 class NoStallConstraint(ExplicitComponent):
     def initialize(self):
         self.options.declare("modeling_options")
+        self._stall_angles = {}
+
+    def stall_angle(self, *polar):
+        """Stall angle of a polar.  Values are kept, because most polars do not change with most design variables."""
+        if any(np.any(np.imag(x)) for x in polar):
+            return eval_unsteady(*polar)["alpha1"]
+        polar = [np.real(x) for x in polar]
+        key = b"".join(x.tobytes() for x in polar)
+        if key not in self._stall_angles:
+            self._stall_angles[key] = eval_unsteady(*polar)["alpha1"]
+        return self._stall_angles[key]
 
     def setup(self):
         modeling_options = self.options["modeling_options"]
@@ -934,17 +675,16 @@ class NoStallConstraint(ExplicitComponent):
         )
 
     def compute(self, inputs, outputs):
+        if len(self._stall_angles) > 20 * len(inputs["s"]):
+            self._stall_angles.clear()
+
         i_min = np.argmin(np.abs(inputs["min_s"] - inputs["s"]))
         n_span = len(inputs["s"])
 
         for i in range(n_span):
-            unsteady = eval_unsteady(
-                inputs["airfoils_aoa"],
-                inputs["airfoils_cl"][i, :, 0],
-                inputs["airfoils_cd"][i, :, 0],
-                inputs["airfoils_cm"][i, :, 0],
+            outputs["stall_angle_along_span"][i] = self.stall_angle(
+                inputs["airfoils_aoa"], *(inputs["airfoils_" + c][i, :, 0] for c in ("cl", "cd", "cm"))
             )
-            outputs["stall_angle_along_span"][i] = unsteady["alpha1"]
             if outputs["stall_angle_along_span"][i] == 0:
                 outputs["stall_angle_along_span"][i] = 1e-6  # To avoid nan
 
@@ -957,7 +697,7 @@ class NoStallConstraint(ExplicitComponent):
                 outputs["no_stall_constraint"][i] = 0.0
 
             logger.debug(
-                "Blade is violating the minimum margin to stall at span location %.2f %%" % (inputs["s"][i] * 100.0)
+                "Blade is violating the minimum margin to stall at span location %.2f %%" % (np.real(inputs["s"][i]) * 100.0)
             )
 
 
@@ -984,8 +724,6 @@ class AEP(ExplicitComponent):
         # outputs
         self.add_output("AEP", val=0.0, units="kW*h", desc="annual energy production")
 
-        # self.declare_partials('*', '*', method='fd', form='central', step=1e-6)
-
     def compute(self, inputs, outputs):
         lossFactor = inputs["lossFactor"][0]
         P = inputs["P"]
@@ -997,20 +735,6 @@ class AEP(ExplicitComponent):
             outputs["AEP"] = factor * np.trapezoid(P, CDF_V)  # in kWh
         except AttributeError:
             outputs["AEP"] = factor * np.trapz(P, CDF_V)  # in kWh
-        """
-        dAEP_dP, dAEP_dCDF = trapezoid_deriv(P, CDF_V)
-        dAEP_dP *= factor
-        dAEP_dCDF *= factor
-
-        dAEP_dlossFactor = np.array([outputs['AEP']/lossFactor])
-        self.J = {}
-        self.J['AEP', 'CDF_V'] = np.reshape(dAEP_dCDF, (1, len(dAEP_dCDF)))
-        self.J['AEP', 'P'] = np.reshape(dAEP_dP, (1, len(dAEP_dP)))
-        self.J['AEP', 'lossFactor'] = dAEP_dlossFactor
-
-    def compute_partials(self, inputs, J):
-        J = self.J
-        """
 
 
 def compute_P_and_eff(aeroPower, ratedPower, Omega_rpm, drivetrainType, drivetrainEff):

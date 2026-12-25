@@ -94,6 +94,15 @@ class PoseOptimization(object):
 
         return wt_opt
 
+    def uses_partials(self):
+        """Whether gradients come from the derivatives of the components and not from finite differences of the model.
+
+        Components without derivatives would silently count as constants.  WISDEM has none, but tools with classes derived
+        from this one may have some, so that they have to ask for it.
+        """
+        option = self.opt["driver"]["optimization"].get("derivatives", "auto")
+        return option == "partials" or (option == "auto" and type(self) is PoseOptimization)
+
     def set_driver(self, wt_opt):
         folder_output = self.opt["general"]["folder_output"]
 
@@ -105,7 +114,8 @@ class PoseOptimization(object):
                 step_calc = None
             else:
                 step_calc = opt_options["step_calc"]
-            wt_opt.model.approx_totals(method="fd", step=step_size, form=opt_options["form"], step_calc=step_calc)
+            if not self.uses_partials():
+                wt_opt.model.approx_totals(method="fd", step=step_size, form=opt_options["form"], step_calc=step_calc)
 
             # Set optimization solver and options. First, Scipy's SLSQP and COBYLA
             if opt_options["solver"] in self.scipy_methods:

@@ -1,13 +1,14 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 from wisdem.commonse.csystem import DirectionVector
 import wisdem.commonse.utilities as util
+from wisdem.commonse.component import ExplicitComponent
 
 
 
 
-class TowerModes(om.ExplicitComponent):
+class TowerModes(ExplicitComponent):
     """
     Compute tower frequency constraints
 
@@ -50,7 +51,6 @@ class TowerModes(om.ExplicitComponent):
             desc="constraint on tower frequency such that ratio of 1P/f is above or below gamma with constraint <= 0",
         )
 
-        # self.declare_partials("*", "*", method="fd", form="central", step=1e-6)
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         freq_struct = inputs["tower_freq"]
@@ -66,7 +66,7 @@ class TowerModes(om.ExplicitComponent):
         ).flatten()
 
 
-class TipDeflectionConstraint(om.ExplicitComponent):
+class TipDeflectionConstraint(ExplicitComponent):
     """
     Compute the undeflected tip-tower clearance and the ratio between the two
     including a safety factor (typically equal to 1.3)

@@ -5,15 +5,16 @@ Copyright (c) NREL. All rights reserved.
 Electromagnetic design based on conventional magnetic circuit laws
 Structural design based on McDonald's thesis """
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 import wisdem.drivetrainse.generator_models as gm
+from wisdem.commonse.component import ExplicitComponent
 
 # ----------------------------------------------------------------------------------------------
 
 
-class Constraints(om.ExplicitComponent):
+class Constraints(ExplicitComponent):
     """
     Provides a material cost estimate for a PMSG _arms generator. Manufacturing costs are excluded.
 
@@ -181,7 +182,7 @@ class Constraints(om.ExplicitComponent):
 
 
 # ----------------------------------------------------------------------------------------------
-class MofI(om.ExplicitComponent):
+class MofI(ExplicitComponent):
     """
     Compute moments of inertia.
 
@@ -221,11 +222,11 @@ class MofI(om.ExplicitComponent):
         self.add_output("stator_I", val=np.zeros(3), units="kg*m**2")
 
     def compute(self, inputs, outputs):
-        R_out = float(inputs["R_out"][0])
-        Mass = float(inputs["generator_mass"][0])
-        m_stator = float(inputs["stator_mass"][0])
-        m_rotor = float(inputs["rotor_mass"][0])
-        len_s = float(inputs["len_s"][0])
+        R_out = np.scalar(inputs["R_out"][0])
+        Mass = np.scalar(inputs["generator_mass"][0])
+        m_stator = np.scalar(inputs["stator_mass"][0])
+        m_rotor = np.scalar(inputs["rotor_mass"][0])
+        len_s = np.scalar(inputs["len_s"][0])
 
         I = np.zeros(3)
         I[0] = 0.50 * Mass * R_out**2
@@ -240,7 +241,7 @@ class MofI(om.ExplicitComponent):
 # ----------------------------------------------------------------------------------------------
 
 
-class Cost(om.ExplicitComponent):
+class Cost(ExplicitComponent):
     """
     Provides a material cost estimate for a PMSG _arms generator. Manufacturing costs are excluded.
 
@@ -286,7 +287,6 @@ class Cost(om.ExplicitComponent):
         # Outputs
         self.add_output("generator_cost", val=0.0, units="USD")
 
-        # self.declare_partials('*', '*', method='fd', form='central', step=1e-6)
 
     def compute(self, inputs, outputs):
         Copper = inputs["Copper"]
@@ -313,7 +313,7 @@ class Cost(om.ExplicitComponent):
 # ----------------------------------------------------------------------------------------------
 
 
-class PowerElectronicsEff(om.ExplicitComponent):
+class PowerElectronicsEff(ExplicitComponent):
     """
     Compute representative efficiency of power electronics
 

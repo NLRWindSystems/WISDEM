@@ -1619,6 +1619,11 @@ properties:
                         description: Optimization driver.
                         default: SLSQP
                         enum: [SLSQP, CONMIN, COBYLA, SNOPT, Nelder-Mead, GA, GN_DIRECT, GN_DIRECT_L, GN_DIRECT_L_NOSCAL, GN_ORIG_DIRECT, GN_ORIG_DIRECT_L, GN_AGS, GN_ISRES, LN_COBYLA, LD_MMA, LD_CCSAQ, LD_SLSQP, NSGA2, DE]
+                    derivatives:
+                        type: string
+                        description: How gradients of the optimization are computed. With `partials`, the derivatives of all components are combined, which is exact and faster. With `finite_difference`, the whole model is run again for every design variable, with the options `form`, `step_size` and `step_calc`. With `auto`, WISDEM uses `partials`, and tools that add their own components to WISDEM, such as WEIS, use `finite_difference`.
+                        default: auto
+                        enum: [auto, partials, finite_difference]
                     step_size:
                         type: number
                         description: Maximum step size for finite difference approximation

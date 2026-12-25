@@ -1,10 +1,11 @@
 import sys
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 import pandas as pd
 import openmdao.api as om
 
 from wisdem.commonse import gravity
+from wisdem.commonse.component import ExplicitComponent
 
 eps = 1e-3
 
@@ -156,7 +157,7 @@ def winding_factor(Sin, b, c, p, m):
         Gamma = 2 * np.pi * p * np.abs(W_A[r]) / S
         K_w += np.sign(W_A[r]) * (np.exp(Gamma * 1j))
 
-    K_w = np.abs(K_w) / (2 * S / 3)
+    K_w = np.sqrt(K_w.real**2 + K_w.imag**2) / (2 * S / 3)
     CPMR = np.lcm(S, int(2 * p))
     N_cog_s = CPMR / S
     N_cog_p = CPMR / p
@@ -205,7 +206,7 @@ debug = False
 # ---------------------------------
 
 
-class GeneratorBase(om.ExplicitComponent):
+class GeneratorBase(ExplicitComponent):
     """
     Base class for generators
 
@@ -736,50 +737,50 @@ class PMSG_Outer(GeneratorBase):
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         # Unpack inputs
-        rad_ag = float(inputs["rad_ag"][0])
-        len_s = float(inputs["len_s"][0])
-        b = float(inputs["b"][0])
-        c = float(inputs["c"][0])
-        h_m = float(inputs["h_m"][0])
-        h_ys = float(inputs["h_ys"][0])
-        h_yr = float(inputs["h_yr"][0])
-        h_s = float(inputs["h_s"][0])
-        h_ss = float(inputs["h_ss"][0])
-        h_0 = float(inputs["h_0"][0])
-        B_tmax = float(inputs["B_tmax"][0])
-        E_p = float(inputs["E_p"][0])
-        P_mech = float(inputs["P_mech"][0])
-        P_av_v = float(inputs["machine_rating"][0])
-        h_sr = float(inputs["h_sr"][0])
-        t_r = float(inputs["t_r"][0])
-        t_s = float(inputs["t_s"][0])
-        R_sh = 0.5 * float(inputs["D_shaft"][0])
-        R_no = 0.5 * float(inputs["D_nose"][0])
-        y_sh = float(inputs["y_sh"][0])
-        y_bd = float(inputs["y_bd"][0])
-        rho_Fes = float(inputs["rho_Fes"][0])
-        rho_Fe = float(inputs["rho_Fe"][0])
-        sigma = float(inputs["sigma"][0])
+        rad_ag = np.scalar(inputs["rad_ag"][0])
+        len_s = np.scalar(inputs["len_s"][0])
+        b = np.scalar(inputs["b"][0])
+        c = np.scalar(inputs["c"][0])
+        h_m = np.scalar(inputs["h_m"][0])
+        h_ys = np.scalar(inputs["h_ys"][0])
+        h_yr = np.scalar(inputs["h_yr"][0])
+        h_s = np.scalar(inputs["h_s"][0])
+        h_ss = np.scalar(inputs["h_ss"][0])
+        h_0 = np.scalar(inputs["h_0"][0])
+        B_tmax = np.scalar(inputs["B_tmax"][0])
+        E_p = np.scalar(inputs["E_p"][0])
+        P_mech = np.scalar(inputs["P_mech"][0])
+        P_av_v = np.scalar(inputs["machine_rating"][0])
+        h_sr = np.scalar(inputs["h_sr"][0])
+        t_r = np.scalar(inputs["t_r"][0])
+        t_s = np.scalar(inputs["t_s"][0])
+        R_sh = 0.5 * np.scalar(inputs["D_shaft"][0])
+        R_no = 0.5 * np.scalar(inputs["D_nose"][0])
+        y_sh = np.scalar(inputs["y_sh"][0])
+        y_bd = np.scalar(inputs["y_bd"][0])
+        rho_Fes = np.scalar(inputs["rho_Fes"][0])
+        rho_Fe = np.scalar(inputs["rho_Fe"][0])
+        sigma = np.scalar(inputs["sigma"][0])
         shaft_rpm = inputs["shaft_rpm"]
 
         # Grab constant values
-        B_r = float(inputs["B_r"][0])
-        E = float(inputs["E"][0])
-        G = float(inputs["G"][0])
-        P_Fe0e = float(inputs["P_Fe0e"][0])
-        P_Fe0h = float(inputs["P_Fe0h"][0])
-        cofi = float(inputs["cofi"][0])
-        h_w = float(inputs["h_w"][0])
-        k_fes = float(inputs["k_fes"][0])
-        k_fills = float(inputs["k_fills"][0])
+        B_r = np.scalar(inputs["B_r"][0])
+        E = np.scalar(inputs["E"][0])
+        G = np.scalar(inputs["G"][0])
+        P_Fe0e = np.scalar(inputs["P_Fe0e"][0])
+        P_Fe0h = np.scalar(inputs["P_Fe0h"][0])
+        cofi = np.scalar(inputs["cofi"][0])
+        h_w = np.scalar(inputs["h_w"][0])
+        k_fes = np.scalar(inputs["k_fes"][0])
+        k_fills = np.scalar(inputs["k_fills"][0])
         m = int(discrete_inputs["m"])
-        mu_0 = float(inputs["mu_0"][0])
-        mu_r = float(inputs["mu_r"][0])
-        p = float(inputs["p"][0])
-        phi = float(inputs["phi"][0])
-        ratio_mw2pp = float(inputs["ratio_mw2pp"][0])
-        resist_Cu = float(inputs["resist_Cu"][0])
-        v = float(inputs["v"][0])
+        mu_0 = np.scalar(inputs["mu_0"][0])
+        mu_r = np.scalar(inputs["mu_r"][0])
+        p = np.scalar(inputs["p"][0])
+        phi = np.scalar(inputs["phi"][0])
+        ratio_mw2pp = np.scalar(inputs["ratio_mw2pp"][0])
+        resist_Cu = np.scalar(inputs["resist_Cu"][0])
+        v = np.scalar(inputs["v"][0])
 
         """
         #Assign values to universal constants
@@ -819,10 +820,10 @@ class PMSG_Outer(GeneratorBase):
         # Calculating winding factor
         Slot_pole = b / c
         S = Slot_pole * 2 * p * m
-        testval = S / (m * np.gcd(int(S), int(p)))
+        testval = S / (m * np.gcd(int(np.real(S)), int(np.real(p))))
 
-        if float(np.round(testval, 3)).is_integer():
-            k_w = winding_factor(int(S), b, c, int(p), m)
+        if np.scalar(np.round(testval, 3)).is_integer():
+            k_w = winding_factor(int(np.real(S)), np.real(b), np.real(c), int(np.real(p)), m)
             b_m = ratio_mw2pp * tau_p  # magnet width
             alpha_p = np.pi / 2 * ratio_mw2pp
             tau_s = np.pi * (dia - 2 * len_ag) / S
@@ -1206,7 +1207,7 @@ class PMSG_Outer(GeneratorBase):
         mass_stator = Stator + Structural_mass_stator
         mass_rotor = Rotor + Structural_mass_rotor
         mass = Stator + Rotor + mass_struct
-        mass_user = float(inputs["generator_mass_user"][0])
+        mass_user = np.scalar(inputs["generator_mass_user"][0])
         coeff = 1.0 if mass_user == 0.0 else mass_user/mass
         outputs["Structural_mass_rotor"] = coeff*Structural_mass_rotor
         outputs["Structural_mass_stator"] = coeff*Structural_mass_stator
@@ -1555,7 +1556,7 @@ class PMSG_Disc(GeneratorBase):
         Part_5 = q3 * R_b**2 / (E * (R_a - R_b))
         f_d = Part_5 / (Part_1 - t_d * (Part_4 * Part_2 * F_2_ls2 - Part_3 * 2 * Part_4 * F_1_ls2 - Part_4 * F_a4_ls2))
         fr = f_d * t_d
-        u_ar = abs(
+        u_ar = np.abs(
             Part_5
             + fr
             / (2 * D_r * lamb**3)
@@ -1598,7 +1599,7 @@ class PMSG_Disc(GeneratorBase):
         Q_b = w * 0.5 * (R**2 - R_sh**2) / R_sh
         y_aii = M_rb * R_a**2 * C_2p / D_ax + Q_b * R_a**3 * C_3p / D_ax - w * R_a**4 * L_11 / D_ax
 
-        y_ar = abs(y_ai + y_aii)
+        y_ar = np.abs(y_ai + y_aii)
 
         z_allow_r = np.deg2rad(0.05 * R)  # allowable torsional deflection of rotor
 
@@ -1724,7 +1725,7 @@ class PMSG_Disc(GeneratorBase):
         outputs["TC2s"] = TC2s
         outputs["R_out"] = R_out
         outputs["mass_PM"] = mass_PM
-        mass_user = float(inputs["generator_mass_user"][0])
+        mass_user = np.scalar(inputs["generator_mass_user"][0])
         coeff = 1.0 if mass_user == 0.0 else mass_user/Mass
         outputs["Structural_mass"] = coeff*Structural_mass
         outputs["generator_mass"] = coeff*Mass
@@ -2180,7 +2181,7 @@ class PMSG_Arms(GeneratorBase):
         outputs["TC2s"] = TC2s
         outputs["R_out"] = R_out
         outputs["mass_PM"] = mass_PM
-        mass_user = float(inputs["generator_mass_user"][0])
+        mass_user = np.scalar(inputs["generator_mass_user"][0])
         coeff = 1.0 if mass_user == 0.0 else mass_user/Mass
         outputs["Structural_mass"] = coeff*Structural_mass
         outputs["generator_mass"] = coeff*Mass
@@ -2513,16 +2514,16 @@ class DFIG(GeneratorBase):
         P_Hyd = M_Fest * (B_tsmax / 1.5) ** 2 * (P_Fe0h * om_e / (2 * np.pi * 60))  # Hysteresis losses in stator teeth
         P_Ftd = M_Fest * (B_tsmax / 1.5) ** 2 * (P_Fe0e * (om_e / (2 * np.pi * 60)) ** 2)  # Eddy losses in stator teeth
         P_Hyyr = (
-            M_Fery * (B_rymax / 1.5) ** 2 * (P_Fe0h * abs(S_Nmax) * om_e / (2 * np.pi * 60))
+            M_Fery * (B_rymax / 1.5) ** 2 * (P_Fe0h * np.abs(S_Nmax) * om_e / (2 * np.pi * 60))
         )  # Hysteresis losses in rotor yoke
         P_Ftyr = (
-            M_Fery * (B_rymax / 1.5) ** 2 * (P_Fe0e * (abs(S_Nmax) * om_e / (2 * np.pi * 60)) ** 2)
+            M_Fery * (B_rymax / 1.5) ** 2 * (P_Fe0e * (np.abs(S_Nmax) * om_e / (2 * np.pi * 60)) ** 2)
         )  # Eddy losses in rotor yoke
         P_Hydr = (
-            M_Fert * (B_trmax / 1.5) ** 2 * (P_Fe0h * abs(S_Nmax) * om_e / (2 * np.pi * 60))
+            M_Fert * (B_trmax / 1.5) ** 2 * (P_Fe0h * np.abs(S_Nmax) * om_e / (2 * np.pi * 60))
         )  # Hysteresis losses in rotor teeth
         P_Ftdr = (
-            M_Fert * (B_trmax / 1.5) ** 2 * (P_Fe0e * (abs(S_Nmax) * om_e / (2 * np.pi * 60)) ** 2)
+            M_Fert * (B_trmax / 1.5) ** 2 * (P_Fe0e * (np.abs(S_Nmax) * om_e / (2 * np.pi * 60)) ** 2)
         )  # Eddy losses in rotor teeth
         P_add = 0.5 * machine_rating / 100  # additional losses
         P_Fesnom = P_Hyys + P_Ftys + P_Hyd + P_Ftd + P_Hyyr + P_Ftyr + P_Hydr + P_Ftdr  # Total iron loss
@@ -2594,7 +2595,7 @@ class DFIG(GeneratorBase):
         outputs["TC2r"] = TC2r
 
         outputs["Current_ratio"] = Current_ratio
-        mass_user = float(inputs["generator_mass_user"][0])
+        mass_user = np.scalar(inputs["generator_mass_user"][0])
         coeff = 1.0 if mass_user == 0.0 else mass_user/Mass
         outputs["Structural_mass"] = coeff*Structural_mass
         outputs["generator_mass"] = coeff*Mass
@@ -2967,16 +2968,16 @@ class SCIG(GeneratorBase):
             M_Fest * (B_tsmax / 1.5) ** 2 * (P_Fe0e * (om_e / (2 * np.pi * 60)) ** 2)
         )  # Eddy       losses in stator tooth
         P_Hyyr = (
-            M_Fery * (B_rymax / 1.5) ** 2 * (P_Fe0h * abs(S_N) * om_e / (2 * np.pi * 60))
+            M_Fery * (B_rymax / 1.5) ** 2 * (P_Fe0h * np.abs(S_N) * om_e / (2 * np.pi * 60))
         )  # Hysteresis losses in rotor yoke
         P_Ftyr = (
-            M_Fery * (B_rymax / 1.5) ** 2 * (P_Fe0e * (abs(S_N) * om_e / (2 * np.pi * 60)) ** 2)
+            M_Fery * (B_rymax / 1.5) ** 2 * (P_Fe0e * (np.abs(S_N) * om_e / (2 * np.pi * 60)) ** 2)
         )  # Eddy       losses in rotor yoke
         P_Hydr = (
-            M_Fert * (B_trmax / 1.5) ** 2 * (P_Fe0h * abs(S_N) * om_e / (2 * np.pi * 60))
+            M_Fert * (B_trmax / 1.5) ** 2 * (P_Fe0h * np.abs(S_N) * om_e / (2 * np.pi * 60))
         )  # Hysteresis losses in rotor tooth
         P_Ftdr = (
-            M_Fert * (B_trmax / 1.5) ** 2 * (P_Fe0e * (abs(S_N) * om_e / (2 * np.pi * 60)) ** 2)
+            M_Fert * (B_trmax / 1.5) ** 2 * (P_Fe0e * (np.abs(S_N) * om_e / (2 * np.pi * 60)) ** 2)
         )  # Eddy       losses in rotor tooth
 
         # Calculating Additional losses
@@ -3039,7 +3040,7 @@ class SCIG(GeneratorBase):
         outputs["Iron"] = Iron
         outputs["TC1"] = TC1
         outputs["TC2r"] = TC2r
-        mass_user = float(inputs["generator_mass_user"][0])
+        mass_user = np.scalar(inputs["generator_mass_user"][0])
         coeff = 1.0 if mass_user == 0.0 else mass_user/Mass
         outputs["Structural_mass"] = coeff*Structural_mass
         outputs["generator_mass"] = coeff*Mass
@@ -3662,7 +3663,7 @@ class EESG(GeneratorBase):
         outputs["TC2r"] = TC2r
         outputs["TC2s"] = TC2s
         outputs["R_out"] = R_out
-        mass_user = float(inputs["generator_mass_user"][0])
+        mass_user = np.scalar(inputs["generator_mass_user"][0])
         coeff = 1.0 if mass_user == 0.0 else mass_user/Mass
         outputs["Structural_mass"] = coeff*Structural_mass
         outputs["generator_mass"] = coeff*Mass

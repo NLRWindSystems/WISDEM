@@ -63,14 +63,14 @@ def run_wisdem(fname_wt_input, fname_modeling_options, fname_opt_options, overri
     logger.addHandler(hf)
     logger.info("Started")
 
-    if MPI and opt_options["opt_flag"] and not run_only:
+    if MPI and opt_options["opt_flag"] and not run_only and not myopt.uses_partials():
         # Parallel settings for OpenMDAO
         wt_opt = om.Problem(model=om.Group(num_par_fd=max_cores), reports=False)
         wt_opt.model.add_subsystem(
             "comp", WindPark(modeling_options=modeling_options, opt_options=opt_options), promotes=["*"]
         )
     else:
-        # Sequential finite differencing
+        # Sequential finite differencing, or gradients from the derivatives of the components
         wt_opt = om.Problem(
             model=WindPark(modeling_options=modeling_options, opt_options=opt_options), reports=False
         )
@@ -88,7 +88,9 @@ def run_wisdem(fname_wt_input, fname_modeling_options, fname_opt_options, overri
 
     # Set working directory and setup openmdao problem
     wt_opt.options['work_dir'] = folder_output
-    wt_opt.setup()
+    # In forward mode a design variable costs one evaluation of the components that depend on it.  The reverse mode would
+    # need one evaluation for every input of every component.
+    wt_opt.setup(mode="fwd")
 
     # Load initial wind turbine data from wt_initial to the openmdao problem
     wt_opt = yaml2openmdao(wt_opt, modeling_options, wt_init, opt_options)
@@ -124,6 +126,11 @@ def run_wisdem(fname_wt_input, fname_modeling_options, fname_opt_options, overri
         study_options = opt_options["driver"]["step_size_study"]
         step_sizes = study_options["step_sizes"]
         all_derivs = {}
+        if myopt.uses_partials():
+            # exact values to compare the finite differences with
+            all_derivs["partials"] = wt_opt.compute_totals(
+                of=study_options["of"] or None, wrt=study_options["wrt"] or None, driver_scaling=study_options["driver_scaling"]
+            )
         for idx, step_size in enumerate(step_sizes):
             wt_opt.model.approx_totals(method="fd", step=step_size, form=study_options["form"])
 

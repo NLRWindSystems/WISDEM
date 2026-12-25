@@ -1,4 +1,4 @@
-import numpy as np
+import wisdem.commonse.cnumpy as np
 
 class Profile:
     """Defines the shape of an airfoil"""

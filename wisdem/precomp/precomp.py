@@ -8,7 +8,7 @@ Copyright (c)  NREL. All rights reserved.
 """
 
 import os
-import numpy as np
+import wisdem.commonse.cnumpy as np
 
 #from wisdem.precomp._precomp import precomp as _precomp
 import wisdem.precomp.properties as properties

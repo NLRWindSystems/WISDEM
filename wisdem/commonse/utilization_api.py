@@ -1,5 +1,7 @@
-import numpy as np
-from scipy.optimize import brentq, minimize_scalar
+import wisdem.commonse.cnumpy as np
+from scipy.optimize import minimize_scalar
+
+from wisdem.commonse.solvers import brentq
 
 from wisdem.commonse.constants import gravity
 
@@ -255,7 +257,7 @@ def _compute_elastic_stress_limits(
             / (x**2 + lambda_G[k] ** 2) ** 2
             + E[k] * Ier[k] * (x**2 - 1) / L_stiffener[k] / Rc[k] ** 2 / R_od[k]
         )
-        minout = minimize_scalar(peG, bounds=(2.0, 15.0), method="bounded", options={"disp": False})
+        minout = minimize_scalar(lambda x: np.real(peG(x)), bounds=(2.0, 15.0), method="bounded", options={"disp": False})
         n[k] = minout.x
         pressure_failure_peG[k] = peG(n[k])
     # Calculate elastic and inelastic final limits

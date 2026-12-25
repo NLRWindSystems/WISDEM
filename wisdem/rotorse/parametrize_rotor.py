@@ -1,11 +1,12 @@
 import os
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
+from wisdem.commonse.component import ExplicitComponent
 import openmdao.api as om
-from scipy.interpolate import PchipInterpolator
+from wisdem.commonse.cnumpy import PchipInterpolator
 
 
-class ParametrizeBladeAero(om.ExplicitComponent):
+class ParametrizeBladeAero(ExplicitComponent):
     # Openmdao component to parameterize distributed quantities for the outer shape of the wind turbine rotor blades
     def initialize(self):
         self.options.declare("rotorse_options")
@@ -132,7 +133,7 @@ class ParametrizeBladeAero(om.ExplicitComponent):
         # outputs["section_offset_y_param"] = inputs["ac_interp"] * outputs["chord_param"]
 
 
-class ParametrizeBladeStruct(om.ExplicitComponent):
+class ParametrizeBladeStruct(ExplicitComponent):
     # Openmdao component to parameterize distributed quantities for the structural design of the wind turbine rotor blades
     def initialize(self):
         self.options.declare("rotorse_options")
@@ -181,7 +182,7 @@ class ParametrizeBladeStruct(om.ExplicitComponent):
             opt_m_interp = PchipInterpolator(inputs["s_opt_layer_%d"%i], inputs["layer_%d_opt"%i])(inputs["s"])
             outputs["layer_thickness_param"][i, :] = opt_m_interp
 
-class ComputeReynolds(om.ExplicitComponent):
+class ComputeReynolds(ExplicitComponent):
     def initialize(self):
         self.options.declare("n_span")
 

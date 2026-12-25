@@ -8,7 +8,7 @@ Copyright (c) NREL. All rights reserved.
 import logging
 logger = logging.getLogger("wisdem/weis")
 
-import numpy as np
+import wisdem.commonse.cnumpy as np
 from scipy.linalg import solve_banded
 
 # from scipy.optimize import curve_fit
@@ -16,6 +16,16 @@ from scipy.linalg import solve_banded
 
 def mode_fit(x, c2, c3, c4, c5, c6):
     return c2 * x**2.0 + c3 * x**3.0 + c4 * x**4.0 + c5 * x**5.0 + c6 * x**6.0
+
+
+def _polyfit(x, y, deg):
+    """Least-squares polynomial with the powers in the list deg."""
+    c = np.polynomial.polynomial.polyfit(np.real(x), np.real(y), deg)
+    if np.iscomplexobj(x) or np.iscomplexobj(y):  # solve in complex numbers without complex conjugates
+        A = x[:, np.newaxis] ** np.array(deg)
+        c = c.astype(complex)
+        c[deg] += 1j * np.linalg.solve(A.T @ A, A.T @ y).imag
+    return c
 
 
 def get_modal_coefficients(x, y, deg=[2, 3, 4, 5, 6], idx0=None, base_slope0=True):
@@ -38,7 +48,7 @@ def get_modal_coefficients(x, y, deg=[2, 3, 4, 5, 6], idx0=None, base_slope0=Tru
             y = y - dy[idx0] * xn
 
     # Get coefficients to 2-6th order polynomial
-    p6_0 = np.polynomial.polynomial.polyfit(xn, y, deg)
+    p6_0 = _polyfit(xn, y, deg)
 
     # Normalize for Elastodyn
     # The normalization shouldn't be less than 1e-5 otherwise OpenFAST has trouble in single prec
@@ -58,13 +68,27 @@ def get_modal_coefficients(x, y, deg=[2, 3, 4, 5, 6], idx0=None, base_slope0=Tru
     return p6, p6_0
 
 
-def get_xyz_mode_shapes(r, freqs, xdsp, ydsp, zdsp, xmpf, ympf, zmpf, idx0=None, base_slope0=True, expect_all=True, skip_duplicates=False):
+def get_xyz_mode_shapes(r, freqs, xdsp, ydsp, zdsp, xmpf, ympf, zmpf, idx0=None, base_slope0=True, expect_all=True, skip_duplicates=False,
+                        energy=None, zrot=None):
+    """Sort modes into the x-, y- and z-directions and fit polynomials to them.
+
+    With energy, the shares of the directions in the kinetic energy as given by pyframe3dd, the direction is the one with
+    the largest share.  This also works if mode participation factors are zero, as they are for free structures, and for
+    modes with coupled directions.  With zrot as well, the results for z are torsion modes.  Otherwise the direction is
+    found from the mode participation factors.
+    """
     # Number of frequencies and modes
     nfreq = len(freqs)
 
     # Get mode shapes in batch
     mpfs = np.abs(np.c_[xmpf, ympf, zmpf])
-    displacements = np.vstack((xdsp, ydsp, zdsp)).T
+    torsion = energy is not None and zrot is not None
+    displacements = np.vstack((xdsp, ydsp, zrot if torsion else zdsp)).T
+    if energy is not None:
+        # translation and rotation in the planes of x and y, along z, and about z
+        share = np.c_[energy[:, 0] + energy[:, 4], energy[:, 1] + energy[:, 3], energy[:, 2], energy[:, 5]]
+        family = np.argmax(np.nan_to_num(share), axis=1)
+        family = np.where(family == 3, 2, np.where(family == 2, 3, family)) if torsion else family
     polys, polys_raw = get_modal_coefficients(r, displacements, idx0=idx0, base_slope0=base_slope0)
     poly_d1 = np.polynomial.polynomial.polyder(polys_raw, m=1, axis=0)
 
@@ -98,7 +122,9 @@ def get_xyz_mode_shapes(r, freqs, xdsp, ydsp, zdsp, xmpf, ympf, zmpf, idx0=None,
     mpfs_ratio = np.abs(mpfs.max(axis=1) / (1e-16 + mpfs.min(axis=1)))  # Avoid divide by 0
 
     for m in range(nfreq):
-        if np.isnan(freqs[m]) or (freqs[m] < 1e-1) or (mpfs_ratio[m] < 1e3) or (mpfs[m, :].max() < 1e-13):
+        if np.isnan(freqs[m]) or (freqs[m] < 1e-1):
+            continue
+        if energy is None and ((mpfs_ratio[m] < 1e3) or (mpfs[m, :].max() < 1e-13)):
             continue
         
         # Handle cases where mpf's dont agree with the raw mode shape (x,y,zdsp)
@@ -109,7 +135,9 @@ def get_xyz_mode_shapes(r, freqs, xdsp, ydsp, zdsp, xmpf, ympf, zmpf, idx0=None,
         ]
 
         displacements_threshold = 1e-7
-        if max(max_disp) < displacements_threshold:
+        if energy is not None:
+            idir_use = family[m]
+        elif max(max_disp) < displacements_threshold:
             logger.debug(f"Mode {m}: All displacements negligible ({max(max_disp):.2e}), using MPF direction.")
             idir_use = idir[m]
         else:
@@ -727,7 +755,7 @@ def smooth_abs(x, dx=0.01):
 
 
 def find_nearest(array, value):
-    return (np.abs(array - value)).argmin()
+    return np.argmin(np.abs(array - value))
 
 
 def closest_node(nodemat, inode):
@@ -742,7 +770,7 @@ def closest_node(nodemat, inode):
     if not len(inode) in [2, 3]:
         raise ValueError("Expected a size 2 or 3 node point")
 
-    return np.sqrt(np.sum((xyz - inode[np.newaxis, :]) ** 2, axis=1)).argmin()
+    return np.argmin(np.sum((xyz - inode[np.newaxis, :]) ** 2, axis=1))
 
 
 def nodal2sectional(x, axis=0):
@@ -832,3 +860,12 @@ class CubicSplineSegment(object):
             dF[i] = np.dot(dF_df, df) + dF_dx1 * dx1 + dF_dx2 * dx2
 
         return dF
+
+
+def rotate_by_vector(v, t):
+    """Turn the vector v by the rotation vector t (radians, below about 0.5).  Smooth at t = 0."""
+    s = np.dot(t, t)
+    a = 1.0 - s / 6.0 + s**2 / 120.0 - s**3 / 5040.0
+    b = 0.5 - s / 24.0 + s**2 / 720.0 - s**3 / 40320.0
+    c = np.cross(t, v)
+    return v + a * c + b * np.cross(t, c)
