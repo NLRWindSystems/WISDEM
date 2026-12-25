@@ -44,6 +44,9 @@ def run_meson_build(staging_dir):
     meson_call = [meson_path, "setup", staging_dir, "--wipe",
                   f"--prefix={prefix}", f"-Dpython.purelibdir={purelibdir}",
                   f"-Dpython.platlibdir={purelibdir}"] + meson_args.split()
+    if "python_target" not in meson_args:
+        # build for the Python that runs this script, not for the first one on the path
+        meson_call.append(f"-Dpython_target={sys.executable}")
     if platform.system() == "Windows" and "CXX" not in os.environ:
         # Visual C++, which Python itself is built with, even if gcc is on the path
         meson_call.append("--vsenv")
