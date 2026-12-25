@@ -111,6 +111,30 @@ class TestTotalDerivatives(unittest.TestCase):
                     npt.assert_allclose(d, fd, atol=tol * size, err_msg=of)
 
 
+class TestTowerOnMonopile(unittest.TestCase):
+    def testModeShapes(self):
+        """The tower polynomials come from the monopile and tower together, without the motion of the tower base."""
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            p = problem("monopile", folder)
+            comp = p.model.wt.fixedse.monopile
+            modal = comp.frame.run()[-1]
+        n = len(p.get_val("fixedse.tower_xyz"))
+        z = comp.frame.nz[-n:]
+        s = (z - z[0]) / (z[-1] - z[0])
+        for name, y, slope in (("fore_aft", modal.xdsp, modal.yrot), ("side_side", modal.ydsp, -modal.xrot)):
+            freq = p.get_val("fixedse." + name + "_freqs")
+            coeffs = p.get_val("fixedse.tower_" + name + "_modes")
+            clamped = p.get_val("towerse.tower." + name + "_freqs")
+            for i in range(2):
+                self.assertLess(freq[i], 0.95 * clamped[i])  # softer than a tower with a fixed base
+                m = np.argmin(np.abs(modal.freq - freq[i]))
+                y0, slope0 = y[m, -n], slope[m, -n]
+                self.assertGreater(abs(slope0) * (z[-1] - z[0]), 0.05 * np.max(np.abs(y[m])))  # the base rotates
+                bend = y[m, -n:] - y0 - slope0 * (z - z[0])
+                poly = s[:, np.newaxis] ** np.arange(2, 7) @ coeffs[i]
+                npt.assert_allclose(poly / np.max(np.abs(poly)), bend / bend[-1] / np.max(np.abs(bend / bend[-1])), atol=0.02)
+
+
 class TestOption(unittest.TestCase):
     def testUsesPartials(self):
         class Derived(PoseOptimization):  # as in WEIS, whose components may have no derivatives

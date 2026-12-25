@@ -416,7 +416,7 @@ class TowerModal(ExplicitComponent):
         cg_add = np.c_[cg_platform, inputs["rna_cg"]]
         I_add = np.c_[util.unassembleI(I_platform), inputs["rna_I"]]
 
-        # Weight of tower and RNA, which the platform carries: the weight compresses the tower and lowers its frequencies
+        # Weight of tower and RNA, which the platform carries.  It only changes the modes with geometric stiffness (geom)
         L = np.sqrt(np.sum(np.diff(xyz, axis=0) ** 2, axis=1))
         m_tower = inputs["tower_rho"] * inputs["tower_A"] * L
         arms = np.r_[0.5 * (xyz[1:, :] + xyz[:-1, :]), [xyz[-1, :] + inputs["rna_cg"]]] - xyz[0, :]
@@ -427,15 +427,19 @@ class TowerModal(ExplicitComponent):
         # -----------------------------------
 
         # ------ reaction data ------------
-        # The support forces keep the balance.  Weak springs in place of the hydrostatic and mooring stiffness make the
-        # structure stable.  They give rigid-body frequencies far below those of the tower.
+        # The ends are free: the platform is a rigid mass at the tower base.  Weak springs in place of the hydrostatic and
+        # mooring stiffness only make the equations solvable, with rigid-body frequencies far below those of the tower.
+        # The weight needs more stiffness, because the tower stands upright on the platform.
         omega = 2 * np.pi * 0.005
         k_move = np.sum(m_add) * omega**2
-        k_turn = -2.0 * np.sum(arms[:, 2] * weights[:, 2])
+        k_roll, k_pitch = np.diag(I_platform)[:2] * omega**2
+        if frame3dd_opt["geom"]:
+            k_weight = -2.0 * np.sum(arms[:, 2] * weights[:, 2])
+            k_roll, k_pitch = k_roll + k_weight, k_pitch + k_weight
         k_yaw = (I_platform[2, 2] + inputs["rna_I"][2]) * omega**2
         rnode = np.array([1], dtype=np.int_)
         reactions = pyframe3dd.ReactionData(
-            rnode, *[np.array([k]) for k in (k_move, k_move, k_move, k_turn, k_turn, k_yaw)], rigid=RIGID
+            rnode, *[np.array([k]) for k in (k_move, k_move, k_move, k_roll, k_pitch, k_yaw)], rigid=RIGID
         )
         # -----------------------------------
 

@@ -2,6 +2,7 @@ import unittest
 
 import numpy as np
 import numpy.testing as npt
+import openmdao.api as om
 
 import wisdem.floatingse.floating_frame as frame
 import wisdem.floatingse.floating_system as sys
@@ -218,6 +219,50 @@ class TestFrame(unittest.TestCase):
         myobj = frame.FrameAnalysis(options=opt)
         myobj.compute(inputs, outputs)
         self.assertTrue(True)
+
+
+class TestTowerModal(unittest.TestCase):
+    def modes(self, platform, geom=False):
+        """Uniform tower without RNA on a platform with a mass relative to that of the tower."""
+        n, L = 41, 100.0
+        A, I, E, rho = 0.5, 0.4, 2e11, 8000.0
+        prob = om.Problem(reports=False)
+        opt = {"shear": False, "geom": geom, "modal_method": 1, "tol": 1e-9, "shift": 0.0}
+        prob.model.add_subsystem("tower", frame.TowerModal(n_full=n, frame3dd_opt=opt), promotes=["*"])
+        prob.setup()
+        prob["tower_xyz"] = np.c_[np.zeros((n, 2)), np.linspace(10.0, 10.0 + L, n)]
+        for k, v in dict(A=A, Asx=A / 2, Asy=A / 2, Ixx=I, Iyy=I, J0=2 * I, rho=rho, E=E, G=8e10).items():
+            prob["tower_" + k] = v
+        m = platform * rho * A * L
+        prob["platform_mass"] = m
+        prob["platform_total_center_of_mass"] = np.array([0.0, 0.0, 10.0])
+        prob["platform_I_total"] = np.r_[m * np.ones(3) * L**2, np.zeros(3)]
+        prob.run_model()
+        return prob, np.sqrt(E * I / (rho * A * L**4)) / (2 * np.pi)
+
+    def testFreeFree(self):
+        """Without a platform the tower is a beam with two free ends.  With a very heavy one the base stands still."""
+        for platform, roots in ((1e-5, (4.7300407, 7.8532046)), (1e4, (1.8751041, 4.6940911))):
+            prob, f = self.modes(platform)
+            for k in ("fore_aft_freqs", "side_side_freqs"):
+                # the rotary inertia of the sections, not in the exact values, takes off up to 0.5%
+                npt.assert_allclose(prob[k][:2], f * np.array(roots) ** 2, rtol=0.006)
+            npt.assert_allclose(prob["f1"], min(prob["fore_aft_freqs"][0], prob["side_side_freqs"][0]))
+
+        # The shapes are relative to the motion of the base
+        prob, _ = self.modes(1e-5)
+        b, s = 4.7300407, np.linspace(0, 1, 21)
+        c = (np.cosh(b) - np.cos(b)) / (np.sinh(b) - np.sin(b))
+        y = np.cosh(b * s) + np.cos(b * s) - c * (np.sinh(b * s) + np.sin(b * s))
+        y = y - 2.0 + 2.0 * b * c * s  # without displacement and slope at s = 0
+        poly = s[:, np.newaxis] ** np.arange(2, 7) @ prob["fore_aft_modes"][0]
+        npt.assert_allclose(poly, y / y[-1], atol=0.01)
+
+    def testWeight(self):
+        """The weight of the tower lowers the frequencies a little and does not make it unstable."""
+        plain, heavy = self.modes(10.0)[0]["fore_aft_freqs"], self.modes(10.0, geom=True)[0]["fore_aft_freqs"]
+        npt.assert_array_less(heavy[:2], plain[:2])
+        npt.assert_allclose(heavy[:2], plain[:2], rtol=0.05)
 
 
 if __name__ == "__main__":
