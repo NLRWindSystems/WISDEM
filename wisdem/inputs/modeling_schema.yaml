@@ -194,7 +194,7 @@ properties:
                     gearbox_torque_density:
                         type: number
                         default: 200.
-                        units: Nm/kg
+                        units: N*m/kg
                         description: Value of desired torque density of the gearbox. If zero, DrivetrainSE sizes the gearbox.
                     hub:
                         type: object
@@ -744,7 +744,7 @@ properties:
                     gearbox_torque_cost:
                         type: number
                         description: Regression-based cost of gearboxes based on torque, tuned in 2024
-                        units: USD/kNm
+                        units: USD/(kN*m)
                         minimum: 0.0
                         maximum: 1.e+3
                         default: 50.

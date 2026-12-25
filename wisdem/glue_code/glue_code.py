@@ -680,40 +680,7 @@ class WT_RNTA(om.Group):
                 self.connect("drivese.rna_cm", "floatingse.rna_cg")
                 self.connect("drivese.rna_mass", "floatingse.rna_mass")
 
-            # Individual member connections
-            n_member = modeling_options["floating"]["members"]["n_members"]
-            for k in range(n_member):
-                member_shape = modeling_options["floating"]["members"]["outer_shape"][k]
-                kname = modeling_options["floating"]["members"]["name"][k]
-
-                self.connect(f"floatingse.member{k}_{kname}.nodes_xyz_all", f"floatingse.member{k}_{kname}:nodes_xyz")
-                self.connect(
-                    f"floatingse.member{k}_{kname}.constr_ballast_capacity",
-                    f"floatingse.member{k}_{kname}:constr_ballast_capacity",
-                )
-
-                if member_shape == "circular":
-                    self.connect(f"floatingse.member{k}_{kname}.ca_usr_grid_full", f"floatingse.memload{k}.ca_usr")
-                    self.connect(f"floatingse.member{k}_{kname}.cd_usr_grid_full", f"floatingse.memload{k}.cd_usr")
-                    self.connect(
-                        f"floatingse.member{k}_{kname}.outer_diameter_full",
-                        f"floatingse.memload{k}.outer_diameter_full",
-                    )
-                elif member_shape == "rectangular":
-                    self.connect(f"floatingse.member{k}_{kname}.ca_usr_grid_full", f"floatingse.memload{k}.ca_usr")
-                    self.connect(f"floatingse.member{k}_{kname}.cay_usr_grid_full", f"floatingse.memload{k}.cay_usr")
-                    self.connect(f"floatingse.member{k}_{kname}.cd_usr_grid_full", f"floatingse.memload{k}.cd_usr")
-                    self.connect(f"floatingse.member{k}_{kname}.cdy_usr_grid_full", f"floatingse.memload{k}.cdy_usr")
-                    self.connect(
-                        f"floatingse.member{k}_{kname}.side_length_a_full", f"floatingse.memload{k}.side_length_a_full"
-                    )
-                    self.connect(
-                        f"floatingse.member{k}_{kname}.side_length_b_full", f"floatingse.memload{k}.side_length_b_full"
-                    )
-
-                for var in ["z_global", "s_full", "s_all"]:
-                    self.connect(f"floatingse.member{k}_{kname}.{var}", f"floatingse.memload{k}.{var}")
-
+            # Connections between the members and the platform are made in FloatingSE
             for k, kname in enumerate(modeling_options["floating"]["members"]["name"]):
                 idx = modeling_options["floating"]["members"]["name2idx"][kname]
                 if modeling_options["floating"]["members"]["outer_shape"][k] == "circular":
