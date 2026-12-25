@@ -57,3 +57,52 @@ def newton(f, x0, iterations=30, tol=1e-12):
             break
     solved = _add_derivative(f, x, 1e-6 * scale)
     return np.where(np.abs(y) < 1e-6, solved, x)
+
+
+def bracketed_newton(f, x0, low, high, falling, tol=1e-6, iterations=60):
+    """Roots of independent equations by Newton's method, kept between bounds by bisection.  Real numbers only.
+
+    Parameters
+    ----------
+    f : function
+        f(x, i) gives the values and the derivatives of equations i at the points x
+    x0, low, high : float or array
+        start and bounds of each root
+    falling : bool
+        whether f is positive below and negative above the root.  Only crossings in that direction are found.
+    tol : float
+        largest last step.  The error is far smaller, because each step of Newton's method squares it
+
+    Returns
+    -------
+    x : array
+    found : array of bool
+        False if f does not cross zero between the bounds.  Then x is close to one of them.
+    """
+    x, low, high = (np.array(v, dtype=float) for v in np.broadcast_arrays(*np.atleast_1d(x0, low, high)))
+    x = np.clip(x, low, high)
+    first, last = low.copy(), high.copy()
+    found = np.zeros(len(x), dtype=bool)
+    active = np.arange(len(x))
+    for _ in range(iterations):
+        y, slope = f(x[active], active)
+        above = (y < 0) == falling  # the point is above the root
+        high[active] = np.where(above, x[active], high[active])
+        low[active] = np.where(above, low[active], x[active])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            new = x[active] - y / slope
+        # a slope of the wrong sign leads away from the root
+        good = np.where(falling, slope < 0, slope > 0) & (new >= low[active]) & (new <= high[active])
+        middle = 0.5 * (low[active] + high[active])
+        at_edge = np.where(above, low[active] == first[active], high[active] == last[active])
+        step = np.abs(new - x[active])
+        new = np.where(y == 0, x[active], np.where(good, new, middle))
+        done = (y == 0) | (good & (step <= tol))
+        stuck = ~done & (high[active] - low[active] <= 1e-3 * tol)
+        found[active[done]] = True
+        found[active[stuck & ~at_edge]] = True
+        x[active] = new
+        active = active[~(done | stuck)]
+        if len(active) == 0:
+            break
+    return x, found

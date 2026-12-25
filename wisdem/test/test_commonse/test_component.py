@@ -6,7 +6,7 @@ import openmdao.api as om
 
 import wisdem.commonse.cnumpy as cnp
 from wisdem.commonse.component import NULL, ExplicitComponent
-from wisdem.commonse.solvers import brentq, newton
+from wisdem.commonse.solvers import bracketed_newton, brentq, newton
 
 
 class Example(ExplicitComponent):
@@ -125,6 +125,22 @@ class TestSolvers(unittest.TestCase):
         x = newton(lambda x: np.array([x[0] ** 2 + 1.0, x[1] - 2.0]) + 1e-30j, np.array([0.5, 0.5]))
         self.assertEqual(x[0].imag, 0.0)
         npt.assert_allclose(x[1], 2.0 - 1e-30j, rtol=1e-12)
+
+    def testBracketedNewton(self):
+        p = np.array([0.5, 2.0, 7.0])
+        x, ok = bracketed_newton(lambda x, i: (p[i] - x**3, -3 * x**2), np.ones(3), 0.0, 3.0, falling=True)
+        self.assertTrue(np.all(ok))
+        npt.assert_allclose(x, np.cbrt(p), rtol=1e-10)
+
+        # Without a crossing in the wanted direction, x is at a bound
+        x, ok = bracketed_newton(lambda x, i: (x + p[i], np.ones(len(x))), 1.0, 0.0, [3.0, 3.0, 3.0], falling=False)
+        self.assertFalse(np.any(ok))
+        npt.assert_allclose(x, 0.0, atol=1e-6)
+
+        # Newton's method alone leaves the bounds here, or runs in circles
+        x, ok = bracketed_newton(lambda x, _: (np.arctan(20 * x), 20 / (1 + 400 * x**2)), 3.0, -4.0, 5.0, falling=False)
+        self.assertTrue(ok[0])
+        npt.assert_allclose(x, 0.0, atol=1e-9)
 
 
 if __name__ == "__main__":

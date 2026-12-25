@@ -649,6 +649,59 @@ class TestServo(unittest.TestCase):
         npt.assert_allclose(prob["rated_T"], 0.5 * T_peak, rtol=1e-8)
         npt.assert_array_less(prob["T"], (1 + 1e-8) * 0.5 * T_peak)
 
+    def powercurve(self, **values):
+        (n_span, n_aoa, n_Re) = NPZFILE["airfoils_cl"].shape
+        options = dict(n_span=n_span, n_aoa=n_aoa, n_Re=n_Re, regulation_reg_III=True, fix_pitch_regI12=False, n_pc=20, n_pc_spline=20)
+        prob = om.Problem(reports=False)
+        prob.model.add_subsystem("c", rp.ComputePowerCurve(modeling_options={"WISDEM": {"RotorSE": options}}), promotes=["*"])
+        prob = fillprob(prob, 20, n_span)
+        prob["omega_min"], prob["max_allowable_blade_tip_speed"], prob["tsr_operational"] = 8.0, 80.0, 8.0
+        for k, v in values.items():
+            prob[k] = v
+        prob.run_model()
+        return prob
+
+    def testOperatingPoints(self):
+        """Every point fulfils the equation that defines it."""
+        for shaving in (1.0, 0.8):
+            for pitch in (0.0, -6.0):
+                with self.subTest(shaving=shaving, pitch=pitch):
+                    prob = self.powercurve(peak_thrust_shaving=shaving, control_pitch=pitch)
+                    points, curve = prob.model.c._solution[1:]
+                    V, rpm, x, kind = prob["V"], prob["Omega"], prob["pitch"], points["kind"]
+                    P, T = prob["P"] / prob["rated_power"], prob["T"]
+                    self.assertTrue({"best", "power"} <= set(kind))
+                    npt.assert_allclose(P[V >= prob["rated_V"]], 1.0, rtol=1e-8)
+                    npt.assert_array_less(P[V < prob["rated_V"]], 1.0)
+                    if shaving < 1.0:
+                        self.assertIn("thrust", kind)
+                        npt.assert_allclose(T[kind == "thrust"], points["max_T"], rtol=1e-8)
+                        npt.assert_array_less(T, points["max_T"] * (1 + 1e-8))
+                    for i in np.flatnonzero(kind == "best"):  # no pitch angle gives more power
+                        grid = np.arange(pitch, pitch + 20.0, 0.02)
+                        most = curve.run(np.full(len(grid), V[i]), np.full(len(grid), rpm[i]), grid).P.max()
+                        self.assertGreater(P[i], most * (1 - 1e-6))
+                        self.assertLess(abs(curve.slopes(V[i : i + 1], rpm[i : i + 1], x[i : i + 1]).P_x[0]), 1e-8)
+
+    def testDerivatives(self):
+        for shaving in (1.0, 0.8):
+            with self.subTest(shaving=shaving):
+                prob = self.powercurve(peak_thrust_shaving=shaving)
+                n = len(prob["chord"])
+                change = {"chord": 0.3 * prob["chord"], "theta": np.linspace(2.0, 1.0, n), "rated_power": 0.1 * prob["rated_power"]}
+                comp = prob.model.c
+                x = {k: comp._inputs[k].copy() for k in comp._inputs}
+                d = comp.directional_derivative(x, change)
+                out = []
+                for h in (1e-5, -1e-5):
+                    for k in change:
+                        prob[k] = x[k] + h * change[k]
+                    prob.run_model()
+                    out.append({k: prob[k].copy() for k in d})
+                for k in ("V", "Omega", "pitch", "P", "T", "Q", "rated_V", "rated_pitch", "rated_T", "Cp_regII", "ax_induct_rotor"):
+                    fd = (out[0][k] - out[1][k]) / 2e-5
+                    npt.assert_allclose(d[k], fd, atol=1e-4 * max(np.max(np.abs(fd)), 1e-3 * np.max(np.abs(out[0][k]))), err_msg=k)
+
     def testRegulationTrajectory_reindex(self):
         prob = om.Problem(reports=False)
 

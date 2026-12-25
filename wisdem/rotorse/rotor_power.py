@@ -10,7 +10,6 @@ import logging
 
 import wisdem.commonse.cnumpy as np
 from openmdao.api import Group
-from scipy.optimize import minimize_scalar
 from wisdem.commonse.cnumpy import PchipInterpolator
 
 from wisdem.ccblade.Polar import Polar
@@ -18,7 +17,7 @@ from wisdem.ccblade.ccblade_component import make_rotor
 from wisdem.commonse.utilities import smooth_abs, smooth_min
 from wisdem.commonse.distribution import WeibullWithMeanCDF
 from wisdem.commonse.component import ExplicitComponent
-from wisdem.commonse.solvers import brentq
+from wisdem.commonse.solvers import bracketed_newton
 
 logger = logging.getLogger("wisdem/weis")
 
@@ -373,34 +372,40 @@ class ComputePowerCurve(ExplicitComponent):
         key = np.concatenate(key)
         if self._solution is None or not np.array_equal(key, self._solution[0]):
             real = {k: np.real(inputs[k]) for k in inputs}
-            curve = _PowerCurve(make_rotor(real, discrete_inputs).rotor, np.real(lss_rpm), np.real(driveEta), real)
-            curve.speed = lambda U: np.real(speed(U))
-            curve.U_limit = np.real(U_limit)
-            self._solution = key, curve.find(np.real(U), self.fix_pitch_regI12, self.regulation_reg_III)
-        points = self._solution[1]
+            ccblade = make_rotor(real, discrete_inputs) if np.iscomplexobj(U) else self.ccblade
+            search = _PowerCurve(ccblade.rotor, np.real(lss_rpm), np.real(driveEta), real)
+            search.speed = lambda U: np.real(speed(U))
+            search.U_limit = np.real(U_limit)
+            self._solution = key, search.find(np.real(U), self.fix_pitch_regI12, self.regulation_reg_III), search
+        _, points, search = self._solution
 
-        # One Newton iteration, with complex numbers if the inputs are complex, makes them accurate and gives them the
-        # derivatives that follow from their equations.
-        curve = _PowerCurve(self.ccblade.rotor, lss_rpm, driveEta, inputs)
-        curve.speed, curve.U_limit = speed, U_limit
+        found, i_rated = points["rated"] is not None, points["i_rated"]
         P_rated = one("rated_power")
-        if points["found"]:
+        if np.iscomplexobj(U):
+            # The points follow from equations, which give their derivatives
+            if "slope" not in points:
+                search.find_slopes(points)
+            curve = _PowerCurve(self.ccblade.rotor, lss_rpm, driveEta, inputs)
+            curve.speed, curve.U_limit = speed, U_limit
             max_T = None
             if points["unshaved"] is not None:
-                U_rated, pitch_rated = curve.refine_rated(*points["unshaved"], max_T)
+                U_rated, pitch_rated = curve.differentiate_rated(points["unshaved"], None)
                 max_T = one("peak_thrust_shaving") * curve.run(U_rated, speed(U_rated), pitch_rated).T
-            U_rated, pitch_rated = curve.refine_rated(*points["rated"], max_T)
-        else:
-            # No rated conditions, so just assume last values
-            max_T, U_rated, pitch_rated = None, U[-1] + 1e-6, None
-        Omega_rated = speed(U_rated if points["found"] else U[-1])
+            if found:
+                U_rated, pitch_rated = curve.differentiate_rated(points["rated"], max_T)
+        elif found:
+            U_rated, pitch_rated = points["rated"]["U"], points["rated"]["pitch"]
+        if not found:  # No rated conditions, so just assume last values
+            U_rated = U[-1] + 1e-6
+        Omega_rated = speed(U_rated if found else U[-1])
 
-        i_rated = points["i_rated"]
         Uhub = np.r_[U[:i_rated], U_rated, U[i_rated:]]
         Omega_rpm = np.r_[speed(U[:i_rated]), np.ones(self.n_pc - i_rated) * Omega_rated]
-        pitch = curve.refine_pitch(Uhub, Omega_rpm, points["pitch"], points["kind"], max_T)
-        if pitch_rated is not None:
-            pitch[i_rated] = pitch_rated
+        pitch = points["pitch"].copy()
+        if np.iscomplexobj(U):
+            pitch = curve.differentiate_pitch(Uhub, Omega_rpm, pitch, points["kind"], points["slope"], max_T)
+            if found:
+                pitch[i_rated] = pitch_rated
 
         # ---- evaluate all points ----
         out = self.ccblade.rotor.evaluate(Uhub, Omega_rpm, pitch, coefficients="turbine")
@@ -410,10 +415,10 @@ class ComputePowerCurve(ExplicitComponent):
         ]
         P = P_aero * eff
         Cp = Cp_aero * eff
-        if not points["found"]:  # a repeated point
+        if not found:  # a repeated point
             for x in (T, Q, M, P_aero, P, Cp, Cp_aero, Ct_aero, Cq_aero, Cm_aero):
                 x[-1] = x[-2]
-        if points["found"] and not self.regulation_reg_III:
+        if found and not self.regulation_reg_III:
             i_3 = np.arange(self.n_pc) > i_rated
             wind = 0.5 * one("rho") * np.pi * Rtip_cone**2 * Uhub[i_3] ** 3
             P[i_3] = P_rated
@@ -454,7 +459,9 @@ class ComputePowerCurve(ExplicitComponent):
         loads = self.ccblade.rotor.loads(Uhub, Omega_rpm, pitch, 0.0)
         a = loads.a * r
         outputs["ax_induct_rotor"] = np.sum(0.5 * (a[:, 1:] + a[:, :-1]) * np.diff(r), axis=1) * 2.0 / r[-1] ** 2.0
-        i = np.argmin(np.abs(Omega_rpm / 30.0 * np.pi * Rtip_cone / Uhub - tsr))
+        # The first point with the optimal tip speed ratio.  Without rounding, noise would pick one of several, and those at
+        # higher wind speeds may have their thrust limited.
+        i = np.argmin(np.round(np.abs(Omega_rpm / 30.0 * np.pi * Rtip_cone / Uhub - tsr), 8))
         outputs["ax_induct_regII"] = loads.a[i]
         outputs["tang_induct_regII"] = loads.ap[i]
         outputs["aoa_regII"] = loads.alpha[i]
@@ -474,10 +481,13 @@ class _PowerCurve:
     - "best": maximum power, where the rotor speed is at one of its limits below rated power
     - "thrust": the thrust is at its limit
     - "power": rated power
-    - "limit": rated power at the wind speed where the rotor reaches its maximum speed
+    - "held": close to maximum power, without derivatives, where the power jumps at its maximum
+    - "none": no pitch angle, because region 3 is left out
+
+    The equations are solved with Newton's method and the derivatives of CCBlade.
     """
 
-    H = 1e-2  # step in the pitch angle (deg) for differences
+    H = 1e-4  # step in the pitch angle (deg) for the second derivatives of the power, from exact first ones
 
     def __init__(self, rotor, lss_rpm, efficiency, inputs):
         self.rotor, self.lss_rpm, self.efficiency = rotor, lss_rpm, efficiency
@@ -487,105 +497,265 @@ class _PowerCurve:
         self.tsr, self.Rtip = inputs["tsr_operational"][0], inputs["Rtip"][0] * np.cos(np.deg2rad(inputs["precone"][0]))
 
     def run(self, U, rpm, pitch):
+        """Electrical power relative to rated power, and thrust."""
         res = self.rotor.evaluate(U, rpm, pitch)
-        res["P"] = res["P"] * np.interp(rpm, self.lss_rpm, self.efficiency)
+        res["P"] = res["P"] * np.interp(rpm, self.lss_rpm, self.efficiency) / self.P_rated
         return res
 
     # ---- search with real numbers ----
-    def _pitch(self, U, start, max_T, fix_low_speed, rated_rpm=None):
-        """Pitch angle and kind at one wind speed.  Rated power is kept if rated_rpm, the rated rotor speed, is given."""
-        rpm = self.speed(U) if rated_rpm is None else rated_rpm
-        if rated_rpm is not None:
-            f = lambda x: self.run(U, rpm, x).P / self.P_rated - 1.0
-            try:
-                pitch, kind = brentq(f, start, start + 15.0), "power"
-            except ValueError:
-                pitch, kind = minimize_scalar(lambda x: np.abs(f(x)), bounds=(start, start + 15.0), method="bounded").x, "fixed"
-        elif np.abs(rpm - U * self.tsr / self.Rtip * 30.0 / np.pi) < 1e-9 * rpm or (fix_low_speed and rpm <= self.Omega_min):
-            pitch, kind = self.min_pitch, "fixed"
-        else:
-            f = lambda x: -self.run(U, rpm, x).P / np.abs(self.P_rated)
-            bounds = self.min_pitch, max(self.min_pitch, start) + 10.0
-            pitch, kind = minimize_scalar(f, bounds=bounds, method="bounded", options={"xatol": 1e-5}).x, "best"
-            if pitch < self.min_pitch + 2 * self.H or f(self.min_pitch) <= f(pitch):
-                pitch, kind = self.min_pitch, "fixed"
-        if max_T is not None and self.run(U, rpm, pitch).T > max_T:
-            f = lambda x: self.run(U, rpm, x).T / max_T - 1.0
-            pitch, kind = brentq(f, pitch, pitch + 30.0), "thrust"
-        return pitch, kind
+    def slopes(self, U, rpm, pitch):
+        """As run, with the derivatives P_x, T_x in the pitch angle, and P_U, T_U in the wind speed along the control
+        curve: the rotor speed changes with the wind speed unless it is at a limit."""
+        res = self.rotor.evaluate(U, rpm, pitch, derivatives=True)
+        eff = np.interp(rpm, self.lss_rpm, self.efficiency) / self.P_rated
+        h = 1e-6 * rpm
+        d_eff = (np.interp(rpm + h, self.lss_rpm, self.efficiency) - np.interp(rpm - h, self.lss_rpm, self.efficiency)) / (2 * h)
+        d_rpm = np.where(self._optimal(U, rpm), rpm / U, 0.0)
+        res["P_x"], res["T_x"] = res.d["P", "pitch"] * eff, res.d["T", "pitch"]
+        res["P_U"] = (res.d["P", "U"] + res.d["P", "Omega"] * d_rpm) * eff + res["P"] * d_eff / self.P_rated * d_rpm
+        res["T_U"] = res.d["T", "U"] + res.d["T", "Omega"] * d_rpm
+        res["P"] = res["P"] * eff
+        return res
 
-    def _below_rated(self, U, max_T, fix):
-        """Points below rated power, and wind speed, pitch angle and kind at rated power or None."""
-        points = []
-        for i, Ui in enumerate(U):
-            x = self._pitch(Ui, points[-1][0] if points else self.min_pitch, max_T, fix)
-            if self.run(Ui, self.speed(Ui), x[0]).P >= self.P_rated:
+    def _optimal(self, U, rpm):
+        """Whether the rotor turns with the optimal tip speed ratio."""
+        return np.abs(rpm - U * self.tsr / self.Rtip * 30.0 / np.pi) < 1e-9 * rpm
+
+    def _best(self, U, rpm, near=None):
+        """Pitch angles of maximum power and their kinds.  With near, look for a maximum close to that pitch angle first."""
+        n = len(U)
+
+        def slope(x, i):
+            res = self.slopes(np.tile(U[i], 2), np.tile(rpm[i], 2), np.r_[x, x + self.H])
+            now, ahead = res.P_x.reshape(2, -1)
+            return now, (ahead - now) / self.H
+
+        if near is not None:
+            x, ok = bracketed_newton(slope, np.full(n, near), max(near - 1.0, self.min_pitch), near + 1.0, falling=True)
+            if np.all(ok):
+                return x, np.full(n, "best", dtype=object)
+        power = lambda x: self.run(np.repeat(U, x.shape[1]), np.repeat(rpm, x.shape[1]), x.ravel()).P.reshape(x.shape)
+        # Look at the whole range first, and then closer around the largest value: the power can have several maxima, also
+        # next to each other with wavy airfoil curves
+        grid, P, top = np.zeros(0), np.zeros((n, 0)), np.zeros(n, dtype=int)
+        while len(grid) == 0 or (np.any(top == len(grid) - 1) and len(grid) < 120):
+            more = self.min_pitch + 0.5 * (len(grid) + np.arange(20))
+            grid, P = np.r_[grid, more], np.c_[P, power(np.tile(more, (n, 1)))]
+            top = np.argmax(P, axis=1)
+        low, high = grid[np.maximum(top - 1, 0)], grid[np.minimum(top + 1, len(grid) - 1)]
+        fine = low[:, None] + (high - low)[:, None] * np.linspace(0.0, 1.0, 11)
+        P = power(fine)
+        i, top = np.arange(n), np.argmax(P, axis=1)
+        start = fine[i, top]
+        x, ok = bracketed_newton(slope, start, fine[i, np.maximum(top - 1, 0)], fine[i, np.minimum(top + 1, 10)], falling=True)
+        minimum = ~ok & (np.minimum(x, start) <= self.min_pitch + 1e-6)  # the power falls from the minimum pitch angle on
+        for k in np.flatnonzero(~ok & ~minimum):
+            # The power jumps at its maximum, because the equations of CCBlade have several solutions.  The jumps are small,
+            # and a smooth maximum next to it is a better choice for derivatives.
+            peaks = [m for m in range(1, 10) if P[k, m] >= max(P[k, m - 1], P[k, m + 1]) and m != top[k]]
+            for m in sorted(peaks, key=lambda m: -P[k, m]):
+                root, found = bracketed_newton(lambda x, _: slope(x, [k]), fine[k, m], fine[k, m - 1], fine[k, m + 1], falling=True)
+                if found[0]:
+                    x[k], ok[k] = root[0], True
+                    break
+        x = np.where(minimum, self.min_pitch, np.where(ok, x, start))
+        return x, np.where(minimum, "fixed", np.where(ok, "best", "held")).astype(object)
+
+    def _excess_power(self, U, rpm):
+        """Function of the pitch angle for bracketed_newton: power above rated power."""
+
+        def f(x, i):
+            res = self.slopes(U[i], rpm[i], x)
+            return res.P - 1.0, res.P_x
+
+        return f
+
+    def _limit_thrust(self, U, rpm, x, max_T):
+        """Larger pitch angles with the thrust max_T."""
+
+        def excess(x, i):
+            res = self.slopes(U[i], rpm[i], x)
+            return res.T / max_T - 1.0, res.T_x / max_T
+
+        x, ok = bracketed_newton(excess, x, x, x + 30.0, falling=True)
+        if not np.all(ok):
+            raise ValueError("No pitch angle keeps the thrust below the limit from peak_thrust_shaving")
+        return x
+
+    def _below_rated(self, U, max_T, fix, near=None):
+        """Pitch angles and their kinds with the rotor speed of regions 1.5 to 2.5."""
+        rpm = self.speed(U)
+        x, kind = np.full(len(U), float(self.min_pitch)), np.full(len(U), "fixed", dtype=object)
+        i = np.flatnonzero(~(self._optimal(U, rpm) | (fix & (rpm <= self.Omega_min))))
+        if len(i) > 0:
+            x[i], kind[i] = self._best(U[i], rpm[i], near)
+        if max_T is not None:
+            i = np.flatnonzero(self.run(U, rpm, x).T > max_T)
+            if len(i) > 0:
+                x[i], kind[i] = self._limit_thrust(U[i], rpm[i], x[i], max_T), "thrust"
+        return x, kind
+
+    def _rated(self, low, high, max_T, fix):
+        """Rated conditions between two wind speeds."""
+
+        def at(u, near=None):
+            x, kind = self._below_rated(np.array([u]), max_T, fix, near)
+            res = self.slopes(np.array([u]), self.speed(np.array([u])), x)
+            slope = res.P_U[0]
+            if kind[0] == "thrust":  # the pitch angle follows the thrust; for maximum power it makes no difference
+                slope -= res.P_x[0] * res.T_U[0] / res.T_x[0]
+            return x[0], kind[0], res.P[0] - 1.0, slope
+
+        if low < self.U_limit <= high:
+            # The pitch angle changes from the minimum to the best one where the rotor reaches its maximum speed
+            before, after = at(self.U_limit * (1 - 1e-7)), at(self.U_limit * (1 + 1e-7))
+            if before[2] < 0.0 <= after[2] and before[0] != after[0]:
+                # The power jumps there, and rated power is in between
+                f = self._excess_power(np.array([self.U_limit]), np.array([self.speed(self.U_limit)]))
+                ends = np.sort([before[0], after[0]])
+                x, ok = bracketed_newton(f, np.mean(ends), *ends, falling=before[0] > after[0])
+                if ok[0]:
+                    return dict(U=self.U_limit, pitch=x[0], kind="power", jump="limit")
+            if before[2] >= 0.0:
+                high = self.U_limit * (1 - 1e-7)
+            else:
+                low = self.U_limit * (1 + 1e-7)
+        near = [None]  # stay with the same maximum of the power, if there are several
+
+        def power(u, _):
+            x, kind, P, slope = at(u[0], near[0])
+            near[0] = x if kind == "best" else None
+            return np.array([P]), np.array([slope])
+
+        u, ok = bracketed_newton(power, 0.5 * (low + high), low, high, falling=False)
+        if not ok[0]:
+            raise ValueError("The rated wind speed was not found between {} and {} m/s".format(low, high))
+        x, kind = self._below_rated(u, max_T, fix, near[0])
+        if np.abs(self.run(u, self.speed(u), x).P[0] - 1.0) < 1e-6:
+            return dict(U=u[0], pitch=x[0], kind=kind[0], jump=None)
+        # The pitch angle for the largest thrust, or for the largest power, jumps to another one at this wind speed, and
+        # the power jumps over rated power.  Keep rated power with a larger pitch angle.
+        for step in (1e-7, 1e-5, 1e-3):
+            v = u * (1 + step)
+            x, _ = self._below_rated(v, max_T, fix)
+            x, ok = bracketed_newton(self._excess_power(v, self.speed(v)), x, x, x + 45.0, falling=True)
+            if ok[0]:
+                return dict(U=v[0], pitch=x[0], kind="power", jump="pitch")
+        raise ValueError("The rotor has no pitch angle for rated power at {} m/s".format(u[0]))
+
+    def _regions_1_and_2(self, U, max_T, fix):
+        """Points below rated power, and rated conditions or None."""
+        # Power at the minimum pitch angle shows how many points are needed
+        above = np.flatnonzero(self.run(U, self.speed(U), np.full(len(U), float(self.min_pitch))).P >= 1.0)
+        n = above[0] + 1 if len(above) else len(U)
+        x, kind = self._below_rated(U[:n], max_T, fix)
+        while True:
+            P = self.run(U[:n], self.speed(U[:n]), x).P
+            above = np.flatnonzero(P >= 1.0)
+            if len(above) > 0:
+                i = above[0]
                 if i == 0:
                     raise ValueError("The rotor reaches rated power at the lowest wind speed")
-                start = points[-1][0]
-                at = lambda u: self._pitch(u, start, max_T, fix)
-                f = lambda u: self.run(u, self.speed(u), at(u)[0]).P / self.P_rated - 1.0
-                if U[i - 1] < self.U_limit <= Ui and f(self.U_limit * (1 - 1e-7)) < 0.0 <= f(self.U_limit * (1 + 1e-7)):
-                    # Power jumps where the rotor reaches its maximum speed, because the pitch angle changes from the
-                    # minimum to the best one.  Rated power is in between.
-                    pitch = [at(self.U_limit * (1 + x))[0] for x in (-1e-7, 1e-7)]
-                    g = lambda x: self.run(self.U_limit, self.speed(self.U_limit), x).P / self.P_rated - 1.0
-                    return points, (self.U_limit, brentq(g, *pitch), "limit")
-                U_rated = brentq(f, U[i - 1], Ui, xtol=1e-9)
-                return points, (U_rated, *at(U_rated))
-            points.append(x)
-        return points, None
+                return x[:i], kind[:i], self._rated(U[i - 1], U[i], max_T, fix)
+            if n == len(U):
+                return x, kind, None
+            more = self._below_rated(U[n : n + 1], max_T, fix)  # the limit on thrust moves rated power to higher wind speeds
+            x, kind, n = np.r_[x, more[0]], np.r_[kind, more[1]], n + 1
+
+    def _region_3(self, U, rated, rpm, max_T):
+        """Pitch angles for rated power, from one wind speed to the next."""
+        points, x, u, change, rpm = [], rated["pitch"], rated["U"], 0.0, np.array([rpm])
+        for Ui in U:
+            one = np.array([Ui])
+            guess = x + change * (Ui - u)
+            root, ok = bracketed_newton(self._excess_power(one, rpm), guess, max(self.min_pitch, x - 5.0), max(x, guess) + 45.0, falling=True)
+            kind = "power"
+            if not ok[0]:  # not enough wind for rated power at this rotor speed
+                root, (kind,) = self._best(one, rpm)
+            if max_T is not None and self.run(one, rpm, root).T[0] > max_T:
+                root, kind = self._limit_thrust(one, rpm, root, max_T), "thrust"
+            points.append((root[0], kind))
+            change = max((root[0] - x) / (Ui - u), 0.0) if Ui > u else 0.0
+            x, u = root[0], Ui
+        return points
 
     def find(self, U, fix, region3):
-        points, rated = self._below_rated(U, None, fix)
-        found, unshaved, max_T = rated is not None, None, None
-        if found and self.shaving < 1.0:
+        x, kind, rated = self._regions_1_and_2(U, None, fix)
+        unshaved, max_T = None, None
+        if rated is not None and self.shaving < 1.0:
             unshaved = rated
-            max_T = self.shaving * self.run(rated[0], self.speed(rated[0]), rated[1]).T
-            points, rated = self._below_rated(U, max_T, fix)
+            max_T = self.shaving * self.run(rated["U"], self.speed(rated["U"]), rated["pitch"]).T
+            x, kind, rated = self._regions_1_and_2(U, max_T, fix)
             if rated is None:  # the thrust limit keeps the rotor below rated power
                 raise ValueError("The rotor does not reach rated power with the limit on thrust from peak_thrust_shaving")
-        i_rated = len(points)
-        points.append((rated[1], rated[2].replace("limit", "power")) if found else points[-1])
-        if found:
-            rpm = self.speed(rated[0])
-            for Ui in U[i_rated:]:
-                points.append(self._pitch(Ui, points[-1][0], max_T, fix, rpm) if region3 else (0.0, "fixed"))
-        pitch, kind = map(np.array, zip(*points))
-        return dict(found=found, unshaved=unshaved, rated=rated, i_rated=i_rated, pitch=pitch, kind=kind)
+        points, i_rated = list(zip(x, kind)), len(x)
+        if rated is None:
+            points.append(points[-1])
+        else:
+            points.append((rated["pitch"], rated["kind"]))
+            if region3:
+                points += self._region_3(U[i_rated:], rated, self.speed(rated["U"]), max_T)
+            else:
+                points += [(0.0, "none")] * (len(U) - i_rated)
+        pitch, kind = np.array([p[0] for p in points]), np.array([p[1] for p in points])
+        rpm = self.speed(U if rated is None else np.minimum(U, rated["U"]))
+        V = np.r_[U[:i_rated], U[-1] if rated is None else rated["U"], U[i_rated:]]
+        rpm = np.r_[rpm[:i_rated], self.speed(V[i_rated]) * np.ones(len(V) - i_rated)]
+        return dict(unshaved=unshaved, rated=rated, i_rated=i_rated, pitch=pitch, kind=kind, U=V, rpm=rpm, max_T=max_T)
 
-    # ---- one Newton iteration, also with complex numbers ----
-    def refine_pitch(self, U, rpm, pitch, kind, max_T):
-        """Pitch angles closer to the solutions of their equations."""
-        U, rpm, pitch, kind = map(np.atleast_1d, (U, rpm, pitch, kind))
+    # ---- derivatives of the solutions ----
+    def _pitch_slope(self, U, rpm, x, kind, max_T):
+        """Derivatives in the pitch angle of the equations that define it."""
+        slope = np.full(len(x), np.inf)
+        i = np.flatnonzero(kind == "best")
+        if len(i) > 0:
+            res = self.slopes(np.tile(U[i], 2), np.tile(rpm[i], 2), np.r_[x[i] - self.H, x[i] + self.H])
+            slope[i] = np.diff(res.P_x.reshape(2, -1), axis=0)[0] / (2 * self.H)
+        i = np.flatnonzero((kind == "power") | (kind == "thrust"))
+        if len(i) > 0:
+            res = self.slopes(U[i], rpm[i], x[i])
+            slope[i] = res.P_x if max_T is None else np.where(kind[i] == "power", res.P_x, res.T_x / max_T)
+        return np.where(slope == 0.0, np.inf, slope)
+
+    def find_slopes(self, points):
+        """Add the slopes that the derivatives need.  They are the same for all directions."""
+        points["slope"] = self._pitch_slope(points["U"], points["rpm"], points["pitch"], points["kind"], points["max_T"])
+        for name, max_T in (("unshaved", None), ("rated", points["max_T"])):
+            p = points[name]
+            if p is None:
+                continue
+            U, rpm, x = (np.array([v]) for v in (p["U"], self.speed(p["U"]), p["pitch"]))
+            p["slope"] = self._pitch_slope(U, rpm, x, np.array([p["kind"]]), max_T)
+            res = self.slopes(U, rpm, x)
+            p["slope_U"] = res.P_U[0]
+            if p["kind"] == "thrust":
+                p["slope_U"] -= res.P_x[0] * res.T_U[0] / res.T_x[0]
+
+    def differentiate_pitch(self, U, rpm, pitch, kind, slope, max_T):
+        """Pitch angles with the imaginary parts that keep their equations at zero."""
         out = pitch + 0.0 * self.min_pitch
-        at_minimum = (kind == "fixed") & (pitch == np.real(self.min_pitch))
-        out[at_minimum] = self.min_pitch
-        i = np.flatnonzero(kind != "fixed")
+        out[kind == "fixed"] = self.min_pitch
+        best, other = np.flatnonzero(kind == "best"), np.flatnonzero((kind == "power") | (kind == "thrust"))
+        i, n = np.r_[best, best, other], len(best)
         if len(i) == 0:
             return out
-        U, rpm, x, kind, n, h = U[i], rpm[i], pitch[i], kind[i], len(i), self.H
-        res = self.run(np.tile(U, 3), np.tile(rpm, 3), np.r_[x - h, x, x + h])
-        P, T = np.reshape(res.P, (3, n)) / self.P_rated, np.reshape(res.T, (3, n))
-        limit = np.inf if max_T is None else max_T
-        residual = np.where(kind == "best", (P[2] - P[0]) / (2 * h), np.where(kind == "power", P[1] - 1.0, T[1] / limit - 1.0))
-        slope = np.where(
-            kind == "best",
-            (P[2] - 2 * P[1] + P[0]) / h**2,
-            np.where(kind == "power", (P[2] - P[0]) / (2 * h), (T[2] - T[0]) / (2 * h * limit)),
-        )
-        slope = np.real(slope)
-        out[i] = x - residual / np.where(slope == 0.0, np.inf, slope)
+        res = self.run(U[i], rpm[i], np.r_[pitch[best] - self.H, pitch[best] + self.H, pitch[other]])
+        P, T = np.imag(res.P), res.T[2 * n :]
+        out[best] -= 1j * (P[n : 2 * n] - P[:n]) / (2 * self.H) / slope[best]
+        thrust = 0.0 if max_T is None else np.imag(T / max_T)
+        out[other] -= 1j * np.where(kind[other] == "power", P[2 * n :], thrust) / slope[other]
         return out
 
-    def refine_rated(self, U, pitch, kind, max_T):
-        """Rated wind speed and its pitch angle, closer to the solution."""
-        if kind == "limit":
-            return self.U_limit, self.refine_pitch(self.U_limit, self.speed(self.U_limit), pitch, "power", None)[0]
-        h = 1e-4 * U
-        at = lambda u: self.refine_pitch(u, self.speed(u), pitch, kind, max_T)[0]
-        f = lambda u: self.run(u, self.speed(u), at(u)).P / self.P_rated - 1.0
-        U = U - f(U) / np.real((f(U + h) - f(U - h)) / (2 * h))
+    def differentiate_rated(self, rated, max_T):
+        """Rated wind speed and its pitch angle, with the imaginary parts from their equations."""
+        x, kind = np.array([rated["pitch"]]), np.array([rated["kind"]])
+        at = lambda u: self.differentiate_pitch(np.array([u]), np.array([self.speed(u)]), x, kind, rated["slope"], max_T)[0]
+        if rated["jump"] == "limit":
+            return self.U_limit, at(self.U_limit)
+        if rated["jump"] == "pitch":  # the wind speed of the jump is taken as constant
+            return rated["U"], at(rated["U"])
+        U = rated["U"] + 0.0 * self.min_pitch
+        U = U - 1j * np.imag(self.run(U, self.speed(U), at(U)).P) / rated["slope_U"]
         return U, at(U)
 
 
