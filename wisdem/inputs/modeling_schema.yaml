@@ -604,8 +604,9 @@ properties:
                     flag: *flag
                     n_refine:
                         type: integer
-                        default: 1
-                        description: Number of Frame3DD element refinements for every specified section along tower/member
+                        default: 2
+                        minimum: 1
+                        description: Number of beam elements for every specified section along the platform members
                     frame3dd:
                         type: object
                         description: Set of Frame3DD options used for floating tower analysis

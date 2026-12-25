@@ -38,7 +38,7 @@ class FloatingSEProp(om.Group):
                     idx=k,
                     n_mat=opt["materials"]["n_mat"],
                     memmax=True,
-                    n_refine=2,
+                    n_refine=opt["WISDEM"]["FloatingSE"].get("n_refine", 2),
                     member_shape=opt["floating"]["members"]["outer_shape"][k],
                 ),
                 promotes=mem_prom + [("joint1", f"member{k}_{kname}:joint1"),

@@ -567,16 +567,10 @@ class RefineLumpedMass(ExplicitComponent):
         n_full = get_nfull(n_height, nref=mod_opt["n_refine"])
 
         # Refine the lumped mass
-        lumped_mass_input = inputs["lumped_mass_in"]
-        lumped_mass_refined = np.zeros(n_full)
-        lumped_mass_refined[0] = lumped_mass_input[0]  # base mass
-        for i in range(1, n_height):
-            start_idx = (i - 1) * mod_opt["n_refine"]
-            end_idx = i * mod_opt["n_refine"]
-            lumped_mass_refined[start_idx:end_idx] = 0 # insert zeros to match the refined nodes
-            lumped_mass_refined[end_idx - 1] = lumped_mass_input[i]  # last point of the segment
-        
-        outputs["lumped_mass"] = lumped_mass_refined
+        lumped_mass = np.zeros(n_full)
+        lumped_mass[:: mod_opt["n_refine"]] = inputs["lumped_mass_in"]
+        outputs["lumped_mass"] = lumped_mass
+
 
 class DistributeLumpedMass(ExplicitComponent):
     """

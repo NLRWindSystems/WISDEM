@@ -19,6 +19,7 @@ from wisdem.commonse.component import ExplicitComponent
 NULL = -9999
 MEMMAX = 200
 NREFINE_DEFAULT = 1
+GHOST_SIZE = 1e-2  # diameter or side length (m) of the stiff connections inside of joints, which are not real structure
 
 # For rectangular
 # This assumes that the Ca only depends on the aspect ratio
@@ -115,7 +116,7 @@ class CircCrossSection(CrossSection):
 
     def make_ghost(self):
         super().make_ghost()
-        self.D = 1e-2
+        self.D = GHOST_SIZE
 
     def make_float(self):
         super().make_float()
@@ -130,8 +131,8 @@ class RectCrossSection(CrossSection):
 
     def make_ghost(self):
         super().make_ghost()
-        self.a = 1e-2
-        self.b = 1e-2
+        self.a = GHOST_SIZE
+        self.b = GHOST_SIZE
 
     def make_float(self):
         super().make_float()

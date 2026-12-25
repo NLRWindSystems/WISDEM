@@ -5,6 +5,7 @@ import numpy.testing as npt
 import openmdao.api as om
 
 import wisdem.floatingse.floating_frame as frame
+from wisdem.commonse.cross_sections import Rectangle, Tube
 import wisdem.floatingse.floating_system as sys
 from wisdem.commonse.cylinder_member import NULL, MEMMAX
 
@@ -263,6 +264,64 @@ class TestTowerModal(unittest.TestCase):
         plain, heavy = self.modes(10.0)[0]["fore_aft_freqs"], self.modes(10.0, geom=True)[0]["fore_aft_freqs"]
         npt.assert_array_less(heavy[:2], plain[:2])
         npt.assert_allclose(heavy[:2], plain[:2], rtol=0.05)
+
+
+
+class TestFloatingPost(unittest.TestCase):
+    """Two circular members and a rectangular one, the first with a connection inside of a joint, and two load cases."""
+
+    names = ("D", "a", "b", "t", "L", "A", "Asx", "Asy", "Ixx", "Iyy", "J0", "TorsC", "E", "G", "sigma_y")
+
+    def outputs(self, keep=slice(None), scale=1.0):
+        E, G, fy = 2e11, 7.9e10, 3.5e8
+        rows = []
+        for d, L in ((0.01, 3.0), (6.0, 10.0), (6.0, 10.0), (4.0, 20.0)):
+            s = Tube(max(d, 0.1), 0.04 if d > 1 else 0.01)
+            rows.append([d, 0, 0, s.t, L, s.Area, s.Asx, s.Asy, s.Ixx, s.Iyy, s.J0, s.TorsConst, E, G, fy])
+        s = Rectangle(8.0, 5.0, 0.03)
+        rows.append([0, 8.0, 5.0, 0.03, 30.0, s.Area, s.Asx, s.Asy, s.Ixx, s.Iyy, s.J0, s.TorsConst, E, G, fy])
+        rows, memid = np.array(rows, dtype=float)[keep], np.array([0, 0, 0, 1, 2])[keep]
+        loads = scale * 1e6 * np.array([[-3, 1], [-4, 1], [-5, 2], [-6, 3], [-7, 4.0]])[keep]
+        n = len(rows)
+        comp = frame.FloatingPost(options=dict(gamma_f=1.2, gamma_m=1.1, gamma_n=1.0, gamma_b=1.0), n_dlc=2)
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("post", comp, promotes=["*"])
+        p.setup()
+        for k, v in zip(self.names, rows.T):
+            p["platform_elem_" + k][:n] = v
+        p["platform_elem_memid"][:n] = list(memid)
+        p["platform_elem_qdyn"][:n] = 100.0
+        for k, f in (("Fz", 1.0), ("Vx", 0.2), ("Vy", 0.1), ("Mxx", 1.0), ("Myy", 3.0), ("Mzz", 0.5)):
+            p["platform_" + k][:n] = f * loads
+        p.run_model()
+        return [p["constr_platform_" + k][:n] for k in ("stress", "shell_buckling", "global_buckling")], rows, loads
+
+    def testLoadsOfEachElement(self):
+        (stress, shell, buckling), rows, loads = self.outputs()
+        npt.assert_equal(np.array([stress[0], shell[0], buckling[0]]), 0.0)  # inside of the joint
+        self.assertTrue(np.all(stress[1:] > 0) and np.all(shell[1:4] > 0) and np.all(buckling[1:] > 0))
+        # each member as if it was alone
+        for keep in (slice(1, 3), slice(3, 4), slice(4, 5)):
+            for full, alone in zip((stress, shell, buckling), self.outputs(keep)[0]):
+                npt.assert_allclose(full[keep], alone, rtol=1e-12)
+
+    def testStress(self):
+        (stress, _, _), rows, loads = self.outputs()
+        for i in (3, 4):
+            v = dict(zip(self.names, rows[i]))
+            F = loads[i, 0]
+            x, y = (v["D"],) * 2 if i == 3 else (v["a"], v["b"])
+            M = np.hypot(1, 3) * abs(F) * x / 2 / v["Iyy"] if i == 3 else abs(F) * (y / 2 / v["Ixx"] + 3 * x / 2 / v["Iyy"])
+            axial = abs(F) / v["A"] + M
+            if i == 3:
+                shear = 0.5 * abs(F) * x / 2 / v["J0"] + np.hypot(0.2, 0.1) * abs(F) / v["Asx"]
+                hoop = -100.0 * (x - v["t"]) / 2 / v["t"]
+                expect = 1.32 * np.sqrt(axial**2 - axial * hoop + hoop**2 + 3 * shear**2) / v["sigma_y"]
+            else:
+                shear = np.hypot(*(0.5 * abs(F) / v["TorsC"] + c * abs(F) / v[k] for c, k in ((0.2, "Asx"), (0.1, "Asy"))))
+                hoop = -100.0 * x / 2 / v["t"]
+                expect = 1.32**2 * (axial**2 - axial * hoop + hoop**2 + 3 * shear**2) / v["sigma_y"] ** 2
+            npt.assert_allclose(stress[i, 0], expect, rtol=1e-10)
 
 
 if __name__ == "__main__":

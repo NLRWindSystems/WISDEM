@@ -51,6 +51,20 @@ class TestMass(unittest.TestCase):
         # npt.assert_array_less(5e4, np.abs(outputs["turbine_I_base"]))
 
         
+class TestLumpedMass(unittest.TestCase):
+    def testNodes(self):
+        """The masses stay at the nodes of the input."""
+        for n_refine in (1, 3):
+            p = om.Problem(reports=False)
+            comp = tow.RefineLumpedMass(modeling_options=dict(n_height=4, n_refine=n_refine))
+            p.model.add_subsystem("mass", comp, promotes=["*"])
+            p.setup()
+            p["lumped_mass_in"] = [1.0, 2.0, 3.0, 4.0]
+            p.run_model()
+            npt.assert_equal(p["lumped_mass"][::n_refine], [1.0, 2.0, 3.0, 4.0])
+            npt.assert_equal(p["lumped_mass"].sum(), 10.0)
+
+
 class TestTowerSE(unittest.TestCase):
     def setUp(self):
         self.inputs = {}
