@@ -202,7 +202,27 @@ _VECTORS = ("r", "chord", "theta", "precurve", "presweep")
 _CASES = {"Uinf": "U", "Omega": "Omega", "pitch": "pitch"}
 
 
+def _of_rotor(name, scale=1.0):
+    """Attribute of CCBlade that is one of its Rotor, for tools that change the operation between evaluations."""
+
+    def get(self):
+        value = getattr(self.rotor, name)
+        return value if scale == 1.0 else value * scale
+
+    def put(self, value):
+        setattr(self.rotor, name, value if scale == 1.0 else value / scale)
+
+    return property(get, put)
+
+
 class CCBlade(object):
+    # Angles are in rad here and in degrees in the constructor, as in CCBlade 1
+    precone, tilt, yaw = (_of_rotor(k, np.pi / 180) for k in ("precone", "tilt", "yaw"))
+    shearExp, hubHt, nSector = _of_rotor("shear"), _of_rotor("hub_height"), _of_rotor("n_sector")
+    B, rho, mu, Rhub, Rtip = (_of_rotor(k) for k in ("B", "rho", "mu", "Rhub", "Rtip"))
+    precurve, precurveTip = _of_rotor("precurve"), _of_rotor("precurve_tip")
+    presweep, presweepTip = _of_rotor("presweep"), _of_rotor("presweep_tip")
+
     def __init__(
         self,
         r,
@@ -328,8 +348,6 @@ class CCBlade(object):
             re_iterations=iterRe,
         )
         self.af = af
-        self.B, self.rho, self.mu = B, rho, mu
-        self.Rhub, self.Rtip = Rhub, Rtip
         # rotor radius is defined as Rtip * cos(cone). This definition is the
         # most common across commercial aeroelastic solvers. Rtip = D_hub/2 + (blade length along z)
         self.rotorR = self.rotor.R
