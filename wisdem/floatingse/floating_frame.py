@@ -490,35 +490,16 @@ class TowerModal(ExplicitComponent):
         _, _, _, _, _, modal = myframe.run()
 
         # natural frequencies without the rigid-body modes
-        freq = modal.freq
-        freq = freq[freq > 1e-1]
+        freq = modal.result.freq[~modal.result.is_rigid]
         outputs["f1"] = freq[0]
         outputs["f2"] = freq[1]
         outputs["structural_frequencies"] = freq[:NFREQ]
 
-        # Get all mode shapes in batch
-        NFREQ2 = int(NFREQ / 2)
-        freq_x, freq_y, freq_z, mshapes_x, mshapes_y, mshapes_z = util.get_xyz_mode_shapes(
-            xyz[:, 2],
-            modal.freq,
-            modal.xdsp,
-            modal.ydsp,
-            modal.zdsp,
-            modal.xmpf,
-            modal.ympf,
-            modal.zmpf,
-            base_slope0=False,
-            skip_duplicates=frame3dd_opt["skip_duplicate_modes"],
-            energy=modal.energy,
-            zrot=modal.zrot,
-        )
-
-        outputs["fore_aft_freqs"] = freq_x[:NFREQ2]
-        outputs["side_side_freqs"] = freq_y[:NFREQ2]
-        outputs["torsion_freqs"] = freq_z[:NFREQ2]
-        outputs["fore_aft_modes"] = mshapes_x[:NFREQ2, :]
-        outputs["side_side_modes"] = mshapes_y[:NFREQ2, :]
-        outputs["torsion_modes"] = mshapes_z[:NFREQ2, :]
+        # Mode shapes for ElastoDyn, relative to the motion of the tower base
+        x, y, torsion = pyframe3dd.mode_shapes(modal, int(NFREQ / 2), supports=False)
+        outputs["fore_aft_freqs"], outputs["fore_aft_modes"] = x.freq, x.coeffs
+        outputs["side_side_freqs"], outputs["side_side_modes"] = y.freq, y.coeffs
+        outputs["torsion_freqs"], outputs["torsion_modes"] = torsion.freq, torsion.coeffs
 
 
 class FloatingPost(ExplicitComponent):

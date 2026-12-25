@@ -625,7 +625,7 @@ properties:
                             skip_duplicate_modes:
                                 type: boolean
                                 default: True   # up for debate
-                                description: If true, skip duplicate modes during identification
+                                description: No longer used. Modes are identified by their kinetic energy, and rigid-body modes by their strain energy
                     gamma_f: *gamma_f
                     gamma_m: *gamma_m
                     gamma_n: *gamma_n

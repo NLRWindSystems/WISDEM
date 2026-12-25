@@ -14,6 +14,7 @@ import numpy as np
 import numpy.testing as npt
 
 from wisdem.pyframe3dd import Frame, Options, NodeData, ElementData, ReactionData, StaticLoadCase
+import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
 
 
 class FrameTestEXA(unittest.TestCase):
@@ -245,6 +246,83 @@ class FrameTestEXA(unittest.TestCase):
         npt.assert_allclose(modal.energy.sum(axis=1), 1.0, rtol=1e-6)
         share = np.c_[modal.energy[:, [0, 4]].sum(axis=1), modal.energy[:, [1, 3]].sum(axis=1), modal.energy[:, 2], modal.energy[:, 5]]
         npt.assert_array_less(0.99, share[6:].max(axis=1))
+
+
+class TestModeShapes(unittest.TestCase):
+    """Uniform vertical beam of unit length and stiffness, slightly stiffer in the x-direction."""
+
+    def frame(self, n, reactions=None, masses=None):
+        z, el = np.linspace(0.0, 1.0, n), np.arange(1, n)
+        one = np.ones(n - 1)
+        nodes = pyframe3dd.NodeData(np.arange(1, n + 1), 0 * z, 0 * z, z, 0 * z)
+        rigid = 1e30
+        k = np.full(6, rigid) if reactions is None else reactions
+        support = pyframe3dd.ReactionData(np.array([1]), *k[:, np.newaxis], rigid)
+        # the x-direction bends about the local y-axis of vertical elements
+        elements = pyframe3dd.ElementData(el, el, el + 1, 1e4 * one, one, one, 0.01 * one, 1.2 * one, one, one, one, 0 * one, 1e-4 * one)
+        frame = pyframe3dd.Frame(nodes, support, elements, pyframe3dd.Options(False, False, -1.0))
+        frame.addLoadCase(pyframe3dd.StaticLoadCase(0.0, 0.0, 0.0))
+        frame.enableDynamics(12, 1, 0, 1e-9, 0.0)
+        if masses is not None:
+            zero = np.zeros(1)
+            frame.changeExtraNodeMass(np.array([1]), masses[:1], *masses[1:, np.newaxis], *[zero] * 3, False)
+        return frame.run()[-1]
+
+    @staticmethod
+    def exact(mode, s):
+        """Cantilever with a displacement of 1 at the tip."""
+        b = [1.8751040687, 4.6940911330][mode]
+        c = (np.cosh(b) + np.cos(b)) / (np.sinh(b) + np.sin(b))
+        shape = lambda s: np.cosh(b * s) - np.cos(b * s) - c * (np.sinh(b * s) - np.sin(b * s))
+        return shape(s) / shape(1.0), b**2 / (2 * np.pi)
+
+    def testCantilever(self):
+        s = np.linspace(0, 1, 21)
+        x, y, torsion = pyframe3dd.mode_shapes(self.frame(31), 2)
+        for shapes, EI in ((x, 1.2), (y, 1.0)):
+            for i in range(2):
+                y_exact, f = self.exact(i, s)
+                npt.assert_allclose(shapes.freq[i], f * np.sqrt(EI), rtol=3e-3)  # the rotary inertia is not in the exact value
+                npt.assert_allclose(s[:, np.newaxis] ** np.arange(2, 7) @ shapes.coeffs[i], y_exact, atol=5e-3)
+                npt.assert_allclose(shapes.coeffs[i].sum(), 1.0)
+        self.assertGreater(torsion.freq[0], 0.0)
+
+    def testMovingBase(self):
+        """The motion of a soft base is taken out of the shape: the base has no displacement and no slope."""
+        k = np.array([50.0, 50.0, 1e30, 20.0, 20.0, 1e30])
+        modal = self.frame(31, k)
+        x, _, _ = pyframe3dd.mode_shapes(modal, 2)
+        s = np.linspace(0, 1, 31)
+        for i, m in enumerate(x.mode):
+            bend = modal.xdsp[m] - modal.xdsp[m, 0] - modal.yrot[m, 0] * s
+            npt.assert_allclose(s[:, np.newaxis] ** np.arange(2, 7) @ x.coeffs[i], bend / bend[-1], atol=5e-3 * np.max(np.abs(bend / bend[-1])))
+        # part of the beam
+        part, _, _ = pyframe3dd.mode_shapes(modal, 1, nodes=np.arange(10, 31))
+        bend = modal.xdsp[x.mode[0], 10:] - modal.xdsp[x.mode[0], 10] - modal.yrot[x.mode[0], 10] * (s[10:] - s[10])
+        s = np.linspace(0, 1, 21)
+        npt.assert_allclose(s[:, np.newaxis] ** np.arange(2, 7) @ part.coeffs[0], bend / bend[-1], atol=5e-3)
+
+    def testFloating(self):
+        """Rigid-body modes are left out."""
+        k = 1e-3 * np.ones(6)
+        modal = self.frame(31, k, masses=np.array([100.0, 50.0, 50.0, 50.0, 0.0, 0.0, 0.0]))
+        self.assertEqual(np.count_nonzero(modal.result.is_rigid), 6)
+        x, y, _ = pyframe3dd.mode_shapes(modal, 2, supports=False)
+        npt.assert_array_less(5, np.r_[x.mode, y.mode])
+        npt.assert_allclose(x.coeffs.sum(axis=1), 1.0)
+        npt.assert_allclose(y.freq[0], self.exact(0, 1.0)[1], rtol=0.05)  # the heavy base hardly moves
+
+    def testFew(self):
+        x, y, torsion = pyframe3dd.mode_shapes(self.frame(31), 10)
+        for q in (x, y, torsion):
+            missing = q.mode < 0
+            self.assertTrue(np.any(missing) and not np.all(missing))
+            npt.assert_array_equal(q.freq[missing], 0.0)
+            npt.assert_array_equal(q.coeffs[missing], 0.0)
+        with self.assertLogs("wisdem/weis", level="WARNING"):  # not enough nodes for a polynomial
+            x, _, _ = pyframe3dd.mode_shapes(self.frame(4), 1)
+        self.assertGreater(x.freq[0], 0.0)
+        npt.assert_array_equal(x.coeffs, 0.0)
 
 
 if __name__ == "__main__":

@@ -33,10 +33,57 @@ InternalForces = namedtuple("InternalForces", ["x", "Nx", "Vy", "Vz", "Tx", "My"
 NodeMasses = namedtuple(
     "NodeMasses", ["total_mass", "struct_mass", "node", "xmass", "ymass", "zmass", "xinrta", "yinrta", "zinrta"]
 )
-# energy: shares of the directions (x, y, z, xrot, yrot, zrot) in the kinetic energy of each mode; not in pyFrame3DD
+# Not in pyFrame3DD:
+# - energy: shares of the directions (x, y, z, xrot, yrot, zrot) in the kinetic energy of each mode
+# - result: the modes as gradframe returns them, with their names and polynomials.  Use mode_shapes to get these
 Modes = namedtuple(
-    "Modes", ["freq", "xmpf", "ympf", "zmpf", "node", "xdsp", "ydsp", "zdsp", "xrot", "yrot", "zrot", "energy"]
+    "Modes",
+    ["freq", "xmpf", "ympf", "zmpf", "node", "xdsp", "ydsp", "zdsp", "xrot", "yrot", "zrot", "energy", "result"],
 )
+ModeShapes = namedtuple("ModeShapes", ["mode", "freq", "coeffs"])
+
+
+def mode_shapes(modal, count, nodes=None, supports=True):
+    """Frequencies and polynomials of the lowest modes of a tower or blade along z.
+
+    gradframe finds the direction of a mode from its kinetic energy.  Before the fit it takes the motion of the first node
+    and the rotation about it out of the shape, so that the polynomials describe bending only, as ElastoDyn needs.
+
+    Parameters
+    ----------
+    modal : Modes
+        from Frame.run
+    count : int
+        number of modes for each direction
+    nodes : array of int, optional
+        nodes along the member, counted from 0 and upwards, if only a part of them should be fitted
+    supports : bool
+        False leaves out modes with most of their strain energy in the supports, which are the rigid-body modes of a
+        floating structure
+
+    Returns
+    -------
+    x, y, torsion : ModeShapes
+        for bending in the x- and y-direction and rotation about z: index of the mode, frequency (Hz), and coefficients of
+        s**2 to s**6 with a sum of 1.  Rows are zero and the index is -1 if there are less than count modes.
+        Coefficients are zero if there are less than 5 nodes.
+    """
+    q = modal.result
+    nodes = np.arange(modal.node.shape[1]) if nodes is None else nodes
+    kind = np.result_type(modal.freq, modal.xdsp)
+    out = []
+    for family in range(3):
+        mode, freq, coeffs = np.full(count, -1), np.zeros(count, dtype=kind), np.zeros((count, 5), dtype=kind)
+        if q is not None and len(nodes) >= 5:
+            for i, fit in enumerate(q.fits(family, count, nodes, supports=supports, strict=False)):
+                mode[i], coeffs[i, :] = fit.mode, fit.coeffs
+        elif q is not None:
+            logger.warning("No mode shape polynomials: they need at least 5 nodes, not {}".format(len(nodes)))
+            found = np.flatnonzero((q.family == family) & (supports | ~q.is_rigid))[:count]
+            mode[: len(found)] = found
+        freq[mode >= 0] = q.freq[mode[mode >= 0]] if q is not None else 0.0
+        out.append(ModeShapes(mode, freq, coeffs))
+    return out
 
 
 def _int(x):
@@ -291,7 +338,7 @@ class Frame(object):
     def _modes(self, model, case):
         nN, nM = len(self.nnode), self.nM
         if nM == 0:
-            return Modes(*[np.zeros(0)] * 4, *[np.zeros((0, nN))] * 7, np.zeros((0, 6)))
+            return Modes(*[np.zeros(0)] * 4, *[np.zeros((0, nN))] * 7, np.zeros((0, 6)), None)
         q = model.modes(nM, case=case)
         k = len(q.freq)
         kind = q.freq.dtype
@@ -301,7 +348,7 @@ class Frame(object):
         momentum = np.asarray(M @ np.real(shapes).reshape(nM, -1).T).T.reshape(nM, nN, 6)
         energy = np.sum(momentum * np.real(shapes), axis=1)
         mpf = momentum.sum(axis=1)[:, :3]
-        return Modes(freq, *mpf.T, np.tile(self.nnode, (nM, 1)), *np.moveaxis(shapes, 2, 0), energy)
+        return Modes(freq, *mpf.T, np.tile(self.nnode, (nM, 1)), *np.moveaxis(shapes, 2, 0), energy, q)
 
     def _internal_forces(self):
         """Forces and displacements along the elements at steps of dx."""

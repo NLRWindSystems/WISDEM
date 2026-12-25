@@ -489,15 +489,7 @@ class RunFrame3DD(ExplicitComponent):
 
         # Mode shapes and frequencies
         n_freq2 = int(self.n_freq / 2)
-        freq_x, freq_y, freq_z, mshapes_x, mshapes_y, mshapes_z = util.get_xyz_mode_shapes(
-            r, modal.freq, modal.xdsp, modal.ydsp, modal.zdsp, modal.xmpf, modal.ympf, modal.zmpf, energy=modal.energy, zrot=modal.zrot,
-        )
-        freq_x = freq_x[:n_freq2]
-        freq_y = freq_y[:n_freq2]
-        freq_z = freq_z[:n_freq2]
-        mshapes_x = mshapes_x[:n_freq2, :]
-        mshapes_y = mshapes_y[:n_freq2, :]
-        mshapes_z = mshapes_z[:n_freq2, :]
+        flap, edge, tors = pyframe3dd.mode_shapes(modal, n_freq2)
 
         # shear and bending w.r.t. principal axes
         F2 = np.r_[-forces.Vz[iCase, 0], forces.Vz[iCase, 1::2]]  # TODO verify if this is correct
@@ -509,15 +501,15 @@ class RunFrame3DD(ExplicitComponent):
         outputs["root_F"] = -1.0 * np.array([reactions.Fx.sum(), reactions.Fy.sum(), reactions.Fz.sum()])
         outputs["root_M"] = -1.0 * np.array([reactions.Mxx.sum(), reactions.Myy.sum(), reactions.Mzz.sum()])
         outputs["freqs"] = modal.freq[: self.n_freq]
-        outputs["edge_mode_shapes"] = mshapes_y
-        outputs["flap_mode_shapes"] = mshapes_x
-        outputs["tors_mode_shapes"] = mshapes_z
+        outputs["edge_mode_shapes"] = edge.coeffs
+        outputs["flap_mode_shapes"] = flap.coeffs
+        outputs["tors_mode_shapes"] = tors.coeffs
         # Dense numpy command that interleaves and alternates flap and edge modes
-        outputs["all_mode_shapes"] = np.c_[mshapes_x, mshapes_y].flatten().reshape((self.n_freq, 5))
-        outputs["edge_mode_freqs"] = freq_y
-        outputs["flap_mode_freqs"] = freq_x
-        outputs["tors_mode_freqs"] = freq_z
-        outputs["freq_distance"] = freq_y[0] / freq_x[0]
+        outputs["all_mode_shapes"] = np.c_[flap.coeffs, edge.coeffs].flatten().reshape((self.n_freq, 5))
+        outputs["edge_mode_freqs"] = edge.freq
+        outputs["flap_mode_freqs"] = flap.freq
+        outputs["tors_mode_freqs"] = tors.freq
+        outputs["freq_distance"] = edge.freq[0] / flap.freq[0]
         # Displacements in global (blade) c.s.
         outputs["dx"] = -displacements.dx[iCase, :]
         outputs["dy"] = displacements.dy[iCase, :]

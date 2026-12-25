@@ -641,40 +641,21 @@ class MonopileFrame(ExplicitComponent):
         outputs["f2"] = modal.freq[1]
         outputs["structural_frequencies"] = modal.freq[:NFREQ]
 
-        # Get all mode shapes in batch
-        NFREQ2 = int(NFREQ / 2)
-        freq_x, freq_y, freq_z, mshapes_x, mshapes_y, mshapes_z = util.get_xyz_mode_shapes(
-            z,
-            modal.freq,
-            modal.xdsp,
-            modal.ydsp,
-            modal.zdsp,
-            modal.xmpf,
-            modal.ympf,
-            modal.zmpf, energy=modal.energy, zrot=modal.zrot,
-            idx0=nref,
-            base_slope0=(not self.options["soil_springs"]),
-        )
-        outputs["fore_aft_freqs"] = freq_x[:NFREQ2]
-        outputs["side_side_freqs"] = freq_y[:NFREQ2]
-        outputs["torsion_freqs"] = freq_z[:NFREQ2]
-        outputs["fore_aft_modes"] = mshapes_x[:NFREQ2, :]
-        outputs["side_side_modes"] = mshapes_y[:NFREQ2, :]
-        outputs["torsion_modes"] = mshapes_z[:NFREQ2, :]
+        # Mode shapes from the mudline to the top, relative to the motion at the mudline
+        x, y, torsion = pyframe3dd.mode_shapes(modal, int(NFREQ / 2), nodes=np.arange(nref, n))
+        outputs["fore_aft_freqs"], outputs["fore_aft_modes"] = x.freq, x.coeffs
+        outputs["side_side_freqs"], outputs["side_side_modes"] = y.freq, y.coeffs
+        outputs["torsion_freqs"], outputs["torsion_modes"] = torsion.freq, torsion.coeffs
 
         if tower_flag:
-            # Evaluate full mode shape coefficients at tower points only
-            zn = z[-n_tow:] / (z[-1] - z[0])
-            cmat_high = np.vstack( (mshapes_x[:NFREQ2, :],
-                                    mshapes_y[:NFREQ2, :],
-                                    mshapes_z[:NFREQ2, :]) )
-            cmat_low = np.zeros((3*NFREQ2, 2))
-            ymat = np.polynomial.polynomial.polyval(zn, np.hstack((cmat_low, cmat_high)).T)
-            p6, _ = util.get_modal_coefficients(zn, ymat.T, base_slope0=False)
-
-            outputs["tower_fore_aft_modes"] = p6[:, :NFREQ2].T
-            outputs["tower_side_side_modes"] = p6[:, NFREQ2:(2*NFREQ2)].T
-            outputs["tower_torsion_modes"] = p6[:, (2*NFREQ2):].T
+            # The same modes, but only the tower, relative to the motion of its base.  This is what ElastoDyn needs.
+            for name, shapes, direction in (("fore_aft", x, 0), ("side_side", y, 1), ("torsion", torsion, 2)):
+                coeffs = np.zeros(shapes.coeffs.shape)
+                if n_tow >= 5:
+                    for i, m in enumerate(shapes.mode):
+                        if m >= 0:
+                            coeffs[i, :] = modal.result.polynomial(m, np.arange(n - n_tow, n), direction).coeffs
+                outputs["tower_" + name + "_modes"] = coeffs
 
         # deflections due to loading (from cylinder top and wind/wave loads)
         outputs["monopile_deflection"] = np.sqrt(displacements.dx**2 + displacements.dy**2).T

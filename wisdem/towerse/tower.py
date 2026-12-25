@@ -398,17 +398,11 @@ class TowerFrame(ExplicitComponent):
         outputs["f2"] = modal.freq[1]
         outputs["structural_frequencies"] = modal.freq[:NFREQ]
 
-        # Get all mode shapes in batch
-        NFREQ2 = int(NFREQ / 2)
-        freq_x, freq_y, freq_z, mshapes_x, mshapes_y, mshapes_z = util.get_xyz_mode_shapes(
-            xyz[:, 2], modal.freq, modal.xdsp, modal.ydsp, modal.zdsp, modal.xmpf, modal.ympf, modal.zmpf, energy=modal.energy, zrot=modal.zrot,
-        )
-        outputs["fore_aft_freqs"] = freq_x[:NFREQ2]
-        outputs["side_side_freqs"] = freq_y[:NFREQ2]
-        outputs["torsion_freqs"] = freq_z[:NFREQ2]
-        outputs["fore_aft_modes"] = mshapes_x[:NFREQ2, :]
-        outputs["side_side_modes"] = mshapes_y[:NFREQ2, :]
-        outputs["torsion_modes"] = mshapes_z[:NFREQ2, :]
+        # Mode shapes for ElastoDyn
+        x, y, torsion = pyframe3dd.mode_shapes(modal, int(NFREQ / 2))
+        outputs["fore_aft_freqs"], outputs["fore_aft_modes"] = x.freq, x.coeffs
+        outputs["side_side_freqs"], outputs["side_side_modes"] = y.freq, y.coeffs
+        outputs["torsion_freqs"], outputs["torsion_modes"] = torsion.freq, torsion.coeffs
 
         # deflections due to loading (from cylinder top and wind/wave loads)
         outputs["tower_deflection"] = np.sqrt(displacements.dx**2 + displacements.dy**2).T

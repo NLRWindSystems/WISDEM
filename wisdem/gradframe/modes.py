@@ -16,7 +16,9 @@ from . import _core
 
 RIGID = ("surge", "sway", "heave", "roll", "pitch", "yaw")
 _PERM = np.array(list(permutations(range(6))))
-TORSION_GATE = 0.10
+# Largest share of torsion in the kinetic energy of a bending mode.  An offset of the top mass gives the second side-side
+# modes of large towers a share of about 0.1, so that a smaller limit would skip them.
+TORSION_GATE = 0.30
 FIT_GATE = 0.09
 
 
@@ -105,19 +107,23 @@ class Modes:
     def polynomial(self, mode, nodes=None, direction=None):
         """Fit sum_{k=2..6} c_k s^k (coefficients sum to one) to the bending shape.
 
-        Rigid motion of the first node is removed first.  direction is 0 (dir1) or
-        1 (dir2); by default the mode's own family.
+        Rigid motion of the first node is removed first.  direction is 0 (dir1),
+        1 (dir2) or 2 (rotation about the axis, relative to the first node); by default
+        the mode's own family.  Twist starts with a slope, which these powers do not
+        have, so that fits of torsion modes are rough.
         """
         mode = self[mode] if isinstance(mode, str) else mode
         nodes, z = self._line(nodes)
         ax = self._axes()
-        direction = min(self.family[mode], 1) if direction is None else direction
+        direction = min(self.family[mode], 2) if direction is None else direction
+        twist = direction == 2
         d, a = ax[direction], ax[2]
         u = self.shapes[mode, nodes]
         rot = np.cross(a, d)  # (theta x a).d = theta.(a x d)
         h, H = z - z[0], z[-1] - z[0]
-        slope = u[0, 3:] @ rot
-        y = u[:, :3] @ d - u[0, :3] @ d - slope * h
+        slope = u[0, 3:] @ rot  # zero for twist
+        part = slice(3, 6) if twist else slice(0, 3)
+        y = u[:, part] @ d - u[0, part] @ d - slope * h
         f = _core.fit_polynomial(np.real(h / H), np.real(y))
         c = np.array(f.c)
         if np.iscomplexobj(h) or np.iscomplexobj(y):  # the least-squares solution in complex numbers
@@ -131,7 +137,7 @@ class Modes:
             dp = dphi.reshape(self.model.n_nodes, 6, -1)[nodes]
             dz = np.einsum("j,ijk->ik", a, dxyz.reshape(self.model.n_nodes, 3, -1)[nodes])
             dh = dz - dz[0]
-            dt = np.einsum("j,ijk->ik", d, dp[:, :3])
+            dt = np.einsum("j,ijk->ik", d, dp[:, part])
             dy = dt - dt[0] - np.outer(h, rot @ dp[0, 3:]) - slope * dh
             return f.dc_dy @ dy + f.dc_ds @ (dh / H - np.outer(h, dh[-1]) / H**2)
 
@@ -150,25 +156,35 @@ class Modes:
             out[w] = fit._J(dphi, dxyz)
         return out
 
-    def _select(self, family, count, nodes):
-        good, fallback = [], []
-        for m in np.flatnonzero((self.family == family) & ~self.is_rigid):
-            if self.family_energy[m, 2] >= TORSION_GATE:
-                continue
+    def fits(self, family, count, nodes=None, supports=False, strict=True):
+        """Polynomials of the lowest modes of a family: 0 or 1 for bending along dir1 or dir2, 2 for torsion.
+
+        Modes that a polynomial describes badly, and then bending modes with much torsion, are only taken if there are
+        not enough others.  supports=True also takes modes with most of their strain energy in the supports, for
+        foundations in soft soil; they are left out by default because they are the rigid-body modes of floating
+        structures.  With strict=False the list may be shorter than count.
+        """
+        good, poor, mixed = [], [], []
+        for m in np.flatnonzero((self.family == family) & (supports | ~self.is_rigid)):
             fit = self.polynomial(m, nodes, family)
-            (good if fit.rms <= FIT_GATE else fallback).append(fit)
-        chosen = sorted(good[:count] + fallback[:max(0, count - len(good))], key=lambda f: f.mode)
-        if len(chosen) < count:
+            if family < 2 and self.family_energy[m, 2] >= TORSION_GATE:
+                mixed.append(fit)
+            else:
+                (good if fit.rms <= FIT_GATE else poor).append(fit)
+            if len(good) == count:
+                break
+        chosen = sorted((good + poor + mixed)[:count], key=lambda f: f.mode)
+        if strict and len(chosen) < count:
             raise ValueError(f"only {len(chosen)} usable {self.names[family]} modes found; request more modes")
         return chosen
 
-    def elastodyn(self, kind="tower", nodes=None):
+    def elastodyn(self, kind="tower", nodes=None, supports=False):
         """Polynomial fits keyed by ElastoDyn parameter name."""
         if kind == "tower":
-            fa, ss = self._select(0, 2, nodes), self._select(1, 2, nodes)
+            fa, ss = self.fits(0, 2, nodes, supports), self.fits(1, 2, nodes, supports)
             return {"TwFAM1Sh": fa[0], "TwFAM2Sh": fa[1], "TwSSM1Sh": ss[0], "TwSSM2Sh": ss[1]}
         if kind == "blade":
-            fl, ed = self._select(0, 2, nodes), self._select(1, 1, nodes)
+            fl, ed = self.fits(0, 2, nodes, supports), self.fits(1, 1, nodes, supports)
             return {"BldFl1Sh": fl[0], "BldFl2Sh": fl[1], "BldEdgSh": ed[0]}
         raise ValueError("kind must be 'tower' or 'blade'")
 
