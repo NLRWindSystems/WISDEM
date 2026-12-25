@@ -1,350 +1,23 @@
-#!/usr/bin/env python
-# encoding: utf-8
+"""Frame analysis with the interface of pyFrame3DD.
+
+The classes are those of pyFrame3DD (Andrew Ning, 2013), but the analysis is done by gradframe, see wisdem/gradframe.
+
+All real numbers may be complex, with tiny imaginary parts.  The results are then complex as well, and their imaginary
+parts are exact derivatives (complex step method).
 """
-frame.py
 
-Created by Andrew Ning on 2013-11-01.
-Copyright (c) NREL. All rights reserved.
-"""
-
-from __future__ import print_function
-
-import os
-import math
-from sys import platform
-from ctypes import POINTER, Structure, c_int, pointer, c_double
+import logging
+import pickle
 from collections import namedtuple
 
 import numpy as np
 
-# from distutils.sysconfig import get_config_var
+from wisdem.gradframe import Frame as _GradFrame
 
-
-libext = None  # get_config_var("EXT_SUFFIX")
-if libext is None or libext == "":
-    if platform == "linux" or platform == "linux2":
-        libext = ".so"
-    elif platform == "darwin":
-        libext = ".dylib"
-        # libext = ".so"
-    elif platform == "win32":
-        libext = ".dll"
-        # libext = ".pyd"
-    elif platform == "cygwin":
-        libext = ".dll"
-
-libname = "_pyframe3dd" + libext
-
-c_int_p = POINTER(c_int)
-c_double_p = POINTER(c_double)
-
-
-def ip(x):
-    return x.ctypes.data_as(c_int_p)
-
-
-def dp(x):
-    return x.ctypes.data_as(c_double_p)
-
-
-# --------------
-# General Inputs
-# --------------
-
-
-class C_Nodes(Structure):
-    _fields_ = [
-        ("nN", c_int),
-        ("N", c_int_p),
-        ("x", c_double_p),
-        ("y", c_double_p),
-        ("z", c_double_p),
-        ("r", c_double_p),
-    ]
-
-
-class C_Reactions(Structure):
-    _fields_ = [
-        ("nK", c_int),
-        ("N", c_int_p),
-        ("Kx", c_double_p),
-        ("Ky", c_double_p),
-        ("Kz", c_double_p),
-        ("Ktx", c_double_p),
-        ("Kty", c_double_p),
-        ("Ktz", c_double_p),
-        ("rigid", c_double),
-    ]
-
-
-class C_Elements(Structure):
-    _fields_ = [
-        ("nE", c_int),
-        ("EL", c_int_p),
-        ("N1", c_int_p),
-        ("N2", c_int_p),
-        ("Ax", c_double_p),
-        ("Asy", c_double_p),
-        ("Asz", c_double_p),
-        ("Jx", c_double_p),
-        ("Iy", c_double_p),
-        ("Iz", c_double_p),
-        ("E", c_double_p),
-        ("G", c_double_p),
-        ("roll", c_double_p),
-        ("density", c_double_p),
-    ]
-
-
-class C_OtherElementData(Structure):
-    _fields_ = [("shear", c_int), ("geom", c_int), ("exagg_static", c_double), ("dx", c_double)]
-
-
-# --------------
-# Load Inputs
-# --------------
-
-
-class C_PointLoads(Structure):
-    _fields_ = [
-        ("nF", c_int),
-        ("N", c_int_p),
-        ("Fx", c_double_p),
-        ("Fy", c_double_p),
-        ("Fz", c_double_p),
-        ("Mxx", c_double_p),
-        ("Myy", c_double_p),
-        ("Mzz", c_double_p),
-    ]
-
-
-class C_UniformLoads(Structure):
-    _fields_ = [("nU", c_int), ("EL", c_int_p), ("Ux", c_double_p), ("Uy", c_double_p), ("Uz", c_double_p)]
-
-
-class C_TrapezoidalLoads(Structure):
-    _fields_ = [
-        ("nW", c_int),
-        ("EL", c_int_p),
-        ("xx1", c_double_p),
-        ("xx2", c_double_p),
-        ("wx1", c_double_p),
-        ("wx2", c_double_p),
-        ("xy1", c_double_p),
-        ("xy2", c_double_p),
-        ("wy1", c_double_p),
-        ("wy2", c_double_p),
-        ("xz1", c_double_p),
-        ("xz2", c_double_p),
-        ("wz1", c_double_p),
-        ("wz2", c_double_p),
-    ]
-
-
-class C_ElementLoads(Structure):
-    _fields_ = [
-        ("nP", c_int),
-        ("EL", c_int_p),
-        ("Px", c_double_p),
-        ("Py", c_double_p),
-        ("Pz", c_double_p),
-        ("x", c_double_p),
-    ]
-
-
-class C_TemperatureLoads(Structure):
-    _fields_ = [
-        ("nT", c_int),
-        ("EL", c_int_p),
-        ("a", c_double_p),
-        ("hy", c_double_p),
-        ("hz", c_double_p),
-        ("Typ", c_double_p),
-        ("Tym", c_double_p),
-        ("Tzp", c_double_p),
-        ("Tzm", c_double_p),
-    ]
-
-
-class C_PrescribedDisplacements(Structure):
-    _fields_ = [
-        ("nD", c_int),
-        ("N", c_int_p),
-        ("Dx", c_double_p),
-        ("Dy", c_double_p),
-        ("Dz", c_double_p),
-        ("Dxx", c_double_p),
-        ("Dyy", c_double_p),
-        ("Dzz", c_double_p),
-    ]
-
-
-class C_LoadCase(Structure):
-    _fields_ = [
-        ("gx", c_double),
-        ("gy", c_double),
-        ("gz", c_double),
-        ("pointLoads", C_PointLoads),
-        ("uniformLoads", C_UniformLoads),
-        ("trapezoidalLoads", C_TrapezoidalLoads),
-        ("elementLoads", C_ElementLoads),
-        ("temperatureLoads", C_TemperatureLoads),
-        ("prescribedDisplacements", C_PrescribedDisplacements),
-    ]
-
-
-# --------------
-# Dynamic Inputs
-# --------------
-
-
-class C_DynamicData(Structure):
-    _fields_ = [
-        ("nM", c_int),
-        ("Mmethod", c_int),
-        ("lump", c_int),
-        ("tol", c_double),
-        ("shift", c_double),
-        ("exagg_modal", c_double),
-    ]
-
-
-class C_ExtraInertia(Structure):
-    _fields_ = [
-        ("nI", c_int),
-        ("N", c_int_p),
-        ("EMs", c_double_p),
-        ("EMx", c_double_p),
-        ("EMy", c_double_p),
-        ("EMz", c_double_p),
-        ("EMxy", c_double_p),
-        ("EMxz", c_double_p),
-        ("EMyz", c_double_p),
-        ("rhox", c_double_p),
-        ("rhoy", c_double_p),
-        ("rhoz", c_double_p),
-    ]
-
-
-class C_ExtraMass(Structure):
-    _fields_ = [("nX", c_int), ("EL", c_int_p), ("EMs", c_double_p)]
-
-
-class C_Condensation(Structure):
-    _fields_ = [
-        ("Cmethod", c_int),
-        ("nC", c_int),
-        ("N", c_int_p),
-        ("cx", c_double_p),
-        ("cy", c_double_p),
-        ("cz", c_double_p),
-        ("cxx", c_double_p),
-        ("cyy", c_double_p),
-        ("czz", c_double_p),
-        ("m", c_int_p),
-    ]
-
-
-# --------------
-# Static Data Outputs
-# --------------
-
-
-class C_Displacements(Structure):
-    _fields_ = [
-        ("node", c_int_p),
-        ("x", c_double_p),
-        ("y", c_double_p),
-        ("z", c_double_p),
-        ("xrot", c_double_p),
-        ("yrot", c_double_p),
-        ("zrot", c_double_p),
-    ]
-
-
-class C_Forces(Structure):
-    _fields_ = [
-        ("element", c_int_p),
-        ("node", c_int_p),
-        ("Nx", c_double_p),
-        ("Vy", c_double_p),
-        ("Vz", c_double_p),
-        ("Txx", c_double_p),
-        ("Myy", c_double_p),
-        ("Mzz", c_double_p),
-    ]
-
-
-class C_ReactionForces(Structure):
-    _fields_ = [
-        ("node", c_int_p),
-        ("Fx", c_double_p),
-        ("Fy", c_double_p),
-        ("Fz", c_double_p),
-        ("Mxx", c_double_p),
-        ("Myy", c_double_p),
-        ("Mzz", c_double_p),
-    ]
-
-
-# --------------
-# Internal Force Outputs
-# --------------
-
-
-class C_InternalForces(Structure):
-    _fields_ = [
-        ("x", c_double_p),
-        ("Nx", c_double_p),
-        ("Vy", c_double_p),
-        ("Vz", c_double_p),
-        ("Tx", c_double_p),
-        ("My", c_double_p),
-        ("Mz", c_double_p),
-        ("Dx", c_double_p),
-        ("Dy", c_double_p),
-        ("Dz", c_double_p),
-        ("Rx", c_double_p),
-    ]
-
-
-# --------------
-# Modal Outputs
-# --------------
-
-
-class C_MassResults(Structure):
-    _fields_ = [
-        ("total_mass", c_double_p),
-        ("struct_mass", c_double_p),
-        ("N", c_int_p),
-        ("xmass", c_double_p),
-        ("ymass", c_double_p),
-        ("zmass", c_double_p),
-        ("xinrta", c_double_p),
-        ("yinrta", c_double_p),
-        ("zinrta", c_double_p),
-    ]
-
-
-class C_ModalResults(Structure):
-    _fields_ = [
-        ("freq", c_double_p),
-        ("xmpf", c_double_p),
-        ("ympf", c_double_p),
-        ("zmpf", c_double_p),
-        ("N", c_int_p),
-        ("xdsp", c_double_p),
-        ("ydsp", c_double_p),
-        ("zdsp", c_double_p),
-        ("xrot", c_double_p),
-        ("yrot", c_double_p),
-        ("zrot", c_double_p),
-    ]
-
+logger = logging.getLogger("wisdem/weis")
+_models = {}  # the last models, by their inputs
 
 # inputs
-
 NodeData = namedtuple("NodeData", ["node", "x", "y", "z", "r"])
 ReactionData = namedtuple("ReactionData", ["node", "Kx", "Ky", "Kz", "Ktx", "Kty", "Ktz", "rigid"])
 ElementData = namedtuple(
@@ -352,9 +25,7 @@ ElementData = namedtuple(
 )
 Options = namedtuple("Options", ["shear", "geom", "dx"])
 
-
 # outputs
-
 NodeDisplacements = namedtuple("NodeDisplacements", ["node", "dx", "dy", "dz", "dxrot", "dyrot", "dzrot"])
 ElementEndForces = namedtuple("ElementEndForces", ["element", "node", "Nx", "Vy", "Vz", "Txx", "Myy", "Mzz"])
 NodeReactions = namedtuple("NodeReactions", ["node", "Fx", "Fy", "Fz", "Mxx", "Myy", "Mzz"])
@@ -362,149 +33,59 @@ InternalForces = namedtuple("InternalForces", ["x", "Nx", "Vy", "Vz", "Tx", "My"
 NodeMasses = namedtuple(
     "NodeMasses", ["total_mass", "struct_mass", "node", "xmass", "ymass", "zmass", "xinrta", "yinrta", "zinrta"]
 )
-Modes = namedtuple("Modes", ["freq", "xmpf", "ympf", "zmpf", "node", "xdsp", "ydsp", "zdsp", "xrot", "yrot", "zrot"])
+# energy: shares of the directions (x, y, z, xrot, yrot, zrot) in the kinetic energy of each mode; not in pyFrame3DD
+Modes = namedtuple(
+    "Modes", ["freq", "xmpf", "ympf", "zmpf", "node", "xdsp", "ydsp", "zdsp", "xrot", "yrot", "zrot", "energy"]
+)
+
+
+def _int(x):
+    return np.array(x).astype(np.int32).flatten()
+
+
+def _num(x):
+    return np.array(x, dtype=complex if np.iscomplexobj(x) else float).flatten()
 
 
 class Frame(object):
+    """Frame made of beam elements.  Node and element numbers start at 1.
+
+    With options.geom the equilibrium of the deflected structure is found, and modes are vibrations about it.
+    """
+
     def __init__(self, nodes, reactions, elements, options):
-        """docstring"""
+        self.nodes, self.elements, self.options = nodes, elements, options
 
-        self.nodes = nodes
-        self.elements = elements
-        self.options = options
-
-        # convert to C int size (not longs) and copy to prevent releasing (b/c address space is shared by c)
-
-        # nodes
-        self.nnode = np.array(nodes.node).astype(np.int32).flatten()
-        self.nx = np.copy(nodes.x).flatten()
-        self.ny = np.copy(nodes.y).flatten()
-        self.nz = np.copy(nodes.z).flatten()
-        self.nr = np.copy(nodes.r).flatten()
-
+        self.nnode = _int(nodes.node)
+        self.nx, self.ny, self.nz, self.nr = _num(nodes.x), _num(nodes.y), _num(nodes.z), _num(nodes.r)
         self.set_reactions(reactions)
 
-        # elements
-        self.eelement = np.array(elements.element).astype(np.int32).flatten()
-        self.eN1 = np.array(elements.N1).astype(np.int32).flatten()
-        self.eN2 = np.array(elements.N2).astype(np.int32).flatten()
-        self.eAx = np.copy(elements.Ax).flatten()
-        self.eAsy = np.copy(elements.Asy).flatten()
-        self.eAsz = np.copy(elements.Asz).flatten()
-        self.eJx = np.copy(elements.Jx).flatten()
-        self.eIy = np.copy(elements.Iy).flatten()
-        self.eIz = np.copy(elements.Iz).flatten()
-        self.eE = np.copy(elements.E).flatten()
-        self.eG = np.copy(elements.G).flatten()
-        self.eroll = np.copy(elements.roll).flatten()
-        self.edensity = np.copy(elements.density).flatten()
+        self.eelement, self.eN1, self.eN2 = _int(elements.element), _int(elements.N1), _int(elements.N2)
+        for name in ("Ax", "Asy", "Asz", "Jx", "Iy", "Iz", "E", "G", "roll", "density"):
+            setattr(self, "e" + name, _num(getattr(elements, name)))
 
-        # Compute length of elements
-        self.eL = np.sqrt(
-            (self.nx[self.eN2 - 1] - self.nx[self.eN1 - 1]) ** 2.0
-            + (self.ny[self.eN2 - 1] - self.ny[self.eN1 - 1]) ** 2.0
-            + (self.nz[self.eN2 - 1] - self.nz[self.eN1 - 1]) ** 2.0
-        )
+        d = self._xyz()[self.eN2 - 1] - self._xyz()[self.eN1 - 1]
+        self.eL = np.sqrt(np.sum(d * d, axis=1))
 
-        # create c objects
-        self.c_nodes = C_Nodes(len(self.nnode), ip(self.nnode), dp(self.nx), dp(self.ny), dp(self.nz), dp(self.nr))
-
-        self.c_elements = C_Elements(
-            len(self.eelement),
-            ip(self.eelement),
-            ip(self.eN1),
-            ip(self.eN2),
-            dp(self.eAx),
-            dp(self.eAsy),
-            dp(self.eAsz),
-            dp(self.eJx),
-            dp(self.eIy),
-            dp(self.eIz),
-            dp(self.eE),
-            dp(self.eG),
-            dp(self.eroll),
-            dp(self.edensity),
-        )
-
-        # options
-        exagg_static = 1.0  # not used
-        self.c_other = C_OtherElementData(options.shear, options.geom, exagg_static, options.dx)
-
-        # leave off dynamics by default
-        self.nM = 0  # number of desired dynamic modes of vibration (below only necessary if nM > 0)
-        self.Mmethod = 1  # 1: subspace Jacobi     2: Stodola
-        self.lump = 0  # 0: consistent mass ... 1: lumped mass matrix
-        self.tol = 1e-9  # mode shape tolerance
-        self.shift = 0.0  # shift value ... for unrestrained structures
-
-        # create list for load cases
+        self.nM = 0  # number of modes
+        self.Mmethod, self.lump, self.tol, self.shift = 1, 0, 1e-9, 0.0
         self.loadCases = []
 
-        # initialize extra mass data
-        i = np.array([], dtype=np.int32)
-        d = np.array([])
+        i, d = [], np.array([])
         self.changeExtraNodeMass(i, d, d, d, d, d, d, d, d, d, d, False)
         self.changeExtraElementMass(i, d, False)
         self.changeCondensationData(0, i, d, d, d, d, d, d, i)
 
-        # load c module
-        mydir = os.path.dirname(os.path.realpath(__file__))  # get path to this file
-        try:
-            self._pyframe3dd = np.ctypeslib.load_library(libname, mydir)
-        except:
-            mydir = os.path.abspath(os.path.dirname(mydir))
-            self._pyframe3dd = np.ctypeslib.load_library(libname, mydir)
-
-        self._pyframe3dd.run.argtypes = [
-            POINTER(C_Nodes),
-            POINTER(C_Reactions),
-            POINTER(C_Elements),
-            POINTER(C_OtherElementData),
-            c_int,
-            POINTER(C_LoadCase),
-            POINTER(C_DynamicData),
-            POINTER(C_ExtraInertia),
-            POINTER(C_ExtraMass),
-            POINTER(C_Condensation),
-            POINTER(C_Displacements),
-            POINTER(C_Forces),
-            POINTER(C_ReactionForces),
-            POINTER(POINTER(C_InternalForces)),
-            POINTER(C_MassResults),
-            POINTER(C_ModalResults),
-        ]
-
-        self._pyframe3dd.run.restype = c_int
+    def _xyz(self):
+        return np.stack((self.nx, self.ny, self.nz), axis=1)
 
     def set_reactions(self, reactions):
-        # reactions
+        """Supports: a stiffness equal to reactions.rigid fixes the degree of freedom."""
         self.reactions = reactions
-        if len(reactions.node) == 0:
-            self.rnode = np.array([]).astype(np.int32)
-            self.rKx = self.rKy = self.rKz = self.rKtx = self.rKty = self.rKtz = np.array([]).astype(np.float64)
-            rigid = 1
-        else:
-            self.rnode = np.array(reactions.node).astype(np.int32).flatten()
-            # convert rather than copy to allow old syntax of integers
-            self.rKx = np.array(reactions.Kx).astype(np.float64).flatten()
-            self.rKy = np.array(reactions.Ky).astype(np.float64).flatten()
-            self.rKz = np.array(reactions.Kz).astype(np.float64).flatten()
-            self.rKtx = np.array(reactions.Ktx).astype(np.float64).flatten()
-            self.rKty = np.array(reactions.Kty).astype(np.float64).flatten()
-            self.rKtz = np.array(reactions.Ktz).astype(np.float64).flatten()
-            rigid = reactions.rigid
-
-        self.c_reactions = C_Reactions(
-            len(self.rnode),
-            ip(self.rnode),
-            dp(self.rKx),
-            dp(self.rKy),
-            dp(self.rKz),
-            dp(self.rKtx),
-            dp(self.rKty),
-            dp(self.rKtz),
-            rigid,
-        )
+        self.rnode = _int(reactions.node)
+        n = len(self.rnode)
+        for name in ("Kx", "Ky", "Kz", "Ktx", "Kty", "Ktz"):
+            setattr(self, "r" + name, _num(getattr(reactions, name)) if n else np.array([]))
 
     def addLoadCase(self, loadCase):
         self.loadCases.append(loadCase)
@@ -513,449 +94,231 @@ class Frame(object):
         self.loadCases = []
 
     def changeExtraNodeMass(self, node, mass, Ixx, Iyy, Izz, Ixy, Ixz, Iyz, rhox, rhoy, rhoz, addGravityLoad):
-        self.ENMnode = np.array(node).astype(np.int32).flatten()
-        nnode = len(self.ENMnode)
-        self.ENMmass = np.copy(mass).flatten()
-        self.ENMIxx = np.copy(Ixx).flatten()
-        self.ENMIyy = np.copy(Iyy).flatten()
-        self.ENMIzz = np.copy(Izz).flatten()
-        self.ENMIxy = np.copy(Ixy).flatten()
-        self.ENMIxz = np.copy(Ixz).flatten()
-        self.ENMIyz = np.copy(Iyz).flatten()
-        self.ENMrhox = np.copy(rhox).flatten()
-        self.ENMrhoy = np.copy(rhoy).flatten()
-        self.ENMrhoz = np.copy(rhoz).flatten()
-        self.addGravityLoadForExtraNodeMass = (
-            [addGravityLoad] * nnode if isinstance(addGravityLoad, bool) else list(addGravityLoad)
-        )
+        """Rigid masses at nodes, with mass centres at the offsets rho from the nodes and inertia about the nodes.
 
-        self.c_extraInertia = C_ExtraInertia(
-            len(self.ENMnode),
-            ip(self.ENMnode),
-            dp(self.ENMmass),
-            dp(self.ENMIxx),
-            dp(self.ENMIyy),
-            dp(self.ENMIzz),
-            dp(self.ENMIxy),
-            dp(self.ENMIxz),
-            dp(self.ENMIyz),
-            dp(self.ENMrhox),
-            dp(self.ENMrhoy),
-            dp(self.ENMrhoz),
+        Frame3DD had the same inertia but no coupling between translation and rotation from the offsets.
+        """
+        self.ENMnode = _int(node)
+        self.ENMmass = _num(mass)
+        self.ENMIxx, self.ENMIyy, self.ENMIzz = _num(Ixx), _num(Iyy), _num(Izz)
+        self.ENMIxy, self.ENMIxz, self.ENMIyz = _num(Ixy), _num(Ixz), _num(Iyz)
+        self.ENMrhox, self.ENMrhoy, self.ENMrhoz = _num(rhox), _num(rhoy), _num(rhoz)
+        self.addGravityLoadForExtraNodeMass = (
+            [addGravityLoad] * len(self.ENMnode) if isinstance(addGravityLoad, bool) else list(addGravityLoad)
         )
 
     def changeExtraElementMass(self, element, mass, addGravityLoad):
-        self.EEMelement = np.array(element).astype(np.int32)
-        nelem = len(self.EEMelement)
-        self.EEMmass = np.copy(mass).flatten()
+        """Mass spread evenly over elements."""
+        self.EEMelement, self.EEMmass = _int(element), _num(mass)
         self.addGravityLoadForExtraElementMass = (
-            [addGravityLoad] * nelem if isinstance(addGravityLoad, bool) else list(addGravityLoad)
+            [addGravityLoad] * len(self.EEMelement) if isinstance(addGravityLoad, bool) else list(addGravityLoad)
         )
-
-        self.c_extraMass = C_ExtraMass(len(self.EEMelement), ip(self.EEMelement), dp(self.EEMmass))
 
     def changeCondensationData(self, Cmethod, N, cx, cy, cz, cxx, cyy, czz, m):
-        # I don't think this is actually used in Frame3DD anyway
-
-        self.NC = np.array(N).astype(np.int32).flatten()
-        self.cx = np.copy(cx).flatten()
-        self.cy = np.copy(cy).flatten()
-        self.cz = np.copy(cz).flatten()
-        self.cxx = np.copy(cxx).flatten()
-        self.cyy = np.copy(cyy).flatten()
-        self.czz = np.copy(czz).flatten()
-        self.mC = np.array(m).astype(np.int32).flatten()
-
-        self.c_condensation = C_Condensation(
-            Cmethod,
-            len(N),
-            ip(self.NC),
-            dp(self.cx),
-            dp(self.cy),
-            dp(self.cz),
-            dp(self.cxx),
-            dp(self.cyy),
-            dp(self.czz),
-            ip(self.mC),
-        )
+        """Not used by the analysis; kept for write()."""
+        self.NC, self.mC = _int(N), _int(m)
+        self.cx, self.cy, self.cz = _num(cx), _num(cy), _num(cz)
+        self.cxx, self.cyy, self.czz = _num(cxx), _num(cyy), _num(czz)
 
     def enableDynamics(self, nM, Mmethod, lump, tol, shift):
-        self.nM = nM
-        self.Mmethod = Mmethod
-        self.lump = lump
-        self.tol = tol
-        self.shift = shift
+        """Find nM modes.  Mmethod, tol and shift were for the solver of Frame3DD and are only used by write()."""
+        self.nM, self.Mmethod, self.lump, self.tol, self.shift = nM, Mmethod, lump, tol, shift
 
-    def __addGravityToExtraMass(self):
-        if np.any(self.addGravityLoadForExtraNodeMass):
-            # need to save all in memory
-            nLC = len(self.loadCases)
-            self.PLN = [0] * nLC
-            self.PLFx = [0] * nLC
-            self.PLFy = [0] * nLC
-            self.PLFz = [0] * nLC
-            self.PLMx = [0] * nLC
-            self.PLMy = [0] * nLC
-            self.PLMz = [0] * nLC
+    # ---- analysis ------------------------------------------------------------------
+    def _build(self, stations=(0.0, 1.0)):
+        """The model of gradframe."""
+        at = {int(k): i for i, k in enumerate(self.nnode)}
+        xyz, real = self._xyz(), np.real
+        conn = [[at[int(a)], at[int(b)]] for a, b in zip(self.eN1, self.eN2)]
+        f = _GradFrame(real(xyz), conn, shear=bool(self.options.shear), lumped_mass=bool(self.lump))
 
-            for icase, lc in enumerate(self.loadCases):
-                gx = lc.gx
-                gy = lc.gy
-                gz = lc.gz
+        rho = self.edensity.copy()
+        weightless = np.zeros(len(rho), dtype=rho.dtype)  # element masses without weight
+        if len(self.EEMelement):
+            extra = np.zeros(len(rho), dtype=np.result_type(rho, self.EEMmass, self.eL))
+            for j, e in enumerate(self.EEMelement):
+                extra[e - 1] += self.EEMmass[j] / (self.eAx[e - 1] * self.eL[e - 1])
+                if not self.addGravityLoadForExtraElementMass[j]:
+                    weightless = weightless.astype(extra.dtype)
+                    weightless[e - 1] += self.EEMmass[j] / self.eL[e - 1]
+            rho = rho + extra
+        section = np.stack([self.eAx, self.eAsy, self.eAsz, self.eJx, self.eIy, self.eIz, self.eE, self.eG, rho], axis=1)
+        names = ("A", "Asy", "Asz", "J", "Iy", "Iz", "E", "G", "rho")
+        f.set_sections(roll=np.radians(real(self.eroll)), **{k: real(section[:, j]) for j, k in enumerate(names)})
+        values = {"xyz": xyz, "section": section, "roll": self.eroll * (np.pi / 180)}
 
-                # copy data over for this case
-                self.PLN[icase] = np.copy(lc.NF)
-                self.PLFx[icase] = np.copy(lc.Fx)
-                self.PLFy[icase] = np.copy(lc.Fy)
-                self.PLFz[icase] = np.copy(lc.Fz)
-                self.PLMx[icase] = np.copy(lc.Mxx)
-                self.PLMy[icase] = np.copy(lc.Myy)
-                self.PLMz[icase] = np.copy(lc.Mzz)
+        matrices = []
+        K = np.stack([self.rKx, self.rKy, self.rKz, self.rKtx, self.rKty, self.rKtz], axis=1) if len(self.rnode) else []
+        for i, k in zip(self.rnode, K):
+            fixed = real(k) == self.reactions.rigid
+            f.fix(at[int(i)], np.flatnonzero(fixed))
+            soft = np.where(fixed, 0.0, k)
+            if np.any(soft):
+                f.add_node_matrix(at[int(i)], K=real(soft))
+                matrices.append(np.concatenate((np.zeros(3), np.diag(soft).ravel(), np.zeros(36))))
+        if matrices:
+            values["node_matrix"] = np.array(matrices)
 
-                for iextra in range(len(self.ENMnode)):
-                    if not self.addGravityLoadForExtraNodeMass[iextra]:
-                        continue
-                    Nm = self.ENMnode[iextra]
-                    mass = self.ENMmass[iextra]
-                    x = self.ENMrhox[iextra]
-                    y = self.ENMrhoy[iextra]
-                    z = self.ENMrhoz[iextra]
+        masses = np.stack(np.broadcast_arrays(self.ENMmass, self.ENMrhox, self.ENMrhoy, self.ENMrhoz,
+                                              self.ENMIxx, self.ENMIyy, self.ENMIzz,
+                                              self.ENMIxy, self.ENMIxz, self.ENMIyz), axis=1)
+        for v in masses:  # gradframe has the inertia about the mass centres
+            c = v[1:4]
+            shift = v[0] * (np.dot(c, c) * np.eye(3) - np.outer(c, c))[[0, 1, 2, 0, 0, 1], [0, 1, 2, 1, 2, 2]]
+            Ixx, Iyy, Izz, Ixy, Ixz, Iyz = real(v[4:] - shift)
+            least = np.linalg.eigvalsh([[Ixx, Ixy, Ixz], [Ixy, Iyy, Iyz], [Ixz, Iyz, Izz]])[0]
+            if least >= -1e-9 * np.sum(np.abs(real(shift))):
+                v[4:] -= shift
+            elif np.any(real(v[4:])):
+                logger.warning("The inertia of a mass is less than mass times offset squared; it is taken about the mass centre")
+        for i, v in zip(self.ENMnode, masses):
+            f.add_mass(at[int(i)], real(v[0]), cg=real(v[1:4]), inertia=real(v[4:]))
+        if len(masses):
+            values["point_mass"] = masses
 
-                    # check if a point load already exists for this node
-                    if Nm in self.PLN[icase]:
-                        idx = np.where(self.PLN[icase] == Nm)[0]
+        if np.any(self.nr):
+            for i in np.flatnonzero(self.nr):
+                f.set_node_radius(i, real(self.nr[i]))
+            values["end_radius"] = self.nr[np.array(conn)]
 
-                        # if so just add it
-                        self.PLFx[icase][idx] += mass * gx
-                        self.PLFy[icase][idx] += mass * gy
-                        self.PLFz[icase][idx] += mass * gz
-                        self.PLMx[icase][idx] += mass * (y * gz - z * gy)
-                        self.PLMy[icase][idx] += mass * (z * gx - x * gz)
-                        self.PLMz[icase][idx] += mass * (x * gy - y * gx)
+        for c, lc in enumerate(self.loadCases):
+            values.update({"case{}.{}".format(c, k): v for k, v in self._load_case(f, lc, at, weightless, masses).items()})
 
-                    else:
-                        # otherwise append to end
-                        self.PLN[icase] = np.concatenate([self.PLN[icase], [Nm]])
-                        self.PLFx[icase] = np.concatenate([self.PLFx[icase], [mass * gx]])
-                        self.PLFy[icase] = np.concatenate([self.PLFy[icase], [mass * gy]])
-                        self.PLFz[icase] = np.concatenate([self.PLFz[icase], [mass * gz]])
-                        self.PLMx[icase] = np.concatenate([self.PLMx[icase], [mass * (y * gz - z * gy)]])
-                        self.PLMy[icase] = np.concatenate([self.PLMy[icase], [mass * (z * gx - x * gz)]])
-                        self.PLMz[icase] = np.concatenate([self.PLMz[icase], [mass * (x * gy - y * gx)]])
+        # Derivatives are asked for along many directions at the same point, where the solution for real numbers is known
+        key = pickle.dumps((f, stations))
+        model = _models.pop(key, None) or f.build(stations=stations)
+        _models[key] = model
+        if len(_models) > 8:
+            _models.pop(next(iter(_models)))
+        for name, v in values.items():
+            model.set(name, v)
+        return model
 
-                lc.pL = C_PointLoads(
-                    len(self.PLN[icase]),
-                    ip(self.PLN[icase]),
-                    dp(self.PLFx[icase]),
-                    dp(self.PLFy[icase]),
-                    dp(self.PLFz[icase]),
-                    dp(self.PLMx[icase]),
-                    dp(self.PLMy[icase]),
-                    dp(self.PLMz[icase]),
-                )
+    def _load_case(self, f, lc, at, weightless, masses):
+        g = np.array([lc.gx, lc.gy, lc.gz])
+        case = f.add_case(gravity=np.real(g), geometric=bool(self.options.geom))
+        kind = np.result_type(*(v for v in vars(lc).values() if isinstance(v, (np.ndarray, float))), g, masses, self.eL, weightless, float)
+        force = np.zeros((len(self.nnode), 6), dtype=kind)
+        for j, i in enumerate(lc.NF):
+            force[at[int(i)]] += np.array([lc.Fx[j], lc.Fy[j], lc.Fz[j], lc.Mxx[j], lc.Myy[j], lc.Mzz[j]])
+        for j, i in enumerate(self.ENMnode):  # gradframe applies the weight of all masses
+            if not self.addGravityLoadForExtraNodeMass[j]:
+                w = -self.ENMmass[j] * g
+                arm = masses[j, 1:4]
+                force[at[int(i)]] += np.concatenate((w, np.cross(arm, w)))
+        case.node_force = np.real(force)
 
-        if np.any(self.addGravityLoadForExtraElementMass):
-            L = self.eL
+        dist, eye = [], np.eye(3)
+        for i, ux, uy, uz in zip(lc.ELU, lc.Ux, lc.Uy, lc.Uz):
+            dist.append((i - 1, "local", np.array([0.0, 1.0, ux, uy, uz, ux, uy, uz])))
+        for j, i in enumerate(lc.ELT):
+            L = self.eL[i - 1]
+            ends = [(getattr(lc, "x" + s + "1")[j], getattr(lc, "x" + s + "2")[j]) for s in "xyz"]
+            loads = [(getattr(lc, "w" + s + "1")[j], getattr(lc, "w" + s + "2")[j]) for s in "xyz"]
+            for a, b in sorted({(np.real(a), np.real(b)) for a, b in ends}):  # directions with the same ends together
+                same = [d for d in range(3) if (np.real(ends[d][0]), np.real(ends[d][1])) == (a, b)]
+                w1, w2 = (sum(loads[d][k] * eye[d] for d in same) for k in (0, 1))
+                if np.any(w1) or np.any(w2):
+                    x1, x2 = ends[same[0]][0] / L, ends[same[0]][1] / L
+                    x2 = 1.0 if abs(np.real(x2) - 1.0) < 1e-9 else x2
+                    dist.append((i - 1, "local", np.concatenate(([x1, x2], w1, w2))))
+        for i in np.flatnonzero(weightless):
+            w = -weightless[i] * g
+            dist.append((i, "global", np.concatenate(([0.0, 1.0], w, w))))
+        for i, frame, v in dist:
+            r = np.real(v)
+            case.add_dist_load(i, r[2:5], r[5:], r[0], r[1], frame=frame)
 
-            # add to interior point load
+        point = [np.array([lc.xE[j] / self.eL[i - 1], lc.Px[j], lc.Py[j], lc.Pz[j], 0.0, 0.0, 0.0]) for j, i in enumerate(lc.ELE)]
+        for i, v in zip(lc.ELE, point):
+            case.add_point_load(i - 1, np.real(v[0]), np.real(v[1:4]), frame="local")
 
-            # save all data in memory
-            nLC = len(self.loadCases)
-            self.IPLE = np.array([[] * nLC])
-            self.IPLPx = np.array([[] * nLC])
-            self.IPLPy = np.array([[] * nLC])
-            self.IPLPz = np.array([[] * nLC])
-            self.IPLxE = np.array([[] * nLC])
-
-            for icase, lc in enumerate(self.loadCases):
-                gx = lc.gx
-                gy = lc.gy
-                gz = lc.gz
-
-                # iterate through additional mass
-                for iextra in range(len(self.EEMelement)):
-                    if not self.addGravityLoadForExtraElementMass[iextra]:
-                        continue
-
-                    element = self.EEMelement[iextra]
-                    mass = self.EEMmass[iextra]
-                    LE = L[element - 1]
-
-                    # check whether an element load already exists for this element
-                    if element in self.IPLE[icase]:
-                        idx = np.where(self.IPLE[icase] == element)[0]
-
-                        # if so we just add the weight loads
-                        self.IPLPx[icase][idx] += mass * gx
-                        self.IPLPy[icase][idx] += mass * gy
-                        self.IPLPz[icase][idx] += mass * gz
-                        # TODO: assumes xE does not change
-
-                    else:
-                        # otherwise append to the end
-                        self.IPLE[icase] = np.append(self.IPLE[icase], element)
-                        self.IPLPx[icase] = np.append(self.IPLPx[icase], mass * gx)
-                        self.IPLPy[icase] = np.append(self.IPLPy[icase], mass * gy)
-                        self.IPLPz[icase] = np.append(self.IPLPz[icase], mass * gz)
-                        self.IPLxE[icase] = np.append(self.IPLxE[icase], 0.5 * LE)
-
-                # self.IPLE = np.concatenate([lc.ELE, element])
-                # self.IPLPx = np.concatenate([lc.Px, mass*gx])
-                # self.IPLPy = np.concatenate([lc.Py, mass*gy])
-                # self.IPLPz = np.concatenate([lc.Pz, mass*gz])
-                # self.IPLxE = np.concatenate([lc.xE, 0.5*LE])
-
-                lc.eL = C_ElementLoads(
-                    len(self.IPLE[icase]),
-                    ip(self.IPLE[icase]),
-                    dp(self.IPLPx[icase]),
-                    dp(self.IPLPy[icase]),
-                    dp(self.IPLPz[icase]),
-                    dp(self.IPLxE[icase]),
-                )
+        for j, i in enumerate(lc.ELTemp):  # derivatives with respect to temperatures are not available
+            t = np.real([lc.Typ[j], lc.Tym[j], lc.Tzp[j], lc.Tzm[j]])
+            case.add_temperature(i - 1, np.real(lc.a[j]), np.mean(t), t[0] - t[1], t[2] - t[3], np.real(lc.hy[j]), np.real(lc.hz[j]))
+        for j, i in enumerate(lc.ND):
+            for d, v in enumerate((lc.Dx[j], lc.Dy[j], lc.Dz[j], lc.Dxx[j], lc.Dyy[j], lc.Dzz[j])):
+                if v != 0:
+                    case.prescribe(at[int(i)], d, np.real(v))
+        out = {"node_force": force, "gravity": g}
+        if dist:
+            out["dist_load"] = np.array([v for *_, v in dist])
+        if point:
+            out["point_load"] = np.array(point)
+        return out
 
     def run(self, nanokay=False):
-        nCases = len(self.loadCases)  # number of load cases
-        nN = len(self.nodes.node)  # number of nodes
-        nE = len(self.elements.element)  # number of elements
-        nR = len(self.reactions.node)  # number of reactions
-        nM = self.nM  # number of modes
+        """Analyse all load cases, and find the modes if wanted, about the state of the last load case.
 
-        if nCases == 0:
-            print("error: must have at least 1 load case")
-            return
+        Returns
+        -------
+        displacements, forces, reactions : namedtuples of arrays with shape (cases, nodes or ends)
+        internalForces : list of namedtuples, one per element, only if options.dx is positive
+        mass, modal : namedtuples
+        """
+        nC, nN, nE = len(self.loadCases), len(self.nnode), len(self.eelement)
+        if nC == 0:
+            raise ValueError("at least one load case is needed")
+        model = self._build()
+        try:
+            static = [model.static(i) for i in range(nC)]
+        except RuntimeError as error:
+            free = len(self.rnode) == 0 and self.nM > 0  # only the modes of an unsupported structure are of interest
+            if not (nanokay or free):
+                raise RuntimeError("the frame analysis failed: {}".format(error)) from error
+            static = [model.static(i, check=False) for i in range(nC)]
+            for s in static:
+                if not s.converged:
+                    for a in (s.disp, s.reactions, s.end_forces):
+                        a[:] = np.nan
 
-        self.__addGravityToExtraMass()
+        cases = lambda a: np.tile(a, (nC, 1))
+        disp = np.array([s.disp for s in static])
+        dout = NodeDisplacements(cases(self.nnode), *np.moveaxis(disp, 2, 0))
+        ends = np.array([s.end_forces for s in static]).reshape(nC, 2 * nE, 6)
+        fout = ElementEndForces(cases(np.repeat(self.eelement, 2)), cases(np.stack((self.eN1, self.eN2), 1).ravel()),
+                                *np.moveaxis(ends, 2, 0))
+        at = [int(np.flatnonzero(self.nnode == i)[0]) for i in self.rnode]
+        reac = np.array([s.reactions[at] for s in static]).reshape(nC, len(at), 6)
+        rout = NodeReactions(cases(self.rnode), *np.moveaxis(reac, 2, 0))
 
-        # initialize output arrays
+        M = model._m.mass_matrix()
+        diagonal = np.asarray(M.diagonal()).reshape(-1, 6)
+        struct = np.sum(self.edensity * self.eAx * self.eL)
+        mout = NodeMasses(model.mass, struct, self.nnode.copy(), *diagonal.T)
+        return dout, fout, rout, self._internal_forces(), mout, self._modes(model, nC - 1)
 
-        dout = NodeDisplacements(
-            np.zeros((nCases, nN), dtype=np.int32),
-            np.zeros((nCases, nN)),
-            np.zeros((nCases, nN)),
-            np.zeros((nCases, nN)),
-            np.zeros((nCases, nN)),
-            np.zeros((nCases, nN)),
-            np.zeros((nCases, nN)),
-        )
-        fout = ElementEndForces(
-            np.zeros((nCases, 2 * nE), dtype=np.int32),
-            np.zeros((nCases, 2 * nE), dtype=np.int32),
-            np.zeros((nCases, 2 * nE)),
-            np.zeros((nCases, 2 * nE)),
-            np.zeros((nCases, 2 * nE)),
-            np.zeros((nCases, 2 * nE)),
-            np.zeros((nCases, 2 * nE)),
-            np.zeros((nCases, 2 * nE)),
-        )
-        rout = NodeReactions(
-            np.zeros((nCases, nR), dtype=np.int32),
-            np.zeros((nCases, nR)),
-            np.zeros((nCases, nR)),
-            np.zeros((nCases, nR)),
-            np.zeros((nCases, nR)),
-            np.zeros((nCases, nR)),
-            np.zeros((nCases, nR)),
-        )
+    def _modes(self, model, case):
+        nN, nM = len(self.nnode), self.nM
+        if nM == 0:
+            return Modes(*[np.zeros(0)] * 4, *[np.zeros((0, nN))] * 7, np.zeros((0, 6)))
+        q = model.modes(nM, case=case)
+        k = len(q.freq)
+        kind = q.freq.dtype
+        freq, shapes = np.zeros(nM, dtype=kind), np.zeros((nM, nN, 6), dtype=kind)
+        freq[:k], shapes[:k] = q.freq, q.shapes
+        M = model._m.mass_matrix(case if self.options.geom else -1)
+        momentum = np.asarray(M @ np.real(shapes).reshape(nM, -1).T).T.reshape(nM, nN, 6)
+        energy = np.sum(momentum * np.real(shapes), axis=1)
+        mpf = momentum.sum(axis=1)[:, :3]
+        return Modes(freq, *mpf.T, np.tile(self.nnode, (nM, 1)), *np.moveaxis(shapes, 2, 0), energy)
 
-        dx = self.options.dx
-
-        ifout = [0] * nE
-        for i in range(nE):
-            L = self.eL[i]
-
-            nIF = int(max(math.floor(L / dx), 1)) + 1
-
-            ifout[i] = InternalForces(
-                np.zeros((nCases, nIF)),
-                np.zeros((nCases, nIF)),
-                np.zeros((nCases, nIF)),
-                np.zeros((nCases, nIF)),
-                np.zeros((nCases, nIF)),
-                np.zeros((nCases, nIF)),
-                np.zeros((nCases, nIF)),
-                np.zeros((nCases, nIF)),
-                np.zeros((nCases, nIF)),
-                np.zeros((nCases, nIF)),
-                np.zeros((nCases, nIF)),
-            )
-
-        mout = NodeMasses(
-            0.0,
-            0.0,
-            np.zeros(nN, dtype=np.int32),
-            np.zeros(nN),
-            np.zeros(nN),
-            np.zeros(nN),
-            np.zeros(nN),
-            np.zeros(nN),
-            np.zeros(nN),
-        )
-        modalout = Modes(
-            np.zeros(nM),
-            np.zeros(nM),
-            np.zeros(nM),
-            np.zeros(nM),
-            np.zeros((nM, nN), dtype=np.int32),
-            np.zeros((nM, nN)),
-            np.zeros((nM, nN)),
-            np.zeros((nM, nN)),
-            np.zeros((nM, nN)),
-            np.zeros((nM, nN)),
-            np.zeros((nM, nN)),
-        )
-
-        # create c structs
-
-        c_loadcases = (C_LoadCase * nCases)()
-        c_disp = (C_Displacements * nCases)()
-        c_forces = (C_Forces * nCases)()
-        c_reactions = (C_ReactionForces * nCases)()
-        c_internalForces = (POINTER(C_InternalForces) * nCases)()
-
-        for i in range(nCases):
-            lci = self.loadCases[i]
-            c_loadcases[i] = C_LoadCase(lci.gx, lci.gy, lci.gz, lci.pL, lci.uL, lci.tL, lci.eL, lci.tempL, lci.pD)
-            c_disp[i] = C_Displacements(
-                ip(dout.node[i, :]),
-                dp(dout.dx[i, :]),
-                dp(dout.dy[i, :]),
-                dp(dout.dz[i, :]),
-                dp(dout.dxrot[i, :]),
-                dp(dout.dyrot[i, :]),
-                dp(dout.dzrot[i, :]),
-            )
-            c_forces[i] = C_Forces(
-                ip(fout.element[i, :]),
-                ip(fout.node[i, :]),
-                dp(fout.Nx[i, :]),
-                dp(fout.Vy[i, :]),
-                dp(fout.Vz[i, :]),
-                dp(fout.Txx[i, :]),
-                dp(fout.Myy[i, :]),
-                dp(fout.Mzz[i, :]),
-            )
-            c_reactions[i] = C_ReactionForces(
-                ip(rout.node[i, :]),
-                dp(rout.Fx[i, :]),
-                dp(rout.Fy[i, :]),
-                dp(rout.Fz[i, :]),
-                dp(rout.Mxx[i, :]),
-                dp(rout.Myy[i, :]),
-                dp(rout.Mzz[i, :]),
-            )
-
-            c_internalForces[i] = (C_InternalForces * nE)()
-            for j in range(nE):
-                (c_internalForces[i])[j] = C_InternalForces(
-                    dp(ifout[j].x[i, :]),
-                    dp(ifout[j].Nx[i, :]),
-                    dp(ifout[j].Vy[i, :]),
-                    dp(ifout[j].Vz[i, :]),
-                    dp(ifout[j].Tx[i, :]),
-                    dp(ifout[j].My[i, :]),
-                    dp(ifout[j].Mz[i, :]),
-                    dp(ifout[j].Dx[i, :]),
-                    dp(ifout[j].Dy[i, :]),
-                    dp(ifout[j].Dz[i, :]),
-                    dp(ifout[j].Rx[i, :]),
-                )
-
-        total_mass = c_double()
-        struct_mass = c_double()
-
-        c_massResults = C_MassResults(
-            pointer(total_mass),
-            pointer(struct_mass),
-            ip(mout.node),
-            dp(mout.xmass),
-            dp(mout.ymass),
-            dp(mout.zmass),
-            dp(mout.xinrta),
-            dp(mout.yinrta),
-            dp(mout.zinrta),
-        )
-
-        c_modalResults = (C_ModalResults * nM)()
-
-        freq = [0] * nM
-        xmpf = [0] * nM
-        ympf = [0] * nM
-        zmpf = [0] * nM
-
-        for i in range(nM):
-            freq[i] = c_double()
-            xmpf[i] = c_double()
-            ympf[i] = c_double()
-            zmpf[i] = c_double()
-
-            c_modalResults[i] = C_ModalResults(
-                pointer(freq[i]),
-                pointer(xmpf[i]),
-                pointer(ympf[i]),
-                pointer(zmpf[i]),
-                ip(modalout.node[i, :]),
-                dp(modalout.xdsp[i, :]),
-                dp(modalout.ydsp[i, :]),
-                dp(modalout.zdsp[i, :]),
-                dp(modalout.xrot[i, :]),
-                dp(modalout.yrot[i, :]),
-                dp(modalout.zrot[i, :]),
-            )
-
-        # set dynamics data
-        exagg_modal = 1.0  # not used
-        c_dynamicData = C_DynamicData(self.nM, self.Mmethod, self.lump, self.tol, self.shift, exagg_modal)
-
-        exitCode = self._pyframe3dd.run(
-            self.c_nodes,
-            self.c_reactions,
-            self.c_elements,
-            self.c_other,
-            nCases,
-            c_loadcases,
-            c_dynamicData,
-            self.c_extraInertia,
-            self.c_extraMass,
-            self.c_condensation,
-            c_disp,
-            c_forces,
-            c_reactions,
-            c_internalForces,
-            c_massResults,
-            c_modalResults,
-        )
-
-        # put mass values back in since tuple is read only
-        mout = NodeMasses(
-            total_mass.value,
-            struct_mass.value,
-            mout.node,
-            mout.xmass,
-            mout.ymass,
-            mout.zmass,
-            mout.xinrta,
-            mout.yinrta,
-            mout.zinrta,
-        )
-
-        # put modal results back in
-        for i in range(nM):
-            modalout.freq[i] = freq[i].value
-            modalout.xmpf[i] = xmpf[i].value
-            modalout.ympf[i] = ympf[i].value
-            modalout.zmpf[i] = zmpf[i].value
-
-        nantest1 = np.isnan(np.c_[fout.Nx, fout.Vy, fout.Vz, fout.Txx, fout.Myy, fout.Mzz])
-        nantest2 = np.isnan(modalout.freq)
-        if not nanokay and (np.any(nantest1) or np.any(nantest2)):
-            raise RuntimeError("Frame3DD did not exit gracefully")
-        elif exitCode == 182 or exitCode == 183:
-            pass
-        elif exitCode != 0:
-            raise RuntimeError("Frame3DD did not exit gracefully")
-
-        return dout, fout, rout, ifout, mout, modalout
+    def _internal_forces(self):
+        """Forces and displacements along the elements at steps of dx."""
+        out = []
+        if not self.options.dx > 0:
+            return out
+        done = {}
+        for e, L in enumerate(np.real(self.eL)):
+            n = int(max(np.floor(L / self.options.dx), 1))
+            x = np.append(np.arange(n) * self.options.dx, L)
+            key = tuple(np.round(x / L, 12))
+            if key not in done:
+                done[key] = [s for m in [self._build(stations=key)] for s in map(m.static, range(m.n_cases))]
+            F = np.array([s.section_forces[e] for s in done[key]]) * [1, 1, 1, 1, -1, 1]  # signs of Frame3DD
+            D = np.array([s.section_disp[e] for s in done[key]])
+            out.append(InternalForces(np.tile(x, (len(F), 1)), *np.moveaxis(F, 2, 0), *np.moveaxis(D, 2, 0)[:4]))
+        return out
 
     def write(self, fname):
         f = open(fname, "w")
@@ -1233,122 +596,44 @@ class Frame(object):
 
 
 class StaticLoadCase(object):
-    """docstring"""
+    """Loads of one case.  Loads on elements are in the directions of the element axes."""
 
     def __init__(self, gx, gy, gz):
-        self.gx = gx
-        self.gy = gy
-        self.gz = gz
+        self.gx, self.gy, self.gz = gx, gy, gz
 
-        i = np.array([], dtype=np.int32)
-        d = np.array([])
-
+        i, d = [], np.array([])
         self.changePointLoads(i, d, d, d, d, d, d)
-
         self.changeUniformLoads(i, d, d, d)
-
         self.changeTrapezoidalLoads(i, d, d, d, d, d, d, d, d, d, d, d, d)
-
         self.changeElementLoads(i, d, d, d, d)
-
         self.changeTemperatureLoads(i, d, d, d, d, d, d, d)
-
         self.changePrescribedDisplacements(i, d, d, d, d, d, d)
 
     def changePointLoads(self, N, Fx, Fy, Fz, Mxx, Myy, Mzz):
-        # copying to prevent any user error with variables pointing to something else (b/c memory address is shared by C)
-        self.NF = np.array(N).astype(np.int32)
-        self.Fx = np.copy(Fx)
-        self.Fy = np.copy(Fy)
-        self.Fz = np.copy(Fz)
-        self.Mxx = np.copy(Mxx)
-        self.Myy = np.copy(Myy)
-        self.Mzz = np.copy(Mzz)
-
-        self.pL = C_PointLoads(
-            len(N), ip(self.NF), dp(self.Fx), dp(self.Fy), dp(self.Fz), dp(self.Mxx), dp(self.Myy), dp(self.Mzz)
-        )
+        self.NF = _int(N)
+        self.Fx, self.Fy, self.Fz = _num(Fx), _num(Fy), _num(Fz)
+        self.Mxx, self.Myy, self.Mzz = _num(Mxx), _num(Myy), _num(Mzz)
 
     def changeUniformLoads(self, EL, Ux, Uy, Uz):
-        self.ELU = np.array(EL).astype(np.int32)
-        self.Ux = np.copy(Ux)
-        self.Uy = np.copy(Uy)
-        self.Uz = np.copy(Uz)
-
-        self.uL = C_UniformLoads(len(EL), ip(self.ELU), dp(self.Ux), dp(self.Uy), dp(self.Uz))
+        self.ELU = _int(EL)
+        self.Ux, self.Uy, self.Uz = _num(Ux), _num(Uy), _num(Uz)
 
     def changeTrapezoidalLoads(self, EL, xx1, xx2, wx1, wx2, xy1, xy2, wy1, wy2, xz1, xz2, wz1, wz2):
-        self.ELT = np.array(EL).astype(np.int32)
-        self.xx1 = np.copy(xx1)
-        self.xx2 = np.copy(xx2)
-        self.wx1 = np.copy(wx1)
-        self.wx2 = np.copy(wx2)
-        self.xy1 = np.copy(xy1)
-        self.xy2 = np.copy(xy2)
-        self.wy1 = np.copy(wy1)
-        self.wy2 = np.copy(wy2)
-        self.xz1 = np.copy(xz1)
-        self.xz2 = np.copy(xz2)
-        self.wz1 = np.copy(wz1)
-        self.wz2 = np.copy(wz2)
-
-        self.tL = C_TrapezoidalLoads(
-            len(EL),
-            ip(self.ELT),
-            dp(self.xx1),
-            dp(self.xx2),
-            dp(self.wx1),
-            dp(self.wx2),
-            dp(self.xy1),
-            dp(self.xy2),
-            dp(self.wy1),
-            dp(self.wy2),
-            dp(self.xz1),
-            dp(self.xz2),
-            dp(self.wz1),
-            dp(self.wz2),
-        )
+        self.ELT = _int(EL)
+        self.xx1, self.xx2, self.wx1, self.wx2 = _num(xx1), _num(xx2), _num(wx1), _num(wx2)
+        self.xy1, self.xy2, self.wy1, self.wy2 = _num(xy1), _num(xy2), _num(wy1), _num(wy2)
+        self.xz1, self.xz2, self.wz1, self.wz2 = _num(xz1), _num(xz2), _num(wz1), _num(wz2)
 
     def changeElementLoads(self, EL, Px, Py, Pz, x):
-        self.ELE = np.array(EL).astype(np.int32)
-        self.Px = np.copy(Px)
-        self.Py = np.copy(Py)
-        self.Pz = np.copy(Pz)
-        self.xE = np.copy(x)
-
-        self.eL = C_ElementLoads(len(EL), ip(self.ELE), dp(self.Px), dp(self.Py), dp(self.Pz), dp(self.xE))
+        self.ELE = _int(EL)
+        self.Px, self.Py, self.Pz, self.xE = _num(Px), _num(Py), _num(Pz), _num(x)
 
     def changeTemperatureLoads(self, EL, a, hy, hz, Typ, Tym, Tzp, Tzm):
-        self.ELTemp = np.array(EL).astype(np.int32)
-        self.a = np.copy(a)
-        self.hy = np.copy(hy)
-        self.hz = np.copy(hz)
-        self.Typ = np.copy(Typ)
-        self.Tym = np.copy(Tym)
-        self.Tzp = np.copy(Tzp)
-        self.Tzm = np.copy(Tzm)
-
-        self.tempL = C_TemperatureLoads(
-            len(EL),
-            ip(self.ELTemp),
-            dp(self.a),
-            dp(self.hy),
-            dp(self.hz),
-            dp(self.Typ),
-            dp(self.Tym),
-            dp(self.Tzp),
-            dp(self.Tzm),
-        )
+        self.ELTemp = _int(EL)
+        self.a, self.hy, self.hz = _num(a), _num(hy), _num(hz)
+        self.Typ, self.Tym, self.Tzp, self.Tzm = _num(Typ), _num(Tym), _num(Tzp), _num(Tzm)
 
     def changePrescribedDisplacements(self, N, Dx, Dy, Dz, Dxx, Dyy, Dzz):
-        self.ND = np.array(N).astype(np.int32)
-        self.Dx = np.copy(Dx)
-        self.Dy = np.copy(Dy)
-        self.Dz = np.copy(Dz)
-        self.Dxx = np.copy(Dxx)
-        self.Dyy = np.copy(Dyy)
-        self.Dzz = np.copy(Dzz)
-
-        self.pD = C_PrescribedDisplacements(
-            len(N), ip(self.ND), dp(self.Dx), dp(self.Dy), dp(self.Dz), dp(self.Dxx), dp(self.Dyy), dp(self.Dzz)
-        )
+        self.ND = _int(N)
+        self.Dx, self.Dy, self.Dz = _num(Dx), _num(Dy), _num(Dz)
+        self.Dxx, self.Dyy, self.Dzz = _num(Dxx), _num(Dyy), _num(Dzz)

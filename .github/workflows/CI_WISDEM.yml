@@ -40,18 +40,11 @@ jobs:
       - name: Add dependencies ubuntu specific
         if: false == contains( matrix.os, 'windows')
         run: |
-          conda install -y petsc4py compilers
-
-      # Install dependencies of WISDEM specific to windows
-      - name: Add dependencies windows specific
-        if: contains( matrix.os, 'windows')
-        run: |
-          conda install -y gfortran gcc
+          conda install -y petsc4py cxx-compiler
 
       - name: Debug config
         run: |
           conda list
-          which -a gfortran
           which pip
 
       - name: Install WISDEM with setup
@@ -70,8 +63,7 @@ jobs:
       - name: Limited test for non Linux
         if: false == contains( matrix.os, 'ubuntu')
         run: |
-          cd wisdem/test/test_gluecode
-          pytest  -p no:warnings --disable-warnings test_g*
+          pytest -p no:warnings --disable-warnings wisdem/test --ignore=wisdem/test/test_examples
 
       # Run coveralls
       - name: Run coveralls
@@ -97,25 +89,12 @@ jobs:
         python-version: ["3.13"]
 
     steps:
-      - name: Setup GNU Fortran
-        if: false == contains( matrix.os, 'windows')
-        uses: fortran-lang/setup-fortran@v1
-
       - name: Install compiler
         if: false == contains( matrix.os, 'windows')
         id: install_cc
         uses: rlalik/setup-cpp-compiler@master
         with:
           compiler: clang
-
-      - name: Install mingw-w64 on Windows
-        if: contains( matrix.os, 'windows')
-        uses: msys2/setup-msys2@v2
-        with:
-          path-type: inherit
-          install: |
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-gcc-fortran
 
       - name: checkout repository
         uses: actions/checkout@v7
@@ -143,4 +122,4 @@ jobs:
       - name: Limited test
         run: |
           cd wisdem/test/test_gluecode
-          pytest -p no:warnings --disable-warnings test_g*
+          pytest -p no:warnings --disable-warnings test_g* test_derivatives.py

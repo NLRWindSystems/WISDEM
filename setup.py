@@ -5,6 +5,7 @@
 # only if building in place: ``python setup.py build_ext --inplace``
 import os
 import re
+import sys
 import shutil
 import platform
 import subprocess
@@ -35,12 +36,6 @@ def run_meson_build(staging_dir):
     if "MESON_ARGS" in os.environ:
         meson_args = os.environ["MESON_ARGS"]
 
-    if platform.system() == "Windows":
-        if not "FC" in os.environ:
-            os.environ["FC"] = "gfortran"
-        if not "CC" in os.environ:
-            os.environ["CC"] = "gcc"
-
     # configure
     meson_path = shutil.which("meson")
     if meson_path is None:
@@ -49,6 +44,9 @@ def run_meson_build(staging_dir):
     meson_call = [meson_path, "setup", staging_dir, "--wipe",
                   f"--prefix={prefix}", f"-Dpython.purelibdir={purelibdir}",
                   f"-Dpython.platlibdir={purelibdir}"] + meson_args.split()
+    if platform.system() == "Windows" and "CXX" not in os.environ:
+        # Visual C++, which Python itself is built with, even if gcc is on the path
+        meson_call.append("--vsenv")
     meson_call = [m for m in meson_call if m.strip() != ""]
     print(meson_call)
     p1 = subprocess.run(meson_call, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -96,8 +94,8 @@ if __name__ == "__main__":
     # used as the sources for setuptools
     staging_dir = "meson_build"
 
-    # this keeps the meson build system from running more than once
-    if "dist" not in str(os.path.abspath(__file__)):
+    # pip also calls this script for metadata and source archives, which need no compiled files
+    if {"bdist_wheel", "editable_wheel", "build", "build_ext", "install", "develop"} & set(sys.argv):
         cwd = os.getcwd()
         run_meson_build(staging_dir)
         os.chdir(cwd)
@@ -116,24 +114,3 @@ if __name__ == "__main__":
     # )[0]
 
     setuptools.setup(cmdclass={'bdist_wheel': bdist_wheel}, distclass=BinaryDistribution)
-
-# os.environ['NPY_DISTUTILS_APPEND_FLAGS'] = '1'
-
-# bemExt = Extension(
-#    "wisdem.ccblade._bem",
-#    sources=[os.path.join("wisdem", "ccblade", "src", "bem.f90")],
-#    extra_compile_args=["-O2", "-fPIC", "-std=c11"],
-# )
-# pyframeExt = Extension(
-#    "wisdem.pyframe3dd._pyframe3dd",
-#    sources=glob.glob(os.path.join("wisdem", "pyframe3dd", "src", "*.c")),
-#    extra_compile_args=["-O2", "-fPIC", "-std=c11"],
-# )
-# precompExt = Extension(
-#    "wisdem.rotorse._precomp",
-#    sources=[os.path.join("wisdem", "rotorse", "PreCompPy.f90")],
-#    extra_compile_args=["-O2", "-fPIC", "-std=c11"],
-# )
-
-# Top-level setup
-#    ext_modules=[bemExt, pyframeExt, precompExt],

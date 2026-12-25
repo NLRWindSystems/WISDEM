@@ -237,11 +237,14 @@ class FrameTestEXA(unittest.TestCase):
 
         _, _, _, _, _, modal = frame.run()
 
-        mpfs = np.abs(np.c_[modal.xmpf, modal.ympf, modal.zmpf])
-        ratios = mpfs.max(axis=1) / (mpfs.min(axis=1) + 1e-15)
-
+        # Six rigid-body modes.  The others have no total momentum, so that their mode participation factors are zero, and
+        # their directions have to be found from the kinetic energy.
         npt.assert_array_less(modal.freq[:6], 0.05)
-        npt.assert_array_less(1e3, ratios[6:11])
+        mpfs = np.abs(np.c_[modal.xmpf, modal.ympf, modal.zmpf])
+        npt.assert_array_less(mpfs[6:], 1e-6 * mpfs[:6].max())
+        npt.assert_allclose(modal.energy.sum(axis=1), 1.0, rtol=1e-6)
+        share = np.c_[modal.energy[:, [0, 4]].sum(axis=1), modal.energy[:, [1, 3]].sum(axis=1), modal.energy[:, 2], modal.energy[:, 5]]
+        npt.assert_array_less(0.99, share[6:].max(axis=1))
 
 
 if __name__ == "__main__":

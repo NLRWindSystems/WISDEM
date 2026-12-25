@@ -1,20 +1,29 @@
 """ This module contains:
   - Polar: class to represent a polar (computes steady/unsteady parameters, corrections etc.)
   - blend: function to blend two polars
-  - thicknessinterp_from_one_set: interpolate polars at different thickeness based on one set of polars 
+  - thicknessinterp_from_one_set: interpolate polars at different thickeness based on one set of polars
+  - PolarSet: polars of one airfoil at different Reynolds numbers
+  - read_polar, write_ccblade_jl: polar files
+  - unsteady_coefficients: coefficients for AeroDyn 15
+  - xfoil_flap: airfoil coordinates with a flap
 """
 
+import copy
+import logging
 import os
-import numpy as np
-from wisdem.ccblade.polar_file import loadPolarFile # For IO
+import subprocess
+import tempfile
+
+import wisdem.commonse.cnumpy as np
+
+logger = logging.getLogger(__name__)
+
 
 class NoCrossingException(Exception):
     pass
 class NoStallDetectedException(Exception):
     pass
 
-import logging
-logger = logging.getLogger("wisdem/weis")
 
 class Polar(object):
     """
@@ -40,18 +49,16 @@ class Polar(object):
         - cl_max            : cl_max
         - cl_linear_slope   : linear slope and the linear region
         - cl_fully_separated: fully separated cl
-        - toAeroDyn: write AeroDyn file 
     """
 
-    def __init__(self, filename=None, alpha=None, cl=None, cd=None, cm=None, Re=None, 
-            compute_params=False, radians=None, cl_lin_method='max',
-            fformat='auto', verbose=False):
+    def __init__(self, filename=None, alpha=None, cl=None, cd=None, cm=None, Re=None,
+            compute_params=False, radians=None, cl_lin_method='max'):
         """Constructor
 
         Parameters
         ----------
         filename: string
-            If provided, the polar will be read from filename using fformat
+            If provided, the polar will be read from this file, see `read_polar`
         Re : float
             Reynolds number
         alpha : ndarray (deg)
@@ -62,8 +69,8 @@ class Polar(object):
             drag coefficient
         cm : ndarray
             moment coefficient
-        fformat: string
-            file format to be used when filename is provided
+        radians : bool
+            unit of alpha; by default this is guessed from the values
 
         """
         # --- Potentially-locked properties
@@ -80,24 +87,18 @@ class Polar(object):
 
         # Read polar according to fileformat, if filename provided
         if filename is not None:
-            df, Re = loadPolarFile(filename, fformat=fformat, to_radians=radians, verbose=verbose)
-            alpha = df['Alpha'].values
-            cl    = df['Cl'].values
-            cd    = df['Cd'].values
-            cm    = df['Cm'].values
-            if 'fs' in df.keys():
-                logger.debug('[INFO] Using separating function from input file.')
-                self.fs = df['fs'].values
-                self._fs_lock = True
-            if 'Cl_fs' in df.keys():
-                logger.debug('[INFO] Using Cl fully separated from input file.')
-                self.cl_fs =df['Cl_fs'].values
-                self._cl_fs_lock = True
-            if 'Cl_inv' in df.keys():
-                logger.debug('[INFO] Using Cl inviscid from input file.')
-                self.cl_inv = df['Cl_inv'].values
-                self._cl_inv_lock = True
-                # TODO we need a trigger if cl_inv provided, we should get alpha0 and slope from it
+            data = read_polar(filename)
+            alpha = data['alpha']
+            cl, cd, cm = data.get('cl'), data.get('cd'), data.get('cm')
+            if Re is None:
+                Re = data['Re']
+            if radians and np.mean(np.abs(alpha)) > np.pi / 2:
+                alpha = np.radians(alpha)
+            for name in ('fs', 'cl_fs', 'cl_inv'):
+                if name in data:
+                    logger.debug('Using {} from input file.'.format(name))
+                    setattr(self, name, data[name])
+                    setattr(self, '_{}_lock'.format(name), True)
             nLocks = sum([self._fs_lock, self._cl_fs_lock, self._cl_inv_lock])
             if nLocks>0 and nLocks<3:
                 raise Exception("For now, input files are assumed to have all or none of the columns: (fs, cl_fs, and cl_inv). Otherwise, we\'ll have to ensure consitency, and so far we dont...")
@@ -192,7 +193,7 @@ class Polar(object):
         else:
             self._fs = fs
 
-    
+
     # --- Interpolants
     def cl_interp(self, alpha):
         return np.interp(alpha, self.alpha, self.cl)
@@ -216,7 +217,7 @@ class Polar(object):
         return np.interp(alpha, self.alpha, self.cl_inv)
 
     def interpolant(self, variables=['cl', 'cd', 'cm'], radians=None):
-        """ 
+        """
         Create an interpolant `f` for a set of requested variables with alpha as input variable:
             var_array = f(alpha)
 
@@ -270,7 +271,7 @@ class Polar(object):
     def cn(self):
         """ returns  : Cl cos(alpha) +  Cd      sin(alpha)
                   NOT: Cl cos(alpha) + (Cd-Cd0) sin(alpha)
-        """ 
+        """
         if self._radians:
             return self.cl * np.cos(self.alpha) + self.cd * np.sin(self.alpha)
         else:
@@ -285,14 +286,6 @@ class Polar(object):
         #if (self._linear_slope is None) and (self._alpha0 is None):
         #    self._linear_slope,self._alpha0=self.cl_linear_slope()
         #return self._linear_slope*(self.alpha-self._alpha0)
-
-    @classmethod
-    def fromfile(cls, filename, fformat='auto', compute_params=False, to_radians=False):
-        """Constructor based on a filename
-        # NOTE: this is legacy
-        """
-        logger.debug('[WARN] Polar: "fromfile" is depreciated and will be removed in a future release')
-        return cls(filename, fformat=fformat, compute_params=compute_params, radians=to_radians)
 
     def correction3D(
         self,
@@ -320,11 +313,12 @@ class Polar(object):
         lift_method : string, optional
             flag switching between Du-Selig and Snel corrections
         drag_method : string, optional
-            flag switching between Eggers correction and None
+            Eggers, DuSelig or None
         blending_method: string:
-             blending method used to blend from 3D to 2D polar. default 'linear_25_45'
+             blending method used to blend from 3D to 2D polar: 'linear_25_45' (default), 'heaviside' or
+             'quadratic' (AirfoilPrep)
         max_cl_corr: float, optional
-             maximum correction allowed, default is 0.25.
+             maximum correction allowed, default is 0.25.  None: no limit
         alpha_max_corr : float, optional (deg)
             maximum angle of attack to apply full correction
         alpha_linear_min : float, optional (deg)
@@ -344,13 +338,16 @@ class Polar(object):
 
         """
 
-        if alpha_max_corr == None and alpha_linear_min == None and alpha_linear_max == None:
+        if self._radians:
+            return self.to_degrees().correction3D(r_over_R, chord_over_r, tsr, lift_method, drag_method, blending_method,
+                                                  max_cl_corr, alpha_max_corr, alpha_linear_min, alpha_linear_max)
+        if alpha_max_corr is None and alpha_linear_min is None and alpha_linear_max is None:
             alpha_linear_region, _, cl_slope, alpha0 = self.linear_region()
             alpha_linear_min = alpha_linear_region[0]
             alpha_linear_max = alpha_linear_region[-1]
             _, alpha_max_corr = self.cl_max()
             find_linear_region = False
-        elif alpha_max_corr * alpha_linear_min * alpha_linear_max == None:
+        elif None in (alpha_max_corr, alpha_linear_min, alpha_linear_max):
             raise Exception(
                 "Define all or none of the keyword arguments alpha_max_corr, alpha_linear_min, and alpha_linear_max"
             )
@@ -358,10 +355,7 @@ class Polar(object):
             find_linear_region = True
 
         # rename and convert units for convenience
-        if self._radians:
-            alpha = alpha
-        else:
-            alpha = np.radians(self.alpha)
+        alpha = np.radians(self.alpha)
         cl_2d = self.cl
         cd_2d = self.cd
         alpha_max_corr = np.radians(alpha_max_corr)
@@ -411,7 +405,8 @@ class Polar(object):
         cl_linear = cl_slope * (alpha - alpha0)
         cl_corr = fcl * (cl_linear - cl_2d)
         # Bound correction +/- max_cl_corr
-        cl_corr = np.clip(cl_corr, -max_cl_corr, max_cl_corr)
+        if max_cl_corr is not None:
+            cl_corr = np.clip(cl_corr, -max_cl_corr, max_cl_corr)
         # Blending
         if blending_method == "linear_25_45":
             # We adjust fully between +/- 25 deg, linearly to +/- 45
@@ -424,6 +419,10 @@ class Polar(object):
             y1 = 1.0 - smooth_heaviside(alpha, k=1, rng=(alpha_max_corr, alpha_max_corr + np.deg2rad(delta_corr)))
             y2 = smooth_heaviside(alpha, k=1, rng=(0.0, np.deg2rad(delta_corr)))
             adj = y1 * y2
+        elif blending_method == "quadratic":
+            # AirfoilPrep: full correction up to alpha_max_corr, none at 90 deg
+            adj = ((np.pi / 2 - alpha) / (np.pi / 2 - alpha_max_corr)) ** 2
+            adj[alpha <= alpha_max_corr] = 1.0
         else:
             raise NotImplementedError("blending :", blending_method)
         cl_3d = cl_2d + cl_corr * adj
@@ -431,10 +430,14 @@ class Polar(object):
         # Eggers 2003 correction for drag
         if drag_method == "Eggers":
             delta_cd = cl_corr * (np.sin(alpha) - 0.12 * np.cos(alpha)) / (np.cos(alpha) + 0.12 * np.sin(alpha)) * adj
-        elif drag_method == "None":
+        elif drag_method == "DuSelig":
+            half = chord_over_r ** (expon / 2)
+            fcd = (1.6 * chord_over_r / 0.1267 * (a - half) / (b + half) - 1) / cl_slope if np.abs(cl_slope) > 1e-4 else 0.0
+            delta_cd = fcd * (cd_2d - np.interp(0.0, alpha, cd_2d))
+        elif drag_method in ("None", None):
             delta_cd = 0.0
         else:
-            raise Exception("The keyword argument darg_method (3d correction for drag) can only be Eggers or None.")
+            raise Exception("The keyword argument drag_method (3d correction for drag) can only be Eggers, DuSelig or None.")
 
         cd_3d = cd_2d + delta_cd
 
@@ -476,6 +479,8 @@ class Polar(object):
 
         if cdmin < 0:
             raise Exception("cdmin cannot be < 0")
+        if self._radians:
+            return self.to_degrees().extrapolate(cdmax, AR=AR, cdmin=cdmin, nalpha=nalpha)
 
         # lift coefficient adjustment to account for assymetry
         cl_adj = 0.7
@@ -497,10 +502,8 @@ class Polar(object):
 
         if alpha_high > np.pi / 2:
             raise Exception("alpha[-1] > pi/2")
-            return self
         if alpha_low < -np.pi / 2:
             raise Exception("alpha[0] < -pi/2")
-            return self
 
         # parameters used in model
         sa = np.sin(alpha_high)
@@ -564,12 +567,13 @@ class Polar(object):
         # Setup alpha and cm to be used in extrapolation
         cm1_alpha = np.floor(self.alpha[0] / 10.0) * 10.0
         cm2_alpha = np.ceil(self.alpha[-1] / 10.0) * 10.0
-        if cm2_alpha == self.alpha[-1]:
-            self.alpha = self.alpha[:-1]
-            self.cm = self.cm[:-1]
-        alpha_num = abs(int((-180.0 - cm1_alpha) / 10.0 - 1))
+        alpha_num = np.abs(int((-180.0 - cm1_alpha) / 10.0 - 1))
         alpha_cm1 = np.linspace(-180.0, cm1_alpha, alpha_num)
         alpha_cm2 = np.linspace(cm2_alpha, 180.0, int((180.0 - cm2_alpha) / 10.0 + 1))
+        if cm1_alpha == self.alpha[0]:
+            alpha_cm1 = alpha_cm1[:-1]
+        if cm2_alpha == self.alpha[-1]:
+            alpha_cm2 = alpha_cm2[1:]
         alpha_cm = np.concatenate(
             (alpha_cm1, self.alpha, alpha_cm2)
         )  # Specific alpha values are needed for cm function to work
@@ -589,9 +593,16 @@ class Polar(object):
                 else:
                     cm_ext[i] = cm_new
         cm = np.interp(np.degrees(alpha), alpha_cm, cm_ext)
-        return type(self)(Re=self.Re, alpha=np.degrees(alpha), cl=cl, cd=cd, cm=cm)
+        return type(self)(Re=self.Re, alpha=np.degrees(alpha), cl=cl, cd=cd, cm=cm, radians=False)
 
+    def to_degrees(self):
+        """The same polar with alpha in degrees."""
+        alpha = np.degrees(self.alpha) if self._radians else self.alpha
+        return type(self)(Re=self.Re, alpha=alpha, cl=self.cl, cd=self.cd, cm=self.cm, radians=False)
 
+    def blend(self, other, weight):
+        """Blend with another polar; weight 0 is this polar, 1 the other one."""
+        return blend(self, other, weight)
 
 
     def __Viterna(self, alpha, cl_adj):
@@ -612,7 +623,7 @@ class Polar(object):
         found_zero_lift = False
 
         for i in range(len(self.cm) - 1):
-            if abs(self.alpha[i]) < 20.0 and self.cl[i] <= 0 and self.cl[i + 1] >= 0:
+            if np.abs(self.alpha[i]) < 20.0 and self.cl[i] <= 0 and self.cl[i + 1] >= 0:
                 p = -self.cl[i] / (self.cl[i + 1] - self.cl[i])
                 cm0 = self.cm[i] + p * (self.cm[i + 1] - self.cm[i])
                 found_zero_lift = True
@@ -634,7 +645,7 @@ class Polar(object):
         if alpha[i] >= alpha_low_deg and alpha[i] <= alpha_high_deg:
             return
         if alpha[i] > -165 and alpha[i] < 165:
-            if abs(alpha[i]) < 0.01:
+            if np.abs(alpha[i]) < 0.01:
                 cm_new = self.cm0
             else:
                 if alpha[i] > 0:
@@ -670,47 +681,39 @@ class Polar(object):
         return cm_new
 
     def unsteadyParams(self, window_offset=None, nMin=720):
-        """compute unsteady aero parameters used in AeroDyn input file
+        """Unsteady aerodynamic parameters for AeroDyn input files.
 
-                TODO Questions to solve:
-                  - Is alpha 0 defined at zero lift or zero Cn?
-                  - Are Cn1 and Cn2 the stall points of Cn or the regions where Cn deviates from the linear region?
-                  - Is Cd0 Cdmin?
-                  - Should Cd0 be used in cn?
-                  - Should the TSE points be used?
-                  - If so, should we use the linear points or the points on the cn-curve
-                  - Should we prescribe alpha0cn when determining the slope?
-                NOTE:
-                  alpha0Cl and alpha0Cn are usually within 0.005 deg of each other, less thatn 0.3% difference, with alpha0Cn > alpha0Cl. The difference increase thought towards the root of the blade
+        Parameters
+        ----------
+        window_offset : array_like of 2 values
+            the linear region is looked for between these offsets from the angle of zero normal force;
+            by default -5 and 10 deg.  Same unit as alpha.
+        nMin : int
+            interpolate polars with fewer points than this
 
-                  Using the f=0.7 points doesnot change much for the lower point
-                            but it has quite an impact on the upper point
-        %
+        Returns
+        -------
+        alpha0 : float
+            angle of attack at zero lift.  All angles are in degrees.
+        alpha1, alpha2 : float
+            angles of attack above and below alpha0 where the separation function is 0.7, which is about stall
+        cnSlope : float
+            slope of the normal force coefficient (1/rad)
+        Cn1, Cn2 : float
+            critical normal force coefficients of leading edge separation at positive and negative angles of attack
+        Cd0, Cm0 : float
+            drag and moment coefficients at zero lift
 
-                Parameters
-                ----------
-                window_dalpha0: the linear region will be looked for in the region alpha+window_offset
-
-                Returns
-                -------
-                alpha0   : lift or 0 cn (TODO TODO) angle of attack (deg)
-                alpha1   : angle of attack at f=0.7 (approximately the stall angle) for AOA>alpha0 (deg)
-                alpha2   : angle of attack at f=0.7 (approximately the stall angle) for AOA<alpha0 (deg)
-                cnSlope  : slope of 2D normal force coefficient curve (1/rad)
-                Cn1      : Critical value of C0n at leading edge separation. It should be extracted from airfoil data at a given Mach and Reynolds number. It can be calculated from the static value of Cn at either the break in the pitching moment or the loss of chord force at the onset of stall. It is close to the condition of maximum lift of the airfoil at low Mach numbers.
-                Cn2      : As Cn1 for negative AOAs.
-                Cd0      : Drag coefficient at zero lift TODO
-                Cm0      : Moment coefficient at zero lift TODO
-
-
+        Notes
+        -----
+        The angles of zero lift and of zero normal force are usually within 0.005 deg of each other, more at the root of a blade.
         """
         if window_offset is None:
-            dwin = np.array([-5, 10])
-            if self._radians:
-                dwin = np.radians(dwin)
-        cl = self.cl
+            dwin = np.radians([-5, 10]) if self._radians else np.array([-5, 10])
+        else:
+            dwin = np.asarray(window_offset)
+        cl = np.where(np.abs(self.cl) < 1e-10, 0.0, self.cl)
         cd = self.cd
-        cl[np.abs(cl)<1e-10]=0
         alpha = self.alpha
 
         if len(alpha)<nMin:
@@ -793,8 +796,8 @@ class Polar(object):
             a_f07_Low = xInter[0]
         else:
             logger.debug('[WARN] Polar: Cn unsteady, cn_f does not intersect cn 3 times. Intersections:{}.'.format(xInter))
-            a_f07_Upp =  abs(xInter[0]) 
-            a_f07_Low = -abs(xInter[0])
+            a_f07_Upp =  np.abs(xInter[0])
+            a_f07_Low = -np.abs(xInter[0])
 
         # --- DEBUG plot
         #         import matplotlib.pyplot as plt
@@ -915,7 +918,7 @@ class Polar(object):
         cnStallLower = m*(alphaL-alpha0)
 
         # find min cd
-        minIdx = cd.argmin()
+        minIdx = np.argmin(cd)
 
         # return: control setting, stall angle, alpha for 0 cn, cn slope,
         #         cn at stall+, cn at stall-, alpha for min CD, min(CD)
@@ -1028,10 +1031,9 @@ class Polar(object):
 
 
     def cl_linear_slope(self, window=None, method="optim", radians=False):
-        """Find slope of linear region
-        Outputs: a 2-tuplet of:
-           slope (in inverse units of alpha, or in radians-1 if radians=True)
-           alpha_0 in the same unit as alpha, or in radians if radians=True
+        """Slope of the linear region and angle of attack at zero lift.
+
+        Units are those of alpha, or radians if radians=True.
         """
         return cl_linear_slope(self.alpha, self.cl, window=window, method=method, inputInRadians=self._radians, radians=radians)
 
@@ -1083,58 +1085,6 @@ class Polar(object):
         fs_dyn = fs + (fs_prev - fs) * np.exp(-dt / tau)
         Cl = fs_dyn * Clinv + (1 - fs_dyn) * Clfs
         return Cl, fs_dyn
-
-    # def toAeroDyn(self, filenameOut=None, templateFile=None, Re=1.0, comment=None, unsteadyParams=True):
-    #     from openfast_toolbox.io.fast_input_file import ADPolarFile
-    #     cleanComments=comment is not None
-    #     # Read a template file for AeroDyn polars
-    #     if templateFile is None:
-    #         MyDir=os.path.dirname(__file__)
-    #         templateFile = os.path.join(MyDir,'../../data/NREL5MW/5MW_Baseline/Airfoils/Cylinder1.dat')
-    #         cleanComments=True
-    #     if isinstance(templateFile, ADPolarFile):
-    #         ADpol = templateFile
-    #     else:
-    #         ADpol = ADPolarFile(templateFile)
-
-
-
-    #     # --- Updating the AD polar file 
-    #     ADpol['Re'] = Re # TODO UNKNOWN
-
-    #     # Compute unsteady parameters
-    #     if unsteadyParams:
-    #         (alpha0,alpha1,alpha2,cnSlope,cn1,cn2,cd0,cm0)=self.unsteadyParams()
-
-    #         # Setting unsteady parameters
-    #         if np.isnan(alpha0):
-    #             ADpol['alpha0'] = 0
-    #         else:
-    #             ADpol['alpha0'] = np.around(alpha0, 4)
-    #         ADpol['alpha1']    = np.around(alpha1, 4) # TODO approximate
-    #         ADpol['alpha2']    = np.around(alpha2, 4) # TODO approximate
-    #         ADpol['C_nalpha']  = np.around(cnSlope ,4)
-    #         ADpol['Cn1']       = np.around(cn1, 4)    # TODO verify
-    #         ADpol['Cn2']       = np.around(cn2, 4)
-    #         ADpol['Cd0']       = np.around(cd0, 4)
-    #         ADpol['Cm0']       = np.around(cm0, 4)
-
-    #     # Setting polar 
-    #     PolarTable = np.column_stack((self.alpha, self.cl, self.cd, self.cm))
-    #     ADpol['NumAlf'] = self.cl.shape[0]
-    #     ADpol['AFCoeff'] = np.around(PolarTable, 5)
-
-    #     # --- Comment
-    #     if cleanComments:
-    #         ADpol.comment='' # remove comment from template
-    #     if comment is not None:
-    #         ADpol.comment=comment
-
-    #     if filenameOut is not None:
-    #         ADpol.write(filenameOut)
-    #     return ADpol
-
-
 
 
 def blend(pol1, pol2, weight):
@@ -1195,7 +1145,7 @@ def blend(pol1, pol2, weight):
         Re = np.nan
 
     if bReturnObject:
-        return type(pol1)(Re=Re, alpha=M[:, 0], cl=M[:, 1], cd=M[:, 2], cm=M[:, 3])
+        return type(pol1)(Re=Re, alpha=M[:, 0], cl=M[:, 1], cd=M[:, 2], cm=M[:, 3], radians=getattr(pol1, '_radians', None))
     else:
         return M
 
@@ -1278,7 +1228,7 @@ def _find_alpha0(alpha, coeff, window, direction='up', value_if_constant = np.na
     The angle alpha0 is found by looking at a zero up crossing in this window, and interpolation is used to find the exact location.
     """
     # Constant case or only one value
-    if np.all(abs((coeff - coeff[0])<1e-8)) or len(coeff) == 1:
+    if np.all(np.abs(coeff - coeff[0]) < 1e-8) or len(coeff) == 1:
         if coeff[0] == 0:
             return 0
         else:
@@ -1293,16 +1243,16 @@ def _find_alpha0(alpha, coeff, window, direction='up', value_if_constant = np.na
     alpha_zc, i_zc, s_zc = _zero_crossings(x=alpha, y=coeff, direction=direction)
 
     if type(alpha_zc) == type(np.array([])) and alpha_zc.size == 1:
-        alpha0 = float(alpha_zc[0])
-        
+        alpha0 = np.scalar(alpha_zc[0])
+
     elif len(alpha_zc) == 1:
-        alpha0 = float(alpha_zc)
-    
+        alpha0 = np.scalar(alpha_zc)
+
     elif len(alpha_zc) > 1:
         logger.debug('WARN: Cannot find alpha0, {} zero crossings of Coeff in the range of alpha values: [{} {}] '.format(len(alpha_zc),window[0],window[1]))
         logger.debug('>>> Using second zero')
         alpha_zc=alpha_zc[1:]
-        alpha0 = float(alpha_zc[0])
+        alpha0 = np.scalar(alpha_zc[0])
         #raise Exception('Cannot find alpha0, {} zero crossings of Coeff in the range of alpha values: [{} {}] '.format(len(alpha_zc),window[0],window[1]))
     elif len(alpha_zc) == 0:
         alpha0 = 0.
@@ -1368,7 +1318,7 @@ def _find_max_points(alpha, coeff, alpha0, method="inflections"):
 
 
 # --------------------------------------------------------------------------------}
-# --- Low-level functions 
+# --- Low-level functions
 # --------------------------------------------------------------------------------{
 def fn_fullsep(alpha, dclda, alpha0, alpha_sl_neg, alpha_sl_pos, valpha, vCl):
     """ Function that is zero when f=0 from the Kirchhoff theory """
@@ -1423,8 +1373,8 @@ def polar_params(alpha, cl, cd, cm):
        Cd0          = np.interp(alpha0, alpha, cd)
        Cm0          = np.interp(alpha0, alpha, cm)
        dclda        = 0.
-       alpha_fs_u   = pi
-       alpha_fs_l   = -pi
+       alpha_fs_u   = np.pi
+       alpha_fs_l   = -np.pi
        alpha_sl_neg = 0.
        alpha_sl_pos = 0.
     else:
@@ -1538,7 +1488,7 @@ def polar_params(alpha, cl, cd, cm):
 
 
 def cl_linear_slope(alpha, cl, window=None, method="max", nInterp=721, inputInRadians=False, radians=False):
-    """ 
+    """
     Find slope of linear region
     Outputs: a 2-tuplet of:
        slope (in inverse units of alpha, or in radians-1 if radians=True)
@@ -1550,7 +1500,7 @@ def cl_linear_slope(alpha, cl, window=None, method="max", nInterp=721, inputInRa
       - Cl   : lift coefficient
       - window: [alpha_min, alpha_max]: region when linear slope is sought
       - method: 'max', 'optim', 'leastsquare', 'leastsquare_constraint'
-      
+
     OUTPUTS:
       - Cl_alpha, alpha0: lift slope (1/rad) and angle of attack (rad) of zero lift
     """
@@ -1616,7 +1566,7 @@ def cl_linear_slope(alpha, cl, window=None, method="max", nInterp=721, inputInRa
         # Looking at slope around alpha 0 to see if we are too far off
         slope_FD, off_FD = _find_slope(alpha, cl, xi=alpha0, window=window, method="finitediff_1c")
         if slope_FD != 0.:
-            if abs(slope - slope_FD) / slope_FD * 100 > 50:
+            if np.abs(slope - slope_FD) / slope_FD * 100 > 50:
                 #raise Exception('Warning: More than 20% error between estimated slope ({:.4f}) and the slope around alpha0 ({:.4f}). The window for the slope search ([{} {}]) is likely wrong.'.format(slope,slope_FD,window[0],window[-1]))
                 logger.debug('[WARN] More than 20% error between estimated slope ({:.4f}) and the slope around alpha0 ({:.4f}). The window for the slope search ([{} {}]) is likely wrong.'.format(slope,slope_FD,window[0],window[-1]))
     #         print('slope ',slope,' Alpha range: {:.3f} {:.3f} - nLin {}  nMin {}  nMax {}'.format(alpha[iStart],alpha[iEnd],len(alpha[iStart:iEnd+1]),nMin,len(alpha)))
@@ -2014,3 +1964,461 @@ def smooth_heaviside(x, k=1, rng=(-np.inf, np.inf), method="exp"):
 
 if __name__ == "__main__":
     pass
+
+
+# --------------------------------------------------------------------------------
+# --- Several Reynolds numbers
+# --------------------------------------------------------------------------------
+class PolarSet(object):
+    """Polars of one airfoil at different Reynolds numbers, sorted by Reynolds number."""
+
+    def __init__(self, polars):
+        self.polars = sorted(polars, key=lambda p: p.Re)
+        if not self.polars:
+            raise ValueError("at least one polar is needed")
+
+    def __len__(self):
+        return len(self.polars)
+
+    def __iter__(self):
+        return iter(self.polars)
+
+    def __getitem__(self, i):
+        return self.polars[i]
+
+    @classmethod
+    def from_aerodyn(cls, filename):
+        """All tables of an AeroDyn 13 or AeroDyn 15 airfoil file."""
+        tables = _aerodyn_tables(_lines(filename))
+        if not tables:
+            raise ValueError("{} is not an AeroDyn airfoil file".format(filename))
+        return cls([Polar(Re=Re, radians=False, **_standard(columns, data)) for Re, columns, data in tables])
+
+    def _each(self, method, *args, **kwargs):
+        return type(self)([getattr(p, method)(*args, **kwargs) for p in self.polars])
+
+    def correction3D(self, *args, **kwargs):
+        """`Polar.correction3D` for every polar."""
+        return self._each("correction3D", *args, **kwargs)
+
+    def extrapolate(self, *args, **kwargs):
+        """`Polar.extrapolate` for every polar."""
+        return self._each("extrapolate", *args, **kwargs)
+
+    def at(self, Re):
+        """Polar at one Reynolds number: linear in between, the nearest one outside the range."""
+        all_Re = [p.Re for p in self.polars]
+        if len(all_Re) == 1 or Re <= all_Re[0]:
+            return copy.deepcopy(self.polars[0])
+        if Re >= all_Re[-1]:
+            return copy.deepcopy(self.polars[-1])
+        i = int(np.searchsorted(all_Re, Re))
+        return self.polars[i - 1].blend(self.polars[i], (Re - all_Re[i - 1]) / (all_Re[i] - all_Re[i - 1]))
+
+    def blend(self, other, weight):
+        """Blend with another set at every Reynolds number of either one; weight 0 is this set."""
+        all_Re = np.union1d([p.Re for p in self.polars], [p.Re for p in other.polars])
+        polars = []
+        for Re in all_Re:
+            p = self.at(Re).blend(other.at(Re), weight)
+            p.Re = Re
+            polars.append(p)
+        return type(self)(polars)
+
+    def common_alpha(self, alpha=None):
+        """The same angles of attack for every polar, by default all angles that occur."""
+        if alpha is None:
+            alpha = np.unique(np.concatenate([p.alpha for p in self.polars]))
+        return type(self)([Polar(Re=p.Re, alpha=alpha, cl=p.cl_interp(alpha), cd=p.cd_interp(alpha), cm=p.cm_interp(alpha),
+                                 radians=p._radians) for p in self.polars])
+
+    def grid(self):
+        """alpha, Re, cl, cd, cm with the coefficients as arrays of shape (alpha, Re)."""
+        same = self.common_alpha().polars
+        return (same[0].alpha, np.array([p.Re for p in same]), np.column_stack([p.cl for p in same]),
+                np.column_stack([p.cd for p in same]), np.column_stack([p.cm for p in same]))
+
+    def write_aerodyn(self, filename):
+        """Write an AeroDyn 13 airfoil file."""
+        names = ("Control setting", "Stall angle (deg)", "Angle of attack for zero Cn for linear Cn curve (deg)",
+                 "Cn slope for zero lift for linear Cn curve (1/rad)",
+                 "Cn at stall value for positive angle of attack for linear Cn curve",
+                 "Cn at stall value for negative angle of attack for linear Cn curve",
+                 "Angle of attack for minimum CD (deg)", "Minimum CD value")
+        with open(filename, "w") as f:
+            f.write("AeroDyn airfoil file. Compatible with AeroDyn v13.0.\nGenerated by CCBlade\n\n")
+            f.write("{:<10d}\t{}\n".format(len(self), "Number of airfoil tables in this file"))
+            for p in self.common_alpha()._each("to_degrees"):
+                f.write("{:<10g}\t{}\n".format(p.Re / 1e6, "Reynolds number in millions."))
+                for value, name in zip(p.unsteadyparam(), names):
+                    f.write("{:<10f}\t{}\n".format(value, name))
+                for row in zip(p.alpha, p.cl, p.cd, p.cm):
+                    f.write("{:<10f}\t{:<10f}\t{:<10f}\t{:<10f}\n".format(*row))
+                f.write("EOT\n")
+
+    def plot(self):
+        """Figures of cl, cd and cm over the angle of attack."""
+        import matplotlib.pyplot as plt
+
+        figures = []
+        for name in ("cl", "cd", "cm"):
+            fig, ax = plt.subplots()
+            for p in self.polars:
+                ax.plot(p.alpha, getattr(p, name), label="Re = {:g} million".format(p.Re / 1e6))
+            ax.set_xlabel("angle of attack ({})".format("rad" if self.polars[0]._radians else "deg"))
+            ax.set_ylabel(name)
+            ax.legend()
+            figures.append(fig)
+        return figures
+
+
+# --------------------------------------------------------------------------------
+# --- Files
+# --------------------------------------------------------------------------------
+_COLUMNS = {"alpha": "alpha", "aoa": "alpha", "cl": "cl", "cd": "cd", "cm": "cm", "fs": "fs", "fst": "fs", "clfs": "cl_fs",
+            "clinv": "cl_inv", "cllin": "cl_inv", "clpot": "cl_inv"}
+
+
+def _lines(filename):
+    with open(filename) as f:
+        return [line.strip() for line in f]
+
+
+def _floats(line):
+    """Numbers in a line, or None if anything else is in it."""
+    try:
+        return [float(s) for s in line.replace(",", " ").split()] or None
+    except ValueError:
+        return None
+
+
+def _standard(columns, data):
+    """Columns by their standard names; columns with other names are left out."""
+    out = {}
+    for name, values in zip(columns, np.atleast_2d(data).T):
+        key = name.strip().lower().split("(")[0].split("[")[0].strip().replace("_", "")
+        if key in _COLUMNS:
+            out.setdefault(_COLUMNS[key], values)
+        else:
+            logger.debug("Polar file: column {} is not used".format(name))
+    if "alpha" not in out:
+        raise ValueError("no angle of attack among the columns {}".format(list(columns)))
+    return out
+
+
+def _aerodyn_tables(lines):
+    """[(Re, column names, data)] of AeroDyn 13 and 15 files; empty for other files."""
+    words = [line.split() for line in lines]
+    tables = []
+    if any(len(w) > 1 and w[1].lower() == "numalf" for w in words):  # AeroDyn 15
+        Re = np.nan
+        for i, w in enumerate(words):
+            if len(w) > 1 and not w[0].startswith("!") and w[1].lower() == "re":
+                Re = float(w[0]) * 1e6
+            if len(w) > 1 and w[1].lower() == "numalf":
+                rows = [_floats(s) for s in lines[i + 1:] if s and not s.startswith("!")][:int(w[0])]
+                if len(rows) < int(w[0]) or any(r is None for r in rows):
+                    raise ValueError("incomplete AeroDyn table")
+                data = np.array(rows)
+                names = ["alpha", "cl", "cd", "cm"] + ["other"] * data.shape[1]
+                tables.append((Re, names[:data.shape[1]], data))
+    elif any("EOT" in w for w in words):  # AeroDyn 13
+        at = 4
+        for _ in range(int(words[3][0])):
+            Re = float(words[at][0]) * 1e6
+            at += 9
+            end = next(i for i in range(at, len(words)) if "EOT" in words[i])
+            tables.append((Re, ["alpha", "cl", "cd", "cm"], np.array([[float(s) for s in w[:4]] for w in words[at:end]])))
+            at = end + 1
+    return tables
+
+
+def read_polar(filename):
+    """Read a polar file.
+
+    The format is found from the content:
+
+    - AeroDyn 13 and 15 airfoil files (the first table; `PolarSet.from_aerodyn` reads all),
+    - CCBlade.jl files: a title, Re, Mach, then alpha, cl, cd,
+    - columns separated by blanks or commas, with or without a line of column names.
+      Without names the order is alpha, cl, cd, cm.  Lines starting with #, ! or % are comments.
+
+    Returns
+    -------
+    data : dict
+        Re, Mach (nan if the file does not have them), alpha as it is in the file, cl, cd, and, if
+        present, cm, fs, cl_fs and cl_inv.
+    """
+    lines = _lines(filename)
+    out = {"Re": np.nan, "Mach": np.nan}
+    tables = _aerodyn_tables(lines)
+    if tables:
+        out["Re"] = tables[0][0]
+        out.update(_standard(*tables[0][1:]))
+        return out
+
+    head = [_floats(s) for s in lines[:4]]
+    if len(head) == 4 and head[0] is None and all(h and len(h) == 1 for h in head[1:3]) and head[3] and len(head[3]) > 2:
+        data = np.array([_floats(s)[:3] for s in lines[3:] if s])
+        out.update(Re=head[1][0], Mach=head[2][0], **_standard(["alpha", "cl", "cd"], data))
+        return out
+
+    names, rows = None, []
+    for line in lines:
+        numbers = _floats(line) if line else None
+        if numbers:
+            rows.append(numbers)
+        elif line and not rows:
+            text = line.lstrip("#!% ")
+            names = [s for s in (text.split(",") if "," in text else text.split())]
+        elif line and line[0] not in "#!%":
+            raise ValueError("{}: cannot read the line {!r}".format(filename, line))
+    if not rows or len(set(map(len, rows))) != 1:
+        raise ValueError("{} is not a polar file in a known format".format(filename))
+    data = np.array(rows)
+    if names is None or len(names) != data.shape[1]:
+        names = ["alpha", "cl", "cd", "cm"][:data.shape[1]]
+    elif "alpha" not in [_COLUMNS.get(s.strip().lower().split("(")[0].split("[")[0].strip()) for s in names]:
+        names = ["alpha", "cl", "cd", "cm"][:data.shape[1]]
+    out.update(_standard(names, data))
+    return out
+
+
+def write_ccblade_jl(filename, polar, Mach=0.0, info="CCBlade airfoil", radians=True):
+    """Write one polar in the format of CCBlade.jl."""
+    alpha = polar.alpha if polar._radians == radians else (np.radians if radians else np.degrees)(polar.alpha)
+    with open(filename, "w") as f:
+        f.write("{}\n{!r}\n{!r}\n".format(info, float(0.0 if polar.Re is None or np.isnan(polar.Re) else polar.Re), float(Mach)))
+        for row in zip(alpha, polar.cl, polar.cd):
+            f.write("\t".join(repr(float(v)) for v in row) + "\n")
+
+
+# --------------------------------------------------------------------------------
+# --- Extrapolation of CCBlade.jl
+# --------------------------------------------------------------------------------
+def viterna(alpha, cl, cd, chord_75, nalpha=50, cdmin=1e-4):
+    """Extrapolate cl and cd to -180..180 deg with Viterna's method as in CCBlade.jl.
+
+    Unlike `Polar.extrapolate` it starts from the points of highest and lowest lift instead of the ends of the data.
+
+    Parameters
+    ----------
+    alpha : array_like (rad)
+    cl, cd : array_like
+    chord_75 : float
+        chord over tip radius at 75% of the tip radius, for the largest drag coefficient
+    nalpha : int
+        number of points on each side
+    cdmin : float
+        lower limit for the drag coefficient
+
+    Returns
+    -------
+    alpha (rad), cl, cd : ndarray
+    """
+    alpha, cl, cd = (np.asarray(x, dtype=float) for x in (alpha, cl, cd))
+    cdmax = max(np.max(cd), 1.11 + 0.018 / chord_75)
+    top = int(np.argmax(cl))
+    if top == 0:
+        raise ValueError("lift must rise over the angle of attack")
+    low = int(np.argmin(cl[:top]))
+
+    def side(a, i, end):
+        """Curves through point i for the angles a up to end = pi or -pi; mirrored, with less lift, beyond 90 deg."""
+        a0, sa, ca = alpha[i], np.sin(alpha[i]), np.cos(alpha[i])
+        A = (cl[i] - cdmax * sa * ca) * sa / ca**2
+        B = (cd[i] - cdmax * sa**2) / ca
+        mirror = np.where(np.abs(a) >= np.pi / 2, -1.0, 1.0)
+        s = np.where(a == end, 1.0, np.sin(a))
+        lift = cdmax / 2 * np.sin(2 * a) + mirror * A * np.cos(a)**2 / s
+        lift = np.where(mirror < 0, 0.7 * lift, lift)
+        near = np.abs(a - end) <= a0 * np.sign(end)  # straight line to zero lift at 180 deg
+        lift[near] = (a[near] - end) / a0 * cl[i] * 0.7
+        lift[a == end] = 0.0
+        return lift, cdmax * np.sin(a)**2 + mirror * B * np.cos(a)
+
+    high = np.linspace(alpha[-1], np.pi, nalpha + 1)[1:]
+    below = np.linspace(-np.pi, alpha[0], nalpha + 1)[:-1]
+    clp, cdp = side(high, top, np.pi)
+    cln, cdn = side(below, low, -np.pi)
+    return (np.concatenate((below, alpha, high)), np.concatenate((cln, cl, clp)),
+            np.maximum(np.concatenate((cdn, cd, cdp)), cdmin))
+
+
+# --------------------------------------------------------------------------------
+# --- OpenFAST and XFOIL
+# --------------------------------------------------------------------------------
+def unsteady_coefficients(alpha, cl, cd, cm):
+    """Unsteady airfoil coefficients of AeroDyn 15 from static curves over alpha (deg).
+
+    Returns a dictionary with the names of the AeroDyn 15 airfoil file.  `Polar.unsteadyParams`
+    finds the same main values by a different method.
+    """
+    unsteady = {}
+
+    alpha_rad = np.deg2rad(alpha)
+    cn = cl * np.cos(alpha_rad) + cd * np.sin(alpha_rad)
+
+    # alpha0, Cd0, Cm0
+    aoa_l = [-30.0]
+    aoa_h = [30.0]
+    idx_low = np.argmin(np.abs(alpha - aoa_l))
+    idx_high = np.argmin(np.abs(alpha - aoa_h))
+
+    if max(np.abs(np.gradient(cl))) > 0.0:
+        unsteady["alpha0"] = np.interp(0.0, cl[idx_low:idx_high], alpha[idx_low:idx_high])
+        unsteady["Cd0"] = np.interp(0.0, cl[idx_low:idx_high], cd[idx_low:idx_high])
+        unsteady["Cm0"] = np.interp(0.0, cl[idx_low:idx_high], cm[idx_low:idx_high])
+    else:
+        unsteady["alpha0"] = 0.0
+        unsteady["Cd0"] = cd[np.argmin(np.abs(alpha - 0.0))]
+        unsteady["Cm0"] = 0.0
+
+    unsteady["eta_e"] = 1
+    unsteady["T_f0"] = "Default"
+    unsteady["T_V0"] = "Default"
+    unsteady["T_p"] = "Default"
+    unsteady["T_VL"] = "Default"
+    unsteady["b1"] = "Default"
+    unsteady["b2"] = "Default"
+    unsteady["b5"] = "Default"
+    unsteady["A1"] = "Default"
+    unsteady["A2"] = "Default"
+    unsteady["A5"] = "Default"
+    unsteady["S1"] = 0
+    unsteady["S2"] = 0
+    unsteady["S3"] = 0
+    unsteady["S4"] = 0
+
+    def find_breakpoint(x, y, idx_low, idx_high, multi=1.0):
+        lin_fit = np.interp(x[idx_low:idx_high], [x[idx_low], x[idx_high]], [y[idx_low], y[idx_high]])
+        idx_break = 0
+        lin_diff = 0
+        for i, (fit, yi) in enumerate(zip(lin_fit, y[idx_low:idx_high])):
+            if multi == 0:
+                diff_i = np.abs(yi - fit)
+            else:
+                diff_i = multi * (yi - fit)
+            if diff_i > lin_diff:
+                lin_diff = diff_i
+                idx_break = i
+        idx_break += idx_low
+        return idx_break
+
+    # Cn1
+    idx_alpha0 = np.argmin(np.abs(alpha - unsteady["alpha0"]))
+
+    if max(np.abs(np.gradient(cm))) > 1.0e-10:
+        aoa_h = alpha[idx_alpha0] + 35.0
+        idx_high = np.argmin(np.abs(alpha - aoa_h))
+
+        cm_temp = cm[idx_low:idx_high]
+        idx_cm_min = [
+            i
+            for i, local_min in enumerate(
+                np.r_[True, cm_temp[1:] < cm_temp[:-1]] & np.r_[cm_temp[:-1] < cm_temp[1:], True]
+            )
+            if local_min
+        ] + idx_low
+        idx_high = idx_cm_min[-1]
+
+        idx_Cn1 = find_breakpoint(alpha, cm, idx_alpha0, idx_high)
+        unsteady["Cn1"] = cn[idx_Cn1]
+    else:
+        idx_Cn1 = np.argmin(np.abs(alpha - 0.0))
+        unsteady["Cn1"] = 0.0
+
+    # Cn2
+    if max(np.abs(np.gradient(cm))) > 1.0e-10:
+        aoa_l = np.mean([alpha[idx_alpha0], alpha[idx_Cn1]]) - 30.0
+        idx_low = np.argmin(np.abs(alpha - aoa_l))
+
+        cm_temp = cm[idx_low:idx_high]
+        idx_cm_min = [
+            i
+            for i, local_min in enumerate(
+                np.r_[True, cm_temp[1:] < cm_temp[:-1]] & np.r_[cm_temp[:-1] < cm_temp[1:], True]
+            )
+            if local_min
+        ] + idx_low
+        idx_high = idx_cm_min[-1]
+
+        idx_Cn2 = find_breakpoint(alpha, cm, idx_low, idx_alpha0, multi=0.0)
+        unsteady["Cn2"] = cn[idx_Cn2]
+    else:
+        idx_Cn2 = np.argmin(np.abs(alpha - 0.0))
+        unsteady["Cn2"] = 0.0
+
+    # C_nalpha
+    if max(np.abs(np.gradient(cm))) > 1.0e-10:
+        if idx_alpha0 < idx_Cn1:
+            unsteady["C_nalpha"] = max(np.gradient(cn[idx_alpha0:idx_Cn1], alpha_rad[idx_alpha0:idx_Cn1]))
+        else:
+            unsteady['C_nalpha'] = np.gradient(cn, alpha_rad)[idx_alpha0]
+
+    else:
+        unsteady["C_nalpha"] = 0.0
+
+    # alpha1, alpha2
+    # finding the break point in drag as a proxy for Trailing Edge separation, f=0.7
+    # 3d stall corrections cause erroneous f calculations
+    if max(np.abs(np.gradient(cm))) > 1.0e-10:
+        aoa_l = [0.0]
+        idx_low = np.argmin(np.abs(alpha - aoa_l))
+        idx_alpha1 = find_breakpoint(alpha, cd, idx_low, idx_Cn1, multi=-1.0)
+        unsteady["alpha1"] = alpha[idx_alpha1]
+    else:
+        idx_alpha1 = np.argmin(np.abs(alpha - 0.0))
+        unsteady["alpha1"] = 0.0
+    unsteady["alpha2"] = -1.0 * unsteady["alpha1"]
+
+    unsteady["St_sh"] = "Default"
+    unsteady["k0"] = 0
+    unsteady["k1"] = 0
+    unsteady["k2"] = 0
+    unsteady["k3"] = 0
+    unsteady["k1_hat"] = 0
+    unsteady["x_cp_bar"] = "Default"
+    unsteady["UACutout"] = "Default"
+    unsteady["filtCutOff"] = "Default"
+
+    unsteady["Alpha"] = alpha
+    unsteady["Cl"] = cl
+    unsteady["Cd"] = cd
+    unsteady["Cm"] = cm
+    return unsteady
+
+
+def xfoil_flap(x, y, xfoil_path, delta_flap=12.0, xc_hinge=0.8, yt_hinge=0.5, num_nodes=250, name="airfoil"):
+    """Coordinates of an airfoil with a deflected flap, made by XFOIL.
+
+    Parameters
+    ----------
+    x, y : array_like
+        airfoil coordinates in XFOIL order
+    xfoil_path : str
+        XFOIL program
+    delta_flap : float (deg)
+        flap deflection, positive down
+    xc_hinge, yt_hinge : float
+        hinge position as fractions of chord and of local thickness
+    num_nodes : int
+        number of points of the new airfoil
+
+    Returns
+    -------
+    x, y : ndarray
+    """
+    script = "\n".join([
+        "PLOP", "G", "", "LOAD", "in.dat", name, "GDES", "FLAP", str(xc_hinge), "999", str(yt_hinge), str(delta_flap),
+        "NAME", "{}_{}".format(name, delta_flap), "EXEC", "", "PPAR", "N", str(int(num_nodes)), "T", "0.5", "", "",
+        "PSAV", "out.dat", "", "QUIT", ""])
+    with tempfile.TemporaryDirectory() as folder:
+        np.savetxt(os.path.join(folder, "in.dat"), np.column_stack((x, y)), fmt="%f")
+        subprocess.run([os.path.abspath(xfoil_path) if os.path.exists(xfoil_path) else xfoil_path], input=script, text=True,
+                       cwd=folder, stdout=subprocess.DEVNULL, check=False)
+        result = os.path.join(folder, "out.dat")
+        if not os.path.exists(result):
+            raise RuntimeError("XFOIL did not write the airfoil with the flap")
+        new = np.loadtxt(result)
+    return new[:, 0], new[:, 1]

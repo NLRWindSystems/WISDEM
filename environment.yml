@@ -4,18 +4,20 @@ channels:
 
 dependencies:
 # NOTE: uncomment the OS-dependent lines below as needed
-  # - gfortran  # [win]
-  # - gcc       # [win]
-  # - gfortran  # [osx]  # only if not installed via homebrew or macports
+  # - cxx-compiler  # [unix] # only if the system has no C++ compiler; on Windows, install the Visual Studio Build Tools
   - petsc4py  # [unix]
   - mpi4py  # [unix] # only needed if local system has mpi built and is used
   - coveralls
-  - cython
   - jsonmerge
   - jsonschema
   - matplotlib
   - moorpy==1.2.1
   - nlopt
+  - nanobind>=2.4
+  - meson>=1.3
+  - ninja
+  - setuptools
+  - wheel
   - numpy
   - openmdao>=3.45.1
   - openpyxl

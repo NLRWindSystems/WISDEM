@@ -1,0 +1,6 @@
+include meson.build meson_options.txt
+recursive-include wisdem meson.build
+recursive-include wisdem/ccblade/src *
+recursive-include wisdem/gradframe/src *
+prune meson_build
+global-exclude *.so *.pyd *.dylib *.dll *.py[cod]

@@ -22,10 +22,6 @@ jobs:
         with:
           platforms: all
         
-      - name: Setup GNU Fortran
-        if: false == contains( matrix.os, 'windows')
-        uses: fortran-lang/setup-fortran@v1
-
       - name: Install compiler
         if: false == contains( matrix.os, 'windows')
         id: install_cc
@@ -33,15 +29,6 @@ jobs:
         with:
           compiler: clang
           
-      - name: Install mingw-w64 on Windows
-        if: contains( matrix.os, 'windows')
-        uses: msys2/setup-msys2@v2
-        with:
-          path-type: inherit
-          install: |
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-gcc-fortran
-            
       - name: Checkout
         uses: actions/checkout@v7
 
