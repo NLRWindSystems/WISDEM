@@ -248,6 +248,41 @@ class FrameTestEXA(unittest.TestCase):
         npt.assert_array_less(0.99, share[6:].max(axis=1))
 
 
+class TestFoundation(unittest.TestCase):
+    """Beam on springs along its length."""
+
+    def deflection(self, n, k, L=40.0, EI=4e7, W=1e4):
+        """Displacements of the end with a force W in the x-direction."""
+        x, el, one = np.linspace(0.0, L, n + 1), np.arange(1, n + 1), np.ones(n)
+        nodes = pyframe3dd.NodeData(np.arange(1, n + 2), 0 * x, 0 * x, x, 0 * x)
+        support = pyframe3dd.ReactionData(np.array([1]), *np.array([0, 0, 1e30, 0, 0, 1e30])[:, np.newaxis], 1e30)
+        elements = pyframe3dd.ElementData(el, el, el + 1, one, one, one, one, EI * one, EI * one, one, one, 0 * one, one)
+        frame = pyframe3dd.Frame(nodes, support, elements, pyframe3dd.Options(False, False, -1.0))
+        frame.changeFoundation(el, *k)
+        load = pyframe3dd.StaticLoadCase(0.0, 0.0, 0.0)
+        zero = np.zeros(1)
+        load.changePointLoads(np.array([n + 1]), np.array([W]), zero, zero, zero, zero, zero)
+        frame.addLoadCase(load)
+        d = frame.run()[0]
+        return d.dx[0, -1], d.dyrot[0, -1]
+
+    def testUniform(self):
+        """Long beam: Hetenyi, Beams on Elastic Foundation."""
+        k, EI, W, n = 2e6, 4e7, 1e4, 60
+        b = (k / (4 * EI)) ** 0.25
+        for springs in (np.full(n, k), np.full((n, 2), k)):
+            u, slope = self.deflection(n, (springs, springs, 0 * springs))
+            npt.assert_allclose([u, slope], [2 * W * b / k, 2 * W * b**2 / k], rtol=2e-3)
+
+    def testLinear(self):
+        """Few elements with linear stiffness against many with constant stiffness."""
+        ends = lambda n: np.linspace(4e6, 0.0, n + 1)
+        fine = ends(600)
+        fine = 0.5 * (fine[:-1] + fine[1:])
+        coarse = np.c_[ends(10)[:-1], ends(10)[1:]]
+        npt.assert_allclose(self.deflection(10, (coarse, coarse, 0 * coarse)), self.deflection(600, (fine, fine, 0 * fine)), rtol=5e-3)
+
+
 class TestModeShapes(unittest.TestCase):
     """Uniform vertical beam of unit length and stiffness, slightly stiffer in the x-direction."""
 

@@ -53,21 +53,9 @@ and the corresponding maximum acceleration is
 Soil
 ====
 
-The soil is assumed to not contribute any inertial or applied forces and only affects the stiffness of the foundation.
-The user may specify directions which are considered rigid.
-For the other directions, effective spring constants are estimated based on the soil properties (:class:`TowerSoil`).
-A simple textbook model is used in this implementation [1]_.
-The model allows for computation of an effective spring constant for all six degrees of freedom, each computed as a function of the shear modulus and Poisson's ratio of the soil.
+The soil around the embedded pile of a monopile is a bed of linear springs along the pile, with single springs for its vertical and torsional stiffness (:class:`MonopileSoil`).
+The soil adds stiffness only: it has no mass, no damping and no loads of its own.
+The stiffness comes from the shear modulus and the Poisson's ratio of the soil, and may be constant or grow with depth.
+See :ref:`monopile_soil` for the equations, their basis and their limits.
 
-For example:
-
-.. math:: k_z = \frac{4 G r}{1- \nu} \left( 1 + 0.6(1-\nu)\frac{h}{r}  \right)
-
-where h is the depth of the foundation below the soil.
-
-
-.. class:: SoilBase
-.. class:: TowerSoil
-
-
-.. [1] Suresh C Arya, Michael O’Neil, and George Pincus. Design of Structures and Foundations for Vibrating Machines. BPR cumulative. Gulf Publishing Co, June 1979.
+.. class:: MonopileSoil

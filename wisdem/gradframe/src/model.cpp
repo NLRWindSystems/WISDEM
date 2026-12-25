@@ -30,7 +30,7 @@ Model::Model(const ModelDef& def) : d_(def) {
   o_.off = d_.use_offsets ? add("end_offset", 6 * nE) : kUnused;
   o_.rad = d_.use_offsets ? add("end_radius", 2 * nE) : kUnused;
   o_.sec = add("section", section_size(d_.section) * nE);
-  o_.ks = d_.use_foundation ? add("foundation", 6 * nE) : kUnused;
+  o_.ks = d_.use_foundation ? add("foundation", (d_.linear_foundation ? 12 : 6) * nE) : kUnused;
   o_.ma = d_.use_added_mass ? add("added_mass", 3 * nE) : kUnused;
   o_.pm = add("point_mass", kMassParams * int(d_.mass_node.size()));
   o_.em = add("element_mass", kElemMassParams * int(d_.elem_mass.size()));
@@ -83,7 +83,7 @@ ElemFlags Model::flags(int e, int lc) const {
   f.section = d_.section; f.shear = d_.shear; f.lumped = d_.lumped;
   f.load_stiffness = d_.load_stiffness; f.wagner = d_.wagner;
   f.geometric = c.geometric; f.rotating = c.rotating;
-  f.has_ks = d_.use_foundation; f.has_ma = d_.use_added_mass;
+  f.has_ks = d_.use_foundation; f.linear_ks = d_.linear_foundation; f.has_ma = d_.use_added_mass;
   f.ref = d_.ref[e];
   for (int i : dist_of_[lc * nE + e]) f.dist_global.push_back(c.dist_global[i]);
   for (int i : point_of_[lc * nE + e]) f.point_global.push_back(c.point_global[i]);
@@ -106,7 +106,12 @@ IVec Model::elem_index(int e, int lc) const {
   push(v, o_.xyz + 3 * d_.conn[e][1], 3, kUnused);
   push(v, o_.roll + e, 1, kUnused);
   push(v, o_.sec + ns * e, ns, kUnused);
-  push(v, o_.ks == kUnused ? kUnused : o_.ks + 6 * e, 6, kUnused);
+  if (d_.linear_foundation) {
+    push(v, o_.ks == kUnused ? kUnused : o_.ks + 12 * e, 12, kUnused);
+  } else {
+    push(v, o_.ks == kUnused ? kUnused : o_.ks + 6 * e, 6, kUnused);
+    push(v, kUnused, 6, kUnused);
+  }
   push(v, o_.ma == kUnused ? kUnused : o_.ma + 3 * e, 3, kUnused);
   push(v, o.g, 3, kUnused); push(v, o.om, 3, kUnused); push(v, o.org, 3, kUnused);
   push(v, o.e0 + 6 * e, 6, kUnused);

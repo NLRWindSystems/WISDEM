@@ -114,6 +114,8 @@ class Frame(object):
         d = self._xyz()[self.eN2 - 1] - self._xyz()[self.eN1 - 1]
         self.eL = np.sqrt(np.sum(d * d, axis=1))
 
+        self.foundation = None  # stiffness of springs along the elements
+
         self.nM = 0  # number of modes
         self.Mmethod, self.lump, self.tol, self.shift = 1, 0, 1e-9, 0.0
         self.loadCases = []
@@ -167,6 +169,17 @@ class Frame(object):
         self.cx, self.cy, self.cz = _num(cx), _num(cy), _num(cz)
         self.cxx, self.cyy, self.czz = _num(cxx), _num(cyy), _num(czz)
 
+    def changeFoundation(self, element, kx, ky, kz):
+        """Springs along elements against displacements in the global directions (N/m per m of element).
+
+        The stiffness has one value per element, or a row with the values at its first and second node and is linear in
+        between.  These springs are not in Frame3DD, and are not in the files of write().
+        """
+        k = np.stack(np.broadcast_arrays(*(np.atleast_1d(v) for v in (kx, ky, kz))), axis=-1)
+        k = np.stack((k, k), axis=1) if k.ndim == 2 else k
+        self.foundation = np.zeros((len(self.eelement), 2, 3), dtype=k.dtype)
+        self.foundation[_int(element) - 1] = k
+
     def enableDynamics(self, nM, Mmethod, lump, tol, shift):
         """Find nM modes.  Mmethod, tol and shift were for the solver of Frame3DD and are only used by write()."""
         self.nM, self.Mmethod, self.lump, self.tol, self.shift = nM, Mmethod, lump, tol, shift
@@ -205,6 +218,11 @@ class Frame(object):
                 matrices.append(np.concatenate((np.zeros(3), np.diag(soft).ravel(), np.zeros(36))))
         if matrices:
             values["node_matrix"] = np.array(matrices)
+
+        if self.foundation is not None:
+            springs = np.concatenate((self.foundation, np.zeros(self.foundation.shape)), axis=2)  # none against rotation
+            f.foundation = real(springs)
+            values["foundation"] = springs
 
         masses = np.stack(np.broadcast_arrays(self.ENMmass, self.ENMrhox, self.ENMrhoy, self.ENMrhoz,
                                               self.ENMIxx, self.ENMIyy, self.ENMIzz,

@@ -34,6 +34,7 @@ NB_MODULE(_core, m) {
       .def_rw("load_stiffness", &ModelDef::load_stiffness)
       .def_rw("wagner", &ModelDef::wagner)
       .def_rw("use_foundation", &ModelDef::use_foundation)
+      .def_rw("linear_foundation", &ModelDef::linear_foundation)
       .def_rw("use_added_mass", &ModelDef::use_added_mass)
       .def_rw("use_offsets", &ModelDef::use_offsets)
       .def_rw("mass_node", &ModelDef::mass_node)

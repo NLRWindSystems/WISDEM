@@ -29,6 +29,7 @@ struct ModelDef {
   SectionKind section = SectionKind::Isotropic;
   bool shear = true, lumped = false, load_stiffness = true, wagner = true;
   bool use_foundation = false, use_added_mass = false, use_offsets = false;
+  bool linear_foundation = false;  // values at both ends of each element
   IVec mass_node, matrix_node, elem_mass;  // elem_mass: element carrying each inner mass
   std::vector<double> stations;
   std::vector<LoadCaseDef> cases;

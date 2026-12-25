@@ -137,7 +137,7 @@ class Frame:
         self.ref[vert] = np.c_[-np.sign(ex[vert, 2]), np.zeros(vert.sum()), np.zeros(vert.sum())]
         self.section = None
         self.general = False
-        self.foundation = None
+        self.foundation = None  # springs per length in global axes: (elements, 6), or (elements, 2, 6) for values at both ends
         self.added_mass = None
         self._mass, self._matrix, self.cases = [], [], []
         self._platforms, self._elem_mass = [], []
@@ -415,6 +415,7 @@ class Model:
         d.set_ref(np.asfortranarray(f.ref))
         d.set_fixed(f.fixed.ravel().astype(int).tolist())
         d.use_foundation, d.use_added_mass = f.foundation is not None, f.added_mass is not None
+        d.linear_foundation = np.ndim(f.foundation) == 3
         d.use_offsets = f.end_offset is not None
         if d.use_offsets:
             f.beam_ends()  # checks the lengths
@@ -443,7 +444,7 @@ class Model:
         if d.use_offsets:
             val |= {"end_offset": f.end_offset, "end_radius": f.end_radius}
         if d.use_foundation:
-            val["foundation"] = np.broadcast_to(np.asarray(f.foundation, float), (nE, 6))
+            val["foundation"] = np.broadcast_to(np.asarray(f.foundation, float), (nE, 2, 6) if d.linear_foundation else (nE, 6))
         if d.use_added_mass:
             val["added_mass"] = np.broadcast_to(np.asarray(f.added_mass, float), (nE, 3))
         for i, c in enumerate(f.cases):

@@ -195,31 +195,82 @@ class TestLogWindGradients(unittest.TestCase):
 
 
 ### The partials are currently not correct, so skip this test
-# class TestSoilGradients(unittest.TestCase):
-#
-#     def test(self):
-#
-#         d0 = 10.0
-#         depth = 30.0
-#         G = 140e6
-#         nu = 0.4
-#
-#         prob = om.Problem(reports=False)
-#         root = prob.model = om.Group()
-#         root.add_subsystem('p', env.TowerSoil())
-#
-#         prob.setup()
-#
-#         prob['p.G'] = G
-#         prob['p.nu'] = nu
-#         prob['p.d0'] = d0
-#         prob['p.depth'] = depth
-#
-#         prob.run_model()
-#
-#         check = prob.check_partials(out_stream=None, compact_print=True, method='fd')
-#
-#         assert_check_partials(check)
+class TestMonopileSoil(unittest.TestCase):
+    D, L, G, nu = 8.0, 40.0, 5e7, 0.4
+
+    def soil(self, n_elem=3, profile="uniform", factor=2.0, **inputs):
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("soil", env.MonopileSoil(n_elem=n_elem, profile=profile, factor=factor), promotes=["*"])
+        p.setup(force_alloc_complex=True)
+        for k, v in dict(dict(d0=self.D, depth=self.L, G=self.G, nu=self.nu), **inputs).items():
+            p[k] = v
+        p.run_model()
+        return p
+
+    def testValues(self):
+        p, r = self.soil(factor=1.5), 0.5 * self.D
+        npt.assert_allclose(p["k_lateral"], 1.5 * 2 * self.G * (1 + self.nu))
+        npt.assert_allclose(p["k_z"], 4 * self.G * r / (1 - self.nu) * (1 + 0.6 * (1 - self.nu) * self.L / r))
+        npt.assert_allclose(p["k_phi"], 16 * self.G * r**3 / 3)
+
+    def testProfiles(self):
+        """The lines have the mean and first moment of k(z) in each element, whatever their number."""
+        E = 2 * self.G * (1 + self.nu)
+        for profile, n in (("uniform", 0.0), ("parabolic", 0.5), ("linear", 1.0)):
+            for n_elem in (1, 3, 7):
+                k = self.soil(n_elem, profile)["k_lateral"]
+                z = np.linspace(self.L, 0.0, n_elem + 1)
+                for i in range(n_elem):
+                    s = (np.arange(20000) + 0.5) / 20000  # from the lower to the upper end
+                    exact = 2 * E * ((z[i] + (z[i + 1] - z[i]) * s) / self.D) ** n
+                    line = k[i, 0] + (k[i, 1] - k[i, 0]) * s
+                    npt.assert_allclose([line.mean(), (s * line).mean()], [exact.mean(), (s * exact).mean()], rtol=1e-6)
+        npt.assert_allclose(self.soil(3, "linear")["k_lateral"][-1, 1], 0.0, atol=1e-6 * E)
+
+    def testDerivatives(self):
+        for profile in ("uniform", "parabolic", "linear"):
+            p = self.soil(profile=profile)
+            args = (["k_lateral", "k_z", "k_phi"], ["d0", "depth", "G", "nu"])
+            J, h = p.compute_totals(*args), 1e-6
+            for wrt in args[1]:
+                x = p[wrt].copy()
+                up, down = (self.soil(profile=profile, **{wrt: x * (1 + s * h)}) for s in (1, -1))
+                for of in args[0]:
+                    fd = (up[of] - down[of]).ravel() / (2 * h * x)
+                    npt.assert_allclose(J[of, wrt].ravel(), fd, atol=1e-6 * np.max(np.abs(p[of])) / x[0])
+
+    def testPileHead(self):
+        """Compliance of the pile head against the formulas of Shadlou and Bhattacharya for flexible piles.
+
+        S. Shadlou and S. Bhattacharya, Dynamic stiffness of monopiles supporting offshore wind turbine generators,
+        Soil Dynamics and Earthquake Engineering 88, 2016.  The factor of 2 was chosen for them.  Bending only.
+        """
+        coefficients = {
+            "uniform": ((2.9, 0.186), (1.2, 0.5), (1.5, 0.73)),
+            "parabolic": ((2.03, 0.27), (1.17, 0.52), (1.42, 0.76)),
+            "linear": ((1.58, 0.34), (1.07, 0.567), (1.38, 0.78)),
+        }
+        n, arm, E = 40, 80.0, 2e11
+        I = np.pi / 64 * (self.D**4 - (self.D - 0.16) ** 4)
+        soil_E = 2 * self.G * (1 + self.nu)
+        for profile, c in coefficients.items():
+            k = self.soil(n, profile, depth=60.0)["k_lateral"].mean(axis=1)
+            w = 60.0 / n
+            K = np.zeros((2 * n + 2, 2 * n + 2))
+            for i in range(n):
+                q = slice(2 * i, 2 * i + 4)
+                bending = [[12, 6 * w, -12, 6 * w], [6 * w, 4 * w**2, -6 * w, 2 * w**2], [-12, -6 * w, 12, -6 * w], [6 * w, 2 * w**2, -6 * w, 4 * w**2]]
+                bed = [[156, 22 * w, 54, -13 * w], [22 * w, 4 * w**2, 13 * w, -3 * w**2], [54, 13 * w, 156, -22 * w], [-13 * w, -3 * w**2, -22 * w, 4 * w**2]]
+                K[q, q] += E * I / w**3 * np.array(bending) + k[i] * w / 420 * np.array(bed)
+            load = np.r_[np.zeros(2 * n), 1.0, arm]
+            ours = np.linalg.solve(K, load) @ load
+
+            ratio = E * I / (np.pi / 64 * self.D**4) / soil_E
+            f, r = 1 + 0.6 * abs(self.nu - 0.25), 0.5 * self.D
+            hh, hr, rr = (f * soil_E * r**p * a * ratio**b for p, (a, b) in zip((1, 2, 3), c))
+            # rotation and displacement have the same sign here for a force in the direction of the displacement
+            theirs = np.linalg.solve([[hh, -hr], [-hr, rr]], load[-2:]) @ load[-2:]
+            self.assertTrue(0.75 < ours / theirs < 1.35, (profile, ours / theirs))
 
 
 def suite():

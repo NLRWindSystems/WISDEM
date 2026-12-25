@@ -197,20 +197,16 @@ class TestMonopileSE(unittest.TestCase):
         npt.assert_equal(prob["z_param"], np.array([-45.0, -30.0, 0.0]))
         npt.assert_almost_equal(prob["monopile_mass"], mass_dens * 45.0 + 1e2)
 
-        npt.assert_equal(prob.model.perf.monopile.frame.rnode, 1 + np.arange(4, dtype=np.int_))
-        npt.assert_array_less(prob.model.perf.monopile.frame.rKx, RIGID)
-        npt.assert_array_less(prob.model.perf.monopile.frame.rKy, RIGID)
-        npt.assert_array_less(prob.model.perf.monopile.frame.rKz[0], RIGID)
-        npt.assert_array_less(prob.model.perf.monopile.frame.rKtx, RIGID)
-        npt.assert_array_less(prob.model.perf.monopile.frame.rKty, RIGID)
-        npt.assert_array_less(prob.model.perf.monopile.frame.rKtz, RIGID)
-        npt.assert_array_less(0.0, prob.model.perf.monopile.frame.rKx, RIGID)
-        npt.assert_array_less(0.0, prob.model.perf.monopile.frame.rKy, RIGID)
-        npt.assert_array_less(0.0, prob.model.perf.monopile.frame.rKz[0], RIGID)
-        npt.assert_array_less(0.0, prob.model.perf.monopile.frame.rKtx, RIGID)
-        npt.assert_array_less(0.0, prob.model.perf.monopile.frame.rKty, RIGID)
-        npt.assert_array_less(0.0, prob.model.perf.monopile.frame.rKtz, RIGID)
-        npt.assert_equal(prob.model.perf.monopile.frame.rKz[1:], 0.0)
+        # Springs along the pile sideways, and at its tip vertically and against twist
+        frame = prob.model.perf.monopile.frame
+        npt.assert_equal(frame.rnode, [1])
+        for k in (frame.rKx, frame.rKy, frame.rKtx, frame.rKty):
+            npt.assert_equal(k, [0.0])
+        npt.assert_allclose(frame.rKz, 4 * 1e7 * 5.0 / 0.5 * (1 + 0.6 * 0.5 * 15.0 / 5.0))
+        npt.assert_allclose(frame.rKtz, 16 * 1e7 * 5.0**3 / 3)
+        expect = np.zeros((6, 2, 3))
+        expect[:3, :, :2] = 2.0 * 2 * 1e7 * 1.5  # factor times Young's modulus
+        npt.assert_allclose(frame.foundation, expect)
 
         npt.assert_equal(prob.model.perf.monopile.frame.ENMnode, np.array([7, 7, 1], dtype=np.int_))
         npt.assert_equal(prob.model.perf.monopile.frame.ENMmass, np.array([1e5, 1e2, 0]))
@@ -394,6 +390,66 @@ class TestMonopileSE(unittest.TestCase):
         # myFz[0] -= 1e3*g
         npt.assert_allclose(prob["monopile.monopile_Fz"], myFz, rtol=1e-6)  # axial force along the bent pile
 
+    def testSoilOptions(self):
+        """Softer soil near the sea floor lowers the frequency, and few elements are enough for all profiles."""
+        opt = self.modeling_options["WISDEM"]["FixedBottomSE"]
+        opt.update(n_layers=1, soil_springs=True)
+
+        def model(n_refine=3, inputs=None, **soil):
+            opt.update(n_refine=n_refine, **soil)
+            prob = om.Problem(reports=False)
+            prob.model = mon.MonopileSE(modeling_options=copy.deepcopy(self.modeling_options))
+            prob.setup()
+            prob["water_depth"] = 30.0
+            prob["monopile_s"] = np.array([0.0, 0.5, 1.0])
+            prob["monopile_foundation_height"] = -60.0
+            prob["monopile_height"] = 60.0
+            prob["monopile_outer_diameter_in"] = 8.0 * np.ones(3)
+            prob["monopile_top_diameter"] = 8.0
+            prob["monopile_layer_thickness"] = 0.08 * np.ones((1, 3))
+            prob["outfitting_factor_in"] = 1.0
+            prob["monopile_layer_materials"] = ["steel"]
+            prob["material_names"] = ["steel"]
+            prob["E_mat"] = 2e11 * np.ones((1, 3))
+            prob["G_mat"] = 7.9e10 * np.ones((1, 3))
+            prob["rho_mat"] = 7850.0
+            prob["sigma_y_mat"] = 3.5e8
+            if opt["soil_springs"]:
+                prob["G_soil"] = 5e7
+                prob["nu_soil"] = 0.4
+            prob["env.Uref"] = 15.0
+            prob["wind_reference_height"] = 80.0
+            prob["Hsig_wave"] = 0.0
+            prob["Tsig_wave"] = 1e3
+            prob["turbine_mass"] = 1e6
+            prob["turbine_F"] = np.array([[2e6], [1e5], [0.0]])
+            for k, v in (inputs or {}).items():
+                prob[k] = v
+            prob.run_model()
+            return prob
+
+        def frequency(*args, **kwargs):
+            return model(*args, **kwargs)["f1"][0]
+
+        clamped = frequency(soil_springs=False)
+        f = [frequency(soil_springs=True, soil_profile=p) for p in ("uniform", "parabolic", "linear")]
+        self.assertTrue(clamped > f[0] > f[1] > f[2])
+        self.assertGreater(frequency(soil_profile="uniform", soil_reaction_factor=4.0), f[0])
+        for p, coarse in zip(("uniform", "parabolic", "linear"), f):
+            npt.assert_allclose(coarse, frequency(12, soil_profile=p, soil_reaction_factor=2.0), rtol=7e-3)
+
+        # Derivatives through the soil and the frame
+        prob = model(soil_profile="parabolic")
+        of, wrt = ["f1", "monopile.top_deflection", "post.constr_stress"], ["G_soil", "nu_soil", "monopile_outer_diameter_in", "monopile_layer_thickness"]
+        J, h = prob.compute_totals(of, wrt), 1e-5
+        for k in wrt:
+            x = prob[k].copy()
+            up, down = (model(soil_profile="parabolic", inputs={k: x * (1 + s * h)}) for s in (1, -1))
+            for o in of:
+                fd = (up[o] - down[o]).ravel() / (2 * h)
+                npt.assert_allclose(J[o, k] @ x.ravel(), fd, atol=1e-5 * np.max(np.abs(prob[o])), err_msg=o + " " + k)
+                self.assertGreater(np.max(np.abs(fd)), 1e-4 * np.max(np.abs(prob[o])))
+
     def testExampleRegression(self):
         # --- geometry ----
         h_param = np.diff(np.array([-60.0, -30.0, 10.0]))
@@ -538,29 +594,29 @@ class TestMonopileSE(unittest.TestCase):
         npt.assert_almost_equal(prob["constr_taper"], [1.0, 0.9166667])
         npt.assert_almost_equal(prob["env1.Uref"], [11.73732])
         npt.assert_almost_equal(prob["env2.Uref"], [70.0])
-        npt.assert_almost_equal(prob["f1"], [2.76468844], 3)
-        npt.assert_almost_equal(prob["monopile.top_deflection"], [0.0859432945, 0.0625460986], 3)
+        npt.assert_almost_equal(prob["f1"], [2.5607696], 3)
+        npt.assert_almost_equal(prob["monopile.top_deflection"], [0.0968996715, 0.070651801], 3)
         npt.assert_almost_equal(
             prob["post.constr_stress"].T,
             [
-                [0.0383554555, 0.0626724916, 0.245447371, 0.274120014, 0.147553533, 0.065028522],
-                [0.0377491521, 0.0546220104, 0.19792455, 0.228105751, 0.119283211, 0.0527209407],
+                [0.0444798295, 0.136175116, 0.283309413, 0.27423477, 0.147622289, 0.0650857106],
+                [0.042019072, 0.108024962, 0.22586374, 0.228189271, 0.119335949, 0.0527631562],
             ],
            3,
         )
         npt.assert_almost_equal(
             prob["post.constr_global_buckling"].T,
             [
-                [0.111938213, 0.130490167, 0.253135816, 0.253062265, 0.180836709, 0.131662593],
-                [0.111425299, 0.124293869, 0.213678121, 0.212410102, 0.156926138, 0.123828769],
+                [0.115971285, 0.17879123, 0.287492557, 0.25315039, 0.180861893, 0.131635567],
+                [0.114424803, 0.160031804, 0.239049421, 0.212477002, 0.156949067, 0.123813882],
             ],
             2,
         )
         npt.assert_almost_equal(
             prob["post.constr_shell_buckling"].T,
             [
-                [0.00386622938, 0.0100974549, 0.662245867, 1.84560085, 0.67169909, 0.103778548],
-                [0.00375096656, 0.00771388519, 0.628201805, 1.80783091, 0.655728331, 0.100507587],
+                [0.00549920641, 0.0510639108, 0.686634111, 1.84574457, 0.671798793, 0.103848021],
+                [0.00478872832, 0.0323430566, 0.643228229, 1.8079173, 0.655788655, 0.100549372],
             ],
             3,
         )
@@ -570,8 +626,8 @@ class TestMonopileSE(unittest.TestCase):
         npt.assert_almost_equal(
             prob["monopile.mudline_M"].T,
             [
-                [3994852.54, 50859554.4, -340979.814],
-                [-1696823.86, 37549790.7, 145453.715],
+                [3997390.5, 50896852, -340575.532],
+                [-1697895.69, 37577243.7, 145324.407],
             ],
             1,
         )
@@ -591,29 +647,29 @@ class TestMonopileSE(unittest.TestCase):
         npt.assert_almost_equal(prob["constr_taper"], [1.0, 0.9166667])
         npt.assert_almost_equal(prob["env1.Uref"], [11.73732])
         npt.assert_almost_equal(prob["env2.Uref"], [70.0])
-        npt.assert_almost_equal(prob["f1"], [2.76468844], 3)
-        npt.assert_almost_equal(prob["monopile.top_deflection"], [0.0859432945, 0.0625460986], 3)
+        npt.assert_almost_equal(prob["f1"], [2.5607696], 3)
+        npt.assert_almost_equal(prob["monopile.top_deflection"], [0.0968996715, 0.070651801], 3)
         npt.assert_almost_equal(
             prob["post.constr_stress"].T,
             [
-                [0.0383554555, 0.0626724916, 0.245447371, 0.274120014, 0.147553533, 0.065028522],
-                [0.0377491521, 0.0546220104, 0.19792455, 0.228105751, 0.119283211, 0.0527209407],
+                [0.0444798295, 0.136175116, 0.283309413, 0.27423477, 0.147622289, 0.0650857106],
+                [0.042019072, 0.108024962, 0.22586374, 0.228189271, 0.119335949, 0.0527631562],
             ],
             2,
         )
         npt.assert_almost_equal(
             prob["post.constr_global_buckling"].T,
             [
-                [0.106567016, 0.185964134, 0.688791166, 0.678239854, 0.372179987, 0.159097253],
-                [0.0989582237, 0.151517782, 0.495555085, 0.481657785, 0.258828107, 0.12039765],
+                [0.130088105, 0.405873184, 0.878719316, 0.71950595, 0.394009704, 0.167783363],
+                [0.11422514, 0.299211599, 0.616086229, 0.501068468, 0.268936674, 0.124714099],
             ],
             2,
         )
         npt.assert_almost_equal(
             prob["post.constr_shell_buckling"].T,
             [
-                [0.0431379033, 0.0785591645, 0.736744612, 1.92919509, 0.916231553, 0.261246889],
-                [0.0421350383, 0.0670637244, 0.685314405, 1.87619437, 0.87948717, 0.241498422],
+                [0.0569076828, 0.195520104, 0.74874408, 1.92949407, 0.916556954, 0.261507283],
+                [0.0517710127, 0.152602874, 0.6938996, 1.8764171, 0.879736366, 0.241708658],
             ],
             2,
         )
@@ -623,8 +679,8 @@ class TestMonopileSE(unittest.TestCase):
         npt.assert_almost_equal(
             prob["monopile.mudline_M"].T,
             [
-                [3994852.54, 50859554.4, -340979.814],
-                [-1696823.86, 37549790.7, 145453.715],
+                [3997390.5, 50896852, -340575.532],
+                [-1697895.69, 37577243.7, 145324.407],
             ],
             1,
         )

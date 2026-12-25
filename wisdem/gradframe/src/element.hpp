@@ -38,6 +38,7 @@ struct ElemFlags {
   bool load_stiffness = true;  // spin softening and offset-load terms
   bool wagner = true;          // axial-force contribution to torsion
   bool has_ks = false, has_ma = false, rotating = false;
+  bool linear_ks = false;      // foundation varies linearly from ks at the start to a second set at the end
   Eigen::Vector3d ref{0, 0, 1};
   std::vector<char> dist_global, point_global;
   bool offsets = false;        // rigid links between the nodes and the beam ends
@@ -395,10 +396,10 @@ template <class T> struct Corotation {
   }
 };
 
-// Local parameter layout: x1 x2 roll sec ks(6) ma(3) g om org e0(6) dist.. point.. mass.. u(12)
+// Local parameter layout: x1 x2 roll sec ks(6) ks_end(6) ma(3) g om org e0(6) dist.. point.. mass.. u(12)
 inline int section_size(SectionKind k) { return k == SectionKind::Isotropic ? kIsoParams : kGeneralParams; }
 inline int elem_param_count(const ElemFlags& f) {
-  return 7 + section_size(f.section) + 9 + 9 + 6 + kDistParams * int(f.dist_global.size()) +
+  return 7 + section_size(f.section) + 15 + 9 + 6 + kDistParams * int(f.dist_global.size()) +
          kPointParams * int(f.point_global.size()) + kElemMassParams * f.n_mass + 12;
 }
 
@@ -461,10 +462,10 @@ template <class T> void beam_element(const T* p, const ElemFlags& f, ElemOut<T>&
   const T roll = p[6];
   const T* sec = p + 7;
   const T* q = sec + section_size(f.section);
-  const T* ks = q; const T* ma = q + 6;
-  const V3 g(q[9], q[10], q[11]), om(q[12], q[13], q[14]), org(q[15], q[16], q[17]);
-  V6 e0; for (int i = 0; i < 6; ++i) e0(i) = q[18 + i];
-  const T* dl = q + 24;
+  const T* ks = q; const T* ma = q + 12;
+  const V3 g(q[15], q[16], q[17]), om(q[18], q[19], q[20]), org(q[21], q[22], q[23]);
+  V6 e0; for (int i = 0; i < 6; ++i) e0(i) = q[24 + i];
+  const T* dl = q + 30;
   const int nd = int(f.dist_global.size()), np = int(f.point_global.size());
   const T* pl = dl + kDistParams * nd;
   const T* em = pl + kPointParams * np;
@@ -519,13 +520,20 @@ template <class T> void beam_element(const T* p, const ElemFlags& f, ElemOut<T>&
   const bool offset = value(rm.s(0)) != 0 || value(rm.s(1)) != 0 || value(rm.s(2)) != 0 ||
                       f.section == SectionKind::General;
   const bool lstiff = f.load_stiffness && (f.rotating || offset);
-  M6 Kf = M6::Zero();
+  M6 Kf1 = M6::Zero(), dKf = M6::Zero();  // foundation at the start, and its change to the end
   if (f.has_ks) {
     for (int b = 0; b < 2; ++b) {
       M3 D = M3::Zero(); for (int i = 0; i < 3; ++i) D(i, i) = ks[3 * b + i];
-      Kf.template block<3, 3>(3 * b, 3 * b) = R * D * R.transpose();
+      Kf1.template block<3, 3>(3 * b, 3 * b) = R * D * R.transpose();
+      if (!f.linear_ks) continue;
+      for (int i = 0; i < 3; ++i) D(i, i) = ks[6 + 3 * b + i] - ks[3 * b + i];
+      dKf.template block<3, 3>(3 * b, 3 * b) = R * D * R.transpose();
     }
   }
+  auto foundation = [&](const T& x) -> M6 {
+    if (!f.linear_ks) return Kf1;
+    return Kf1 + dKf * (x / L);
+  };
   M6 Mt = Ms;
   if (f.has_ma) for (int i = 0; i < 3; ++i) Mt(i, i) += ma[i];
 
@@ -547,7 +555,7 @@ template <class T> void beam_element(const T* p, const ElemFlags& f, ElemOut<T>&
     const Mat<T, 6, 12> N = bm.N(x);
     const V3 a = accel(x);
     add_load(x, N, w * field_force(rm, a, Pl));
-    if (f.has_ks) Kx += N.transpose() * (w * Kf) * N;
+    if (f.has_ks) Kx += N.transpose() * (w * foundation(x)) * N;
     if (lstiff) Kl += N.transpose() * (w * field_stiffness(rm, a, Pl, f.rotating)) * N;
     if (!f.lumped) Ml += N.transpose() * (w * Mt) * N;
   }
@@ -755,7 +763,7 @@ template <class T> void beam_element(const T* p, const ElemFlags& f, ElemOut<T>&
       D += bm.flex(x - xi, T(0.0)) * (-w * fb);
       V6 ft = fb;
       if (f.has_ks || (lstiff && f.geometric)) {
-        M6 kk = Kf;
+        M6 kk = foundation(xi);
         if (lstiff && f.geometric) kk += field_stiffness(rm, a, Pl, f.rotating);
         ft -= kk * (bm.N(xi) * d);
       }

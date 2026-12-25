@@ -16,5 +16,6 @@ Differences from Frame3DD
 - The inertia of extra masses is given about the node, and the offset of the mass centre is included in loads and modes.
 - Loads and masses can be placed at any node, including the last one, and distributed loads can reach the end of an element.
 - Modes are normalized and sorted in the same way, but the solver needs no shift for unsupported structures.
+- Springs can act along the length of elements (``Frame.changeFoundation``), for example for soil around a pile.  The stiffness per length is constant in an element, or linear between values at its two nodes.
 
-The file written by ``Frame.write`` can still be run with Frame3DD.
+The file written by ``Frame.write`` can still be run with Frame3DD.  The springs along elements are not part of it.

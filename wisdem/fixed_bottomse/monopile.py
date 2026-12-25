@@ -5,11 +5,10 @@ import wisdem.commonse.utilities as util
 import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
 import wisdem.commonse.cylinder_member as mem
 from wisdem.commonse import NFREQ, gravity
-from wisdem.commonse.environment import TowerSoil
+from wisdem.commonse.environment import MonopileSoil
 from wisdem.commonse.component import ExplicitComponent
 
 RIGID = 1e30
-NPTS_SOIL = 10
 
 class PreDiscretization(ExplicitComponent):
     """
@@ -270,8 +269,10 @@ class MonopileFrame(ExplicitComponent):
         self.frame = None
 
         # Monopile handling
-        self.add_input("z_soil", np.zeros(NPTS_SOIL), units="N/m")
-        self.add_input("k_soil", np.zeros((NPTS_SOIL, 6)), units="N/m")
+        if self.options["soil_springs"]:
+            self.add_input("k_soil_lateral", np.zeros((self.options["n_refine"], 2)), units="N/m**2")
+            self.add_input("k_soil_z", 0.0, units="N/m")
+            self.add_input("k_soil_phi", 0.0, units="N*m/rad")
 
         # cross-sectional data along monopile
         self.add_input("nodes_xyz", np.zeros((n_full, 3)), units="m")
@@ -412,39 +413,23 @@ class MonopileFrame(ExplicitComponent):
 
         # ------ reaction data ------------
         if not self.options["gravity_foundation"]:
+            z_pile = z[z <= (z[0] + 1e-1 + inputs["suctionpile_depth"])]
+            if z_pile.size != nref + 1:
+                raise ValueError(
+                    "The pile below the sea floor needs one section with {} nodes, but there are {} nodes in {} m".format(
+                        nref + 1, z_pile.size, inputs["suctionpile_depth"][0]
+                    )
+                )
             if self.options["soil_springs"]:
-                z_soil = inputs["z_soil"]
-                k_soil = inputs["k_soil"]
-                depth = np.scalar(inputs["water_depth"][0])
-                z_pile = z[z <= (z[0] + 1e-1 + np.abs(z_soil[0]))]
-                if z_pile.size != nref + 1:
-                    print(z)
-                    print(z_soil)
-                    print(z_pile)
-                    raise ValueError("Please use only one section for submerged pile for now")
-                k_mono = np.zeros((z_pile.size, 6))
-                for k in range(6):
-                    k_mono[:, k] = np.interp(z_pile + np.abs(depth), z_soil, k_soil[:, k])
-                kidx = np.arange(len(z_pile), dtype=np.int_)
-                kx = k_mono[:, 0]
-                ky = k_mono[:, 2]
-                kz = np.zeros(k_mono.shape[0])
-                kz[0] = k_mono[0, 4]
-                ktx = k_mono[:, 1]
-                kty = k_mono[:, 3]
-                ktz = k_mono[:, 5]
+                # The soil holds the pile sideways along its length (below), and vertically and against twist at its tip
+                kidx = np.array([0], dtype=np.int_)
+                kx = ky = ktx = kty = np.zeros(1)
+                kz, ktz = inputs["k_soil_z"], inputs["k_soil_phi"]
 
             else:
-                z_pile = z[z <= (z[0] + 1e-1 + inputs["suctionpile_depth"])]
-                npile = z_pile.size
-                if npile != nref + 1:
-                    print(z)
-                    print(z_pile)
-                    print(inputs["suctionpile_depth"])
-                    raise ValueError("Please use only one section for submerged pile for now")
-                kidx = np.arange(npile, dtype=np.int_)
-                kx = ky = kz = RIGID * np.ones(npile)
-                ktx = kty = ktz = RIGID * np.ones(npile)
+                kidx = np.arange(nref + 1, dtype=np.int_)
+                kx = ky = kz = RIGID * np.ones(nref + 1)
+                ktx = kty = ktz = RIGID * np.ones(nref + 1)
 
         else:
             kidx = np.array([0], dtype=np.int_)
@@ -518,10 +503,13 @@ class MonopileFrame(ExplicitComponent):
 
         # initialize frame3dd object
         self.frame = pyframe3dd.Frame(nodes, reactions, elements, options)
+        if self.options["soil_springs"] and not self.options["gravity_foundation"]:
+            k = inputs["k_soil_lateral"]
+            self.frame.changeFoundation(np.arange(1, nref + 1), k, k, np.zeros((nref, 2)))
 
         # ------- enable dynamic analysis ----------
         lump = 0
-        shift = 1e2 if self.options["soil_springs"] else 0.0
+        shift = 0.0
         # Run twice the number of modes to ensure that we can ignore the torsional modes and still get the desired number of fore-aft, side-side modes
         self.frame.enableDynamics(2 * NFREQ, frame3dd_opt["modal_method"], lump, frame3dd_opt["tol"], shift)
         # ----------------------------
@@ -662,7 +650,7 @@ class MonopileFrame(ExplicitComponent):
         outputs["top_deflection"] = outputs["monopile_deflection"][-1, :]
 
         # Record total forces and moments
-        ibase = 2 * int(kidx.max())
+        ibase = 0 if self.options["gravity_foundation"] else 2 * nref  # first element above the sea floor
         # Element forces follow the bent pile (axes turned by the mean rotation of the two nodes); bring them to fixed axes
         i1, i2 = ibase // 2, ibase // 2 + 1
         d = displacements
@@ -821,7 +809,9 @@ class MonopileSEProp(om.Group):
         if mod_opt["soil_springs"]:
             self.add_subsystem(
                 "soil",
-                TowerSoil(npts=NPTS_SOIL),
+                MonopileSoil(
+                    n_elem=nref, profile=mod_opt.get("soil_profile", "uniform"), factor=mod_opt.get("soil_reaction_factor", 2.0)
+                ),
                 promotes=[("G", "G_soil"), ("nu", "nu_soil"), ("depth", "suctionpile_depth")],
             )
             self.connect("outer_diameter_full", "soil.d0", src_indices=[0])
@@ -1016,7 +1006,7 @@ class MonopileSE(om.Group):
         self.add_subsystem("perf", MonopileSEPerf(modeling_options=self.options["modeling_options"]), promotes=["*"])
 
         if mod_opt["soil_springs"]:
-            self.connect("soil.z_k", "monopile.z_soil")
-            self.connect("soil.k", "monopile.k_soil")
+            for k in ("lateral", "z", "phi"):
+                self.connect("soil.k_" + k, "monopile.k_soil_" + k)
             
         self.set_input_defaults("rho_water", 1025.0, units="kg/m**3")

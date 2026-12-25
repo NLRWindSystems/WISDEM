@@ -317,7 +317,19 @@ properties:
                     soil_springs:
                         type: boolean
                         default: False
-                        description: If False, then a monopile is modeled with a perfectly clamped foundation.  If True, then spring-stiffness equivalents are computed from soil properties for all DOF.
+                        description: If False, then a monopile is modeled with a perfectly clamped foundation.  If True, then the soil acts as springs along the embedded pile, with a stiffness from the soil properties.
+                    soil_profile:
+                        type: string
+                        enum: [uniform, parabolic, linear]
+                        default: uniform
+                        description: Growth of the soil stiffness with depth below the sea floor, if `soil_springs` is True. The soil properties apply at a depth of one pile diameter, except for a uniform soil.
+                    soil_reaction_factor:
+                        type: number
+                        default: 2.0
+                        minimum: 0.1
+                        maximum: 20.0
+                        unit: none
+                        description: Stiffness of the lateral soil springs per length of pile, relative to the Young's modulus of the soil
                     gravity_foundation:
                         type: boolean
                         default: False

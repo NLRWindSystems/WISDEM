@@ -74,7 +74,7 @@ Offshore Tower with Monopile
 
 The monopile discretization adheres to the same pattern as the tower discretization, with some additional assumptions.  Chief among these is that the transition piece height, where the monopile mates with the tower, is taken as the bottom z-coordinate of the tower (same point as the tower foundation height).  The monopile :code:`reference_axis` is shifted such that this is always true.  From this transition point, the monopile extends into the water column and the beneath the sea floor according to the grid and length in the monopile :code:`reference_axis` (the :code:`suctionpile_depth` parameter is an output of with this approach). If the monopile does not reach the sea floor, the suction pile depth will be output as negative value so that it can be trapped as a design constraint.  For gravity-based foundations, the user should set the monopile length to meet the sea floor exactly.
 
-Due to numerical limitations in the soil boundary condition representation, the submerged pile segment will be represented as a single section that terminates at the mudline (sea floor).  If the user specifies multiple sections in the submerged pile or a single section that extends into the water column, these will be forcibly altered to comply with this condition.
+The pile segment below the sea floor is represented as a single section that terminates at the mudline (sea floor), because the soil acts on all elements of this section.  If the user specifies multiple sections in the submerged pile or a single section that extends into the water column, these will be forcibly altered to comply with this condition.
 
 In the following example,
 
@@ -97,3 +97,19 @@ In the following example,
         water_depth: 30.0
 
 The monopile grid would be shifted to meet the transition piece height of 20m, and the 65m monopile length would extend through the 30m water column to a 15m embedded pile depth in the soil.
+
+The embedded pile is clamped unless the modeling options ask for the flexibility of the soil:
+
+.. code-block:: yaml
+
+    WISDEM:
+        FixedBottomSE:
+            flag: True
+            soil_springs: True         # False (default): clamped from the tip of the pile to the sea floor
+            soil_profile: parabolic    # uniform (default), parabolic or linear growth of the stiffness with depth
+            soil_reaction_factor: 2.0  # lateral stiffness per length of pile over the Young's modulus of the soil
+
+The shear modulus and Poisson's ratio of the soil come from the :code:`environment` section of the geometry file (:code:`soil_shear_modulus` and :code:`soil_poisson`).
+For the parabolic and linear profiles, the shear modulus is the value at a depth of one pile diameter.
+These options have no effect with :code:`gravity_foundation: True`, where the bottom of the structure is fixed.
+The equations and the limits of the model are in :ref:`monopile_soil`.

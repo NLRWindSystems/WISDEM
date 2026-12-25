@@ -581,8 +581,8 @@ class WT_RNTA(om.Group):
             if modeling_options["WISDEM"]["FixedBottomSE"]["soil_springs"]:
                 self.connect("env.G_soil", "fixedse.G_soil")
                 self.connect("env.nu_soil", "fixedse.nu_soil")
-                self.connect("fixedse.soil.z_k", "fixedse.monopile.z_soil")
-                self.connect("fixedse.soil.k", "fixedse.monopile.k_soil")
+                for k in ("lateral", "z", "phi"):
+                    self.connect("fixedse.soil.k_" + k, "fixedse.monopile.k_soil_" + k)
             self.connect("env.Hsig_wave", "fixedse.Hsig_wave")
             self.connect("env.Tsig_wave", "fixedse.Tsig_wave")
             self.connect("monopile.diameter", "fixedse.monopile_outer_diameter_in")

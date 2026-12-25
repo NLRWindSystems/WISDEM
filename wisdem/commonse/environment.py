@@ -354,72 +354,74 @@ class LinearWaves(WaveBase):
         # J['A0', 'Uc'] = 1.0
 
 
-class TowerSoil(ExplicitComponent):
+class MonopileSoil(ExplicitComponent):
     """
-    Soil stiffness method from Arya, Suresh C., Michael W. O'Neill, and George Pincus.
-    Design of structures and foundations for vibrating machines. Gulf Pub Co, 1979.
+    Linear stiffness of the soil around an embedded pile.
+
+    Sideways the soil acts as a bed of springs along the pile (Winkler foundation) with the stiffness per length of pile
+
+        k(z) = factor * E_s * (z / D)**n,   E_s = 2 G (1 + nu)
+
+    at the depth z below the sea floor.  The profile sets n: 0 for "uniform", 0.5 for "parabolic" and 1 for "linear".  G is
+    the shear modulus at a depth of one pile diameter D.  Vertical and torsional stiffness are single springs for the
+    whole pile, from Arya, Suresh C., Michael W. O'Neill, and George Pincus.  Design of structures and foundations for
+    vibrating machines.  Gulf Pub Co, 1979.
 
     Parameters
     ----------
     d0 : float, [m]
-        diameter of base of tower
+        diameter of the pile
     depth : float, [m]
-        depth of foundation in the soil
+        embedded length of the pile
     G : float, [Pa]
         shear modulus of soil
     nu : float
         Poisson's ratio of soil
-    k_usr : numpy array[6], [N/m]
-        User overrides of stiffness values. Use positive values and for rigid
-        use np.inf. Order is x, theta_x, y, theta_y, z, theta_z
 
     Returns
     -------
-    k : numpy array[6], [N/m]
-        Spring stiffness (x, theta_x, y, theta_y, z, theta_z)
+    k_lateral : numpy array[n_elem, 2], [N/m**2]
+        Stiffness per length at the lower and upper end of elements of equal length, from the tip of the pile up to the
+        sea floor.  It is linear in between, with the same mean and first moment over the element as k(z).
+    k_z : float, [N/m]
+        Vertical spring stiffness
+    k_phi : float, [N*m/rad]
+        Torsional spring stiffness
     """
 
+    EXPONENT = {"uniform": 0.0, "parabolic": 0.5, "linear": 1.0}
+
     def initialize(self):
-        self.options.declare("npts", default=1)
+        self.options.declare("n_elem", default=3)
+        self.options.declare("profile", default="uniform", values=list(self.EXPONENT))
+        self.options.declare("factor", default=2.0)
 
     def setup(self):
-        npts = self.options["npts"]
-
-        # variable
         self.add_input("d0", 1.0, units="m")
         self.add_input("depth", 0.0, units="m")
-
-        # inputeter
         self.add_input("G", 140e6, units="Pa")
         self.add_input("nu", 0.4)
-        self.add_input("k_usr", -1 * np.ones(6), units="N/m")
 
-        self.add_output("z_k", np.zeros(npts), units="N/m")
-        self.add_output("k", np.zeros((npts, 6)), units="N/m")
-
+        self.add_output("k_lateral", np.zeros((self.options["n_elem"], 2)), units="N/m**2")
+        self.add_output("k_z", 0.0, units="N/m")
+        self.add_output("k_phi", 0.0, units="N*m/rad")
 
     def compute(self, inputs, outputs):
-        G = np.scalar(inputs["G"][0])
-        nu = np.scalar(inputs["nu"][0])
-        depth = np.scalar(inputs["depth"][0])
-        h = np.linspace(depth, 0.0, self.options["npts"])
-        r0 = 0.5 * np.scalar(inputs["d0"][0])
-        # vertical
-        eta = 1.0 + 0.6 * (1.0 - nu) * h / r0
-        k_z = 4 * G * r0 * eta / (1.0 - nu)
+        G, nu, h, d = (np.scalar(inputs[k]) for k in ("G", "nu", "depth", "d0"))
+        n = self.EXPONENT[self.options["profile"]]
 
-        # horizontal
-        eta = 1.0 + 0.55 * (2.0 - nu) * h / r0
-        k_x = 32.0 * (1.0 - nu) * G * r0 * eta / (7.0 - 8.0 * nu)
+        # Mean over each element of x**n, and slope of the line with the same first moment, for x = z / depth
+        n_elem = self.options["n_elem"]
+        x = np.linspace(1.0, 0.0, n_elem + 1)
+        mean = -np.diff(x ** (n + 1.0)) / (n + 1.0) * n_elem
+        first = -np.diff(x ** (n + 2.0)) / (n + 2.0) * n_elem
+        half = 6.0 * n_elem * (first - 0.5 * (x[:-1] + x[1:]) * mean)
 
-        # rocking
-        eta = 1.0 + 1.2 * (1.0 - nu) * h / r0 + 0.2 * (2.0 - nu) * (h / r0) ** 3
-        k_thetax = 8.0 * G * r0**3 * eta / (3.0 * (1.0 - nu))
+        k_ref = self.options["factor"] * 2.0 * G * (1.0 + nu)
+        if n > 0.0:
+            k_ref = k_ref * (np.maximum(h, 0.0) / d) ** n
+        outputs["k_lateral"] = k_ref * np.c_[mean + half, mean - half]
 
-        # torsional
-        k_phi = 16.0 * G * r0**3 * np.ones(h.size) / 3.0
-
-        outputs["k"] = np.c_[k_x, k_thetax, k_x, k_thetax, k_z, k_phi]
-        outputs["z_k"] = -h
-        ind = np.nonzero(inputs["k_usr"] >= 0.0)[0]
-        outputs["k"][:, ind] = inputs["k_usr"][np.newaxis, ind]
+        r = 0.5 * d
+        outputs["k_z"] = 4.0 * G * r * (1.0 + 0.6 * (1.0 - nu) * h / r) / (1.0 - nu)
+        outputs["k_phi"] = 16.0 * G * r**3 / 3.0
