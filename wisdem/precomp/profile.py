@@ -51,6 +51,10 @@ class Profile:
         self.x = 0.5 * (1 - np.cos(arc))  # cosine spacing
         self.yu = np.interp(self.x, xu, yu)
         self.yl = np.interp(self.x, xl, yl)
+        # The last point is the trailing edge, whatever the rounding errors of its x-coordinate
+        for x, y, grid in ((xu, yu, self.yu), (xl, yl, self.yl)):
+            if np.abs(np.real(x[-1]) - 1.0) < 1e-12:
+                grid[-1] = y[-1]
 
     @classmethod
     def initWithTEtoTEdata(cls, x, y):
@@ -80,25 +84,19 @@ class Profile:
         x = np.array(x)
         y = np.array(y)
 
-        # separate into 2 halves
+        upper, lower = cls.surfaces(x, y)
+        return cls(x[upper], y[upper], x[lower], y[lower])
+
+    @staticmethod
+    def surfaces(x, y):
+        """Indices of the points of the upper and the lower surface, from the leading to the trailing edge, for points
+        ordered from trailing edge to trailing edge in either direction."""
         i = np.argmin(x)
-
-        xu = x[i::-1]
-        yu = y[i::-1]
-        xl = x[i:]
-        yl = y[i:]
-
+        upper, lower = np.arange(i, -1, -1), np.arange(i, len(x))
         # check if coordinates were input in other direction
-        if np.mean(y[0:i]) < np.mean(y[i:]):
-            temp = yu
-            yu = yl
-            yl = temp
-
-            temp = xu
-            xu = xl
-            xl = temp
-
-        return cls(xu, yu, xl, yl)
+        if np.real(np.mean(y[0:i])) < np.real(np.mean(y[i:])):
+            upper, lower = lower, upper
+        return upper, lower
 
     @classmethod
     def initWithLEtoLEdata(cls, x, y):

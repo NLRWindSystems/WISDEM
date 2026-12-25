@@ -6,7 +6,8 @@ import numpy as np
 import openmdao.api as om
 import numpy.testing as npt
 
-from wisdem.drivetrainse.drivetrain import DrivetrainSE
+from wisdem.drivetrainse.drivetrain import DrivetrainSE, DriveMaterials
+from wisdem.test.test_drivetrainse.test_components import check_partials
 
 npts = 12
 
@@ -446,6 +447,19 @@ class TestGroup(unittest.TestCase):
         npt.assert_array_less(prob["generator_efficiency"], 1.0)
         self.assertGreater(prob["drivetrain_spring_constant"], 1e10)
         self.assertGreater(prob["drivetrain_damping_coefficient"], 1e7)
+
+
+class TestPartials(unittest.TestCase):
+    def testMaterials(self):
+        n = 4
+        rng = np.random.default_rng(0)
+        values = {k + "_mat": rng.uniform(1.0, 2.0, (n, 3)) for k in ("E", "G", "Xt")}
+        values.update({k + "_mat": rng.uniform(1.0, 2.0, n) for k in ("Xy", "wohler_exp", "wohler_A", "rho", "unit_cost")})
+        values["Xt_mat"][1] = 1.5  # isotropic
+        values["material_names"] = ["carbon", "steel", "iron", "other"]
+        values["hss_material"] = "other"
+        for direct in (True, False):
+            check_partials(DriveMaterials(n_mat=n, direct=direct), values)
 
 
 if __name__ == "__main__":

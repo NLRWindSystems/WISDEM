@@ -3,16 +3,118 @@ import logging
 
 import wisdem.commonse.cnumpy as np
 import openmdao.api as om
-from moorpy.helpers import getLineProps
+from scipy import sparse
+from moorpy.helpers import getLineProps, loadLineProps
 from wisdem.commonse.cnumpy import PchipInterpolator
 
-from wisdem.ccblade.Polar import Polar
-from wisdem.commonse.utilities import arc_length, arc_length_deriv
+from wisdem.ccblade.Polar import Polar, _alpha_window_in_bounds, _find_alpha0, _find_linear_region
+from wisdem.commonse.utilities import arc_length
 from wisdem.rotorse.parametrize_rotor import ComputeReynolds, ParametrizeBladeAero, ParametrizeBladeStruct
 from wisdem.rotorse.geometry_tools.geometry import remap2grid, trailing_edge_smoothing
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import STEP, ExplicitComponent, MatrixFreeComponent
 
 logger = logging.getLogger("wisdem/weis")
+
+
+def pchip_partials(x, y, q):
+    """Values of PchipInterpolator(x, y)(q) and their derivatives.
+
+    Parameters
+    ----------
+    x : numpy array[n]
+        coordinates of the data points
+    y : numpy array[n, ...]
+        data, for several functions at once along further axes
+    q : numpy array[m]
+        points of evaluation
+
+    Returns
+    -------
+    f : numpy array[m, ...]
+        values
+    f_q : numpy array[m, ...]
+        derivatives by the point itself
+    f_x, f_y : numpy arrays[m, n, ...]
+        derivatives by the coordinates and by the data of the same function
+    """
+    n = len(x)
+    along = lambda v: v.reshape(v.shape + (1,) * (y.ndim - 1))
+
+    # The slope at a point depends on three neighbouring points, so that every third point can be perturbed at once
+    slope_x, slope_y = np.zeros((n,) + y.shape), np.zeros((n,) + y.shape)
+    first = np.clip(np.arange(n) - 1, 0, max(n - 3, 0))
+    for c in range(min(n, 3)):
+        step = 1j * STEP * (np.arange(n) % 3 == c)
+        point = first + (c - first) % 3
+        by_y = PchipInterpolator(x, y + along(step)).slope
+        slope_y[np.arange(n), point] = by_y.imag / STEP
+        slope_x[np.arange(n), point] = PchipInterpolator(x + step, y).slope.imag / STEP
+    slope = by_y.real
+
+    k = np.clip(np.searchsorted(x, q, side="right") - 1, 0, n - 2)
+    h, s = along(x[k + 1] - x[k]), along(q - x[k])
+    t, dy = s / h, y[k + 1] - y[k]
+    a, b = slope[k], slope[k + 1]
+    right, d_right = t**2 * (3 - 2 * t), 6 * t * (1 - t)  # weight of the data on the right
+    w_a, w_b = s * (1 - t) ** 2, s * t * (t - 1)
+    f = y[k] + right * dy + w_a * a + w_b * b
+    f_q = d_right * dy / h + (1 - t) * (1 - 3 * t) * a + t * (3 * t - 2) * b
+    f_h = -t / h * (d_right * dy - 2 * s * (1 - t) * a + s * (2 * t - 1) * b)
+
+    w_a, w_b = w_a[:, np.newaxis], w_b[:, np.newaxis]
+    f_x = w_a * slope_x[k] + w_b * slope_x[k + 1]
+    f_y = w_a * slope_y[k] + w_b * slope_y[k + 1]
+    i = np.arange(len(q))
+    f_x[i, k] -= f_q + f_h
+    f_x[i, k + 1] += f_h
+    f_y[i, k] += 1 - right
+    f_y[i, k + 1] += right
+    return f, f_q, f_x, f_y
+
+
+def arc_directions(points):
+    """Unit vectors along the segments of curves with shape [..., n_points, n_dimensions]; zero for segments without length."""
+    d = np.diff(points, axis=-2)
+    length = np.sqrt(np.sum(d**2, axis=-1, keepdims=True))
+    return d / np.where(length > 0.0, length, 1.0)
+
+
+def arc_partials(directions, i):
+    """Derivatives of the arc length up to point i of a curve by its points, from arc_directions."""
+    d = np.zeros((len(directions) + 1, directions.shape[1]))
+    d[1 : i + 1] = directions[:i]
+    d[:i] -= directions[:i]
+    return d
+
+
+def trapezoid_partials(y, x):
+    """Derivatives of the integral with the trapezoidal rule by y and x."""
+    dx, dy = np.diff(x), y[1:] + y[:-1]
+    return 0.5 * (np.r_[dx, 0.0] + np.r_[0.0, dx]), 0.5 * (np.r_[0.0, dy] - np.r_[dy, 0.0])
+
+
+class SparseComponent(MatrixFreeComponent):
+    """Component with analytic derivatives in sparse matrices whose pattern changes with the design.
+
+    The rows and cols of declare_partials are fixed, and would have to include all entries that can ever be nonzero, which
+    are tens of millions for tables of airfoils.  The method jacobian returns the matrices at a design, as a dictionary with
+    the keys (of, wrt), and OpenMDAO gets their products with vectors, in the forward and in the reverse mode.
+    """
+
+    def jacobian(self, inputs, discrete_inputs):
+        raise NotImplementedError("Please define a `jacobian` method.")
+
+    def compute_jacvec_product(self, inputs, d_inputs, d_outputs, mode, discrete_inputs=None):
+        point = self._point(inputs)
+        if getattr(self, "_kept", None) is None or self._kept[0] != point:
+            self._kept = point, self.jacobian(inputs, discrete_inputs)
+        for (of, wrt), J in self._kept[1].items():
+            if of in d_outputs and wrt in d_inputs:
+                if mode == "fwd":
+                    d_outputs[of] += (J @ d_inputs[wrt].ravel()).reshape(d_outputs[of].shape)
+                else:
+                    d_inputs[wrt] += (J.T @ d_outputs[of].ravel()).reshape(d_inputs[wrt].shape)
+
 
 
 class WindTurbineOntologyOpenMDAO(om.Group):
@@ -855,7 +957,42 @@ class Blade_Outer_Shape(om.Group):
         )
 
 
-class Blade_Interp_Airfoils(ExplicitComponent):
+def trailing_edge_partials(xy):
+    """Derivatives of trailing_edge_smoothing as rows, cols and values, of the coordinates that it changes.
+
+    The coordinates have the indices of xy.ravel().
+    """
+    xy = xy.copy()
+    n = len(xy)
+    source = np.arange(2 * n)  # where the coordinates come from, as the two ends can change places
+    entries = []
+    if xy[-1, 1] < xy[0, 1]:
+        xy[[0, -1], 1] = xy[[-1, 0], 1]
+        source[[1, -1]] = source[[-1, 1]]
+    x, y = xy.T
+    ends = lambda low, high: np.split(i := np.flatnonzero((x > low) & (x < high)), np.flatnonzero(np.diff(i) > 1)[:1] + 1)
+    (suction_ref, pressure_ref), (suction, pressure) = ends(0.85, 0.95), ends(0.95, 1.0)
+    swapped = np.setdiff1d(np.flatnonzero(source != np.arange(2 * n)), 2 * np.r_[suction, pressure] + 1)
+    if len(swapped) > 0:  # and not interpolated below
+        entries.append((swapped, source[swapped], np.ones(len(swapped))))
+    for ref, points in ((np.r_[pressure_ref, n - 1], pressure), (np.r_[0, suction_ref], suction)):
+        if np.any(np.diff(x[ref]) <= 0.0):
+            ref = ref[::-1]
+        points_x = points.copy()
+        if x[points[-1]] > np.max(x[ref]) and np.isclose(x[points[-1]], x[ref[-1]]):
+            points_x[-1] = ref[-1]
+        f, by_q, by_x, by_y = pchip_partials(x[ref], y[ref], x[points_x])
+        for bound, outside in ((np.argmin(y[ref]), f < np.min(y[ref])), (np.argmax(y[ref]), f > np.max(y[ref]))):
+            by_q[outside], by_x[outside], by_y[outside] = 0.0, 0.0, 0.0
+            by_y[outside, bound] = 1.0
+        rows = np.repeat(2 * points + 1, len(ref))
+        entries.append((2 * points + 1, 2 * points_x, by_q))
+        entries.append((rows, np.tile(2 * ref, len(points)), by_x.ravel()))
+        entries.append((rows, source[np.tile(2 * ref + 1, len(points))], by_y.ravel()))
+    return entries
+
+
+class Blade_Interp_Airfoils(SparseComponent):
     # Openmdao component to interpolate airfoil coordinates and airfoil polars along the span of the blade for a predefined set of airfoils coming from component Airfoils.
     def initialize(self):
         self.options.declare("rotorse_options")
@@ -976,7 +1113,8 @@ class Blade_Interp_Airfoils(ExplicitComponent):
             af_le = coord_xy_interp[i, np.argmin(coord_xy_interp[i, :, 0]), :]
             coord_xy_interp[i, :, 0] -= af_le[0]
             coord_xy_interp[i, :, 1] -= af_le[1]
-            c = max(coord_xy_interp[i, :, 0]) - min(coord_xy_interp[i, :, 0])
+            x = coord_xy_interp[i, :, 0]
+            c = x[np.argmax(x)] - x[np.argmin(x)]
             coord_xy_interp[i, :, :] /= c
             # If the rel thickness is smaller than 0.4 apply a trailing ege smoothing step
             if outputs["rthick_interp"][i] < 0.4:
@@ -994,6 +1132,87 @@ class Blade_Interp_Airfoils(ExplicitComponent):
         outputs["cl_interp"] = cl_interp
         outputs["cd_interp"] = cd_interp
         outputs["cm_interp"] = cm_interp
+
+    tables = {"coord_xy_interp": "coord_xy", "cl_interp": "cl", "cd_interp": "cd", "cm_interp": "cm"}
+
+    def setup_partials(self):
+        positions = ["af_position", "s", "rthick_master", "rthick_yaml"]
+        self.declare_partials("rthick_interp", positions)
+        self.declare_partials("ac_interp", ["af_position", "s", "ac"])
+        for of, table in self.tables.items():
+            self.declare_partials(of, positions + [table])
+
+    def jacobian(self, inputs, discrete_inputs):
+        n = self.n_span
+        J = {}
+        if max(inputs["rthick_yaml"]) < 1.0e-6:
+            rthick, by_s, by_x, by_y = pchip_partials(inputs["af_position"], inputs["rthick_master"], inputs["s"])
+            thickness = {"s": np.diag(by_s), "af_position": by_x, "rthick_master": by_y}
+        else:
+            rthick, thickness = inputs["rthick_yaml"], {"rthick_yaml": np.eye(n)}
+        thickness = {k: sparse.csr_matrix(v) for k, v in thickness.items()}
+        for k, v in thickness.items():
+            J["rthick_interp", k] = v
+
+        _, by_s, by_x, by_y = pchip_partials(inputs["af_position"], inputs["ac"], inputs["s"])
+        for k, v in {"s": np.diag(by_s), "af_position": by_x, "ac": by_y}.items():
+            J["ac_interp", k] = sparse.csr_matrix(v)
+
+        rthick_unique, indices = np.unique(inputs["rthick_master"], return_index=True)
+        for of, table in self.tables.items():
+            y = inputs[table][indices].reshape(len(indices), -1)
+            m = y.shape[1]
+            f, by_q, by_x, by_y = pchip_partials(rthick_unique, y, rthick)
+            station, airfoil = np.nonzero(np.any((by_x != 0.0) | (by_y != 0.0), axis=2))
+            rows = (station[:, np.newaxis] * m + np.arange(m)).ravel()
+            master = indices[airfoil]
+            shape = (n * m, self.n_af_master)
+            by_table = sparse.csr_matrix(
+                (by_y[station, airfoil].ravel(), (rows, (master[:, np.newaxis] * m + np.arange(m)).ravel())), (n * m, inputs[table].size)
+            )
+            by_master = sparse.csr_matrix((by_x[station, airfoil].ravel(), (rows, np.repeat(master, m))), shape)
+            by_rthick = sparse.csr_matrix((by_q.ravel(), (np.arange(n * m), np.repeat(np.arange(n), m))), (n * m, n))
+            if table == "coord_xy":
+                shaped = self.shape_partials(f.reshape(n, -1, 2), rthick)
+                by_table, by_master, by_rthick = shaped @ by_table, shaped @ by_master, shaped @ by_rthick
+            J[of, table] = by_table
+            for k, v in thickness.items():
+                J[of, k] = by_rthick @ v
+            J[of, "rthick_master"] = by_master + J.get((of, "rthick_master"), 0.0 * by_master)
+        return J
+
+    def shape_partials(self, xy, rthick):
+        """Derivatives of the final coordinates by the interpolated ones: leading edge at zero, unit chord, trailing edge."""
+        n, m = xy.shape[:2]
+        index = np.arange(xy.size).reshape(xy.shape)
+        i = np.arange(n)
+        le, te = np.argmin(xy[:, :, 0], axis=1), np.argmax(xy[:, :, 0], axis=1)
+        chord = (xy[i, te, 0] - xy[i, le, 0])[:, np.newaxis, np.newaxis]
+        xy = (xy - xy[i, le][:, np.newaxis, :]) / chord
+        at = lambda points, c: np.broadcast_to(index[i, points, c][:, np.newaxis, np.newaxis], xy.shape)
+        entries = [
+            (1.0 / chord, index),
+            (-1.0 / chord, np.broadcast_to(index[i, le][:, np.newaxis, :], xy.shape)),
+            (-xy / chord, at(te, 0)),
+            (xy / chord, at(le, 0)),
+        ]
+        values = np.concatenate([np.broadcast_to(v, xy.shape).ravel() for v, _ in entries])
+        cols = np.concatenate([c.ravel() for _, c in entries])
+        scaled = sparse.csr_matrix((values, (np.tile(index.ravel(), len(entries)), cols)), (xy.size, xy.size))
+
+        keep = np.ones(xy.size)
+        rows, cols, values = [], [], []
+        for i in np.flatnonzero(rthick < 0.4):
+            for r, c, v in trailing_edge_partials(xy[i]):
+                keep[index[i].ravel()[r]] = 0.0
+                rows.append(index[i].ravel()[r])
+                cols.append(index[i].ravel()[c])
+                values.append(v)
+        smooth = sparse.diags(keep).tocsr()
+        if rows:
+            entries = np.concatenate(values), (np.concatenate(rows), np.concatenate(cols))
+            smooth = smooth + sparse.csr_matrix(entries, smooth.shape)
+        return smooth @ scaled
 
 
 class Compute_Coord_XY_Dim(ExplicitComponent):
@@ -1071,8 +1290,10 @@ class Compute_Coord_XY_Dim(ExplicitComponent):
         outputs["coord_xy_dim_twisted"] = coord_xy_twist
 
         # Integrate along span for surface area
-        wetted_chord = coord_xy_dim[:, :, 1].max(axis=1) - coord_xy_dim[:, :, 1].min(axis=1)
-        projected_chord = coord_xy_twist[:, :, 1].max(axis=1) - coord_xy_twist[:, :, 1].min(axis=1)
+        i = np.arange(self.n_span)
+        wetted_chord, projected_chord = [
+            y[i, np.argmax(y, axis=1)] - y[i, np.argmin(y, axis=1)] for y in (coord_xy_dim[:, :, 1], coord_xy_twist[:, :, 1])
+        ]
         try:
             # Numpy v1/2 clash
             outputs["wetted_area"] = np.trapezoid(wetted_chord, inputs["ref_axis"][:, 2])
@@ -1080,6 +1301,56 @@ class Compute_Coord_XY_Dim(ExplicitComponent):
         except AttributeError:
             outputs["wetted_area"] = np.trapz(wetted_chord, inputs["ref_axis"][:, 2])
             outputs["projected_area"] = np.trapz(projected_chord, inputs["ref_axis"][:, 2])
+
+    def setup_partials(self):
+        n, m = self.n_span, self.n_xy
+        station = np.repeat(np.arange(n), m)
+        x, y = 2 * np.arange(n * m), 2 * np.arange(n * m) + 1
+        both = np.repeat(np.arange(n), 2 * m)
+        self.declare_partials("coord_xy_dim", "coord_xy_interp", rows=np.arange(2 * n * m), cols=np.arange(2 * n * m))
+        self.declare_partials("coord_xy_dim", "chord", rows=np.arange(2 * n * m), cols=both)
+        self.declare_partials("coord_xy_dim", "section_offset_y", rows=x, cols=station, val=-1.0)
+        self.declare_partials("coord_xy_dim_twisted", "coord_xy_interp", rows=np.r_[x, x, y, y], cols=np.r_[x, y, y, x])
+        self.declare_partials("coord_xy_dim_twisted", ["chord", "section_offset_y", "twist"], rows=np.arange(2 * n * m), cols=both)
+        self.declare_partials("wetted_area", ["coord_xy_interp", "chord"])
+        self.declare_partials("projected_area", ["coord_xy_interp", "chord", "twist"])  # the offset moves all points of a section
+        self.declare_partials(["wetted_area", "projected_area"], "ref_axis", rows=np.zeros(n, dtype=int), cols=3 * np.arange(n) + 2)
+
+    def compute_partials(self, inputs, partials):
+        i = np.arange(self.n_span)
+        chord, xy, z = inputs["chord"][:, np.newaxis], inputs["coord_xy_interp"], inputs["ref_axis"][:, 2]
+        twist = np.deg2rad(inputs["twist"])[:, np.newaxis]
+        cos, sin = np.cos(twist), np.sin(twist)
+        partials["coord_xy_dim", "coord_xy_interp"] = np.repeat(chord, 2 * self.n_xy)
+        partials["coord_xy_dim", "chord"] = xy.ravel()
+
+        x, y = xy[:, :, 0] * chord - inputs["section_offset_y"][:, np.newaxis], xy[:, :, 1] * chord
+        twisted = np.stack([x * cos - y * sin, y * cos + x * sin], axis=2)
+        by_chord = np.stack([xy[:, :, 0] * cos - xy[:, :, 1] * sin, xy[:, :, 1] * cos + xy[:, :, 0] * sin], axis=2)
+        by_offset = np.stack(np.broadcast_arrays(-cos, -sin, x)[:2], axis=2)
+        by_twist = np.stack([-twisted[:, :, 1], twisted[:, :, 0]], axis=2) * np.pi / 180.0
+        diagonal, side = np.repeat(chord * cos, self.n_xy), np.repeat(chord * sin, self.n_xy)
+        partials["coord_xy_dim_twisted", "coord_xy_interp"] = np.r_[diagonal, -side, diagonal, side]
+        partials["coord_xy_dim_twisted", "chord"] = by_chord.ravel()
+        partials["coord_xy_dim_twisted", "section_offset_y"] = by_offset.ravel()
+        partials["coord_xy_dim_twisted", "twist"] = by_twist.ravel()
+
+        for of, height in (("wetted_area", y), ("projected_area", twisted[:, :, 1])):
+            top, bottom = np.argmax(height, axis=1), np.argmin(height, axis=1)
+            across = lambda v: v[i, top] - v[i, bottom]
+            weights, partials[of, "ref_axis"] = trapezoid_partials(across(height), z)
+            by_xy = np.zeros(xy.shape)
+            if of == "wetted_area":
+                partials[of, "chord"] = weights * across(xy[:, :, 1])
+                by_xy[i, top, 1] += weights * chord[:, 0]
+                by_xy[i, bottom, 1] -= weights * chord[:, 0]
+            else:
+                partials[of, "chord"] = weights * across(by_chord[:, :, 1])
+                partials[of, "twist"] = weights * across(by_twist[:, :, 1])
+                for point, sign in ((top, 1.0), (bottom, -1.0)):
+                    by_xy[i, point, 0] += sign * weights * (chord * sin)[:, 0]
+                    by_xy[i, point, 1] += sign * weights * (chord * cos)[:, 0]
+            partials[of, "coord_xy_interp"] = by_xy.ravel()
 
 
 class Blade_Lofted_Shape(ExplicitComponent):
@@ -1127,6 +1398,13 @@ class Blade_Lofted_Shape(ExplicitComponent):
                 outputs["3D_shape"],
                 header="\t point number [-]\t\t\t\t x [m] \t\t\t\t\t y [m]  \t\t\t\t z [m] \t\t\t\t The coordinate system follows the BeamDyn one.",
             )
+
+    def setup_partials(self):
+        n = self.n_span * self.n_xy
+        points, station = np.arange(n), np.repeat(np.arange(self.n_span), self.n_xy)
+        self.declare_partials("3D_shape", "coord_xy_dim_twisted", rows=np.r_[4 * points + 1, 4 * points + 2], cols=np.r_[2 * points + 1, 2 * points], val=1.0)
+        rows, cols = [np.concatenate([a * v + k + b for k in range(3)]) for a, v, b in ((4, points, 1), (3, station, 0))]
+        self.declare_partials("3D_shape", "ref_axis", rows=rows, cols=cols, val=1.0)
 
 
 class Blade_Structure(om.Group):
@@ -1241,7 +1519,8 @@ class Blade_Structure(om.Group):
             promotes=["*"],
         )
 
-class Place_Webs_Caps(ExplicitComponent):
+
+class Place_Webs_Caps(SparseComponent):
     def initialize(self):
         self.options.declare("rotorse_options")
 
@@ -1329,34 +1608,7 @@ class Place_Webs_Caps(ExplicitComponent):
 
             # get coordinates of the two profiles at 10% and 90% span and find the x location of max thickness for each of the two profiles
             for i in range(2):
-                x = inputs["coord_xy_dim"][id[i], :, 0]
-                y = inputs["coord_xy_dim"][id[i], :, 1]
-                # find LE and chord
-                i_le = np.argmin(x)
-                x_le = x[i_le]
-                x_te = np.max(x) # robust TE x
-                chord = x_te - x_le
-                # Split profile into the two sides at LE
-                x1, y1 = x[:i_le+1], y[:i_le+1]
-                x2, y2 = x[i_le:], y[i_le:] 
-                # Make both sides increasing in x for interpolation
-                if x1[0] > x1[-1]:
-                    x1, y1 = x1[::-1], y1[::-1]
-                if x2[0] > x2[-1]:
-                    x2, y2 = x2[::-1], y2[::-1]
-                # Common x-range where both sides exist
-                x_min = max(x1.min(), x2.min())
-                x_max = min(x1.max(), x2.max())
-                xq = np.linspace(x_min, x_max, int(1e+3))
-
-                y1q = np.interp(xq, x1, y1)
-                y2q = np.interp(xq, x2, y2)
-
-                thickness = np.abs(y1q - y2q)
-                i_tmax = np.argmax(thickness)
-
-                # t_max = thickness[i_tmax] # max thickness [m]
-                x_tmax[i] = xq[i_tmax] # x-location [m]
+                x_tmax[i] = self.max_thickness(inputs["coord_xy_dim"][id[i]])[0]
 
             # Interpolate with constant slope extrapolation outside [0.1, 0.9]
             s_ref = inputs["s"][id]
@@ -1370,8 +1622,9 @@ class Place_Webs_Caps(ExplicitComponent):
             x_tmax_interp[mask_above] = x_tmax[1] + slope * (inputs["s"][mask_above] - s_ref[1])
 
             # Distance between the webs, with constant slope extrapolation
-            le_coord = inputs["coord_xy_dim"][:, :, 0].min(axis=1)
-            te_coord = inputs["coord_xy_dim"][:, :, 0].max(axis=1)
+            x = inputs["coord_xy_dim"][:, :, 0]
+            le_coord = x[np.arange(self.n_span), np.argmin(x, axis=1)]
+            te_coord = x[np.arange(self.n_span), np.argmax(x, axis=1)]
             distance_webs = np.abs(inputs["web_offset"][1, id] - inputs["web_offset"][0, id])
             slope = (distance_webs[1] - distance_webs[0]) / (s_ref[1] - s_ref[0])
             distance_webs_interp = np.interp(inputs["s"], s_ref, distance_webs)
@@ -1418,6 +1671,109 @@ class Place_Webs_Caps(ExplicitComponent):
             outputs["web_offset_adjusted"] = inputs["web_offset"]
             outputs["layer_offset_adjusted"] = inputs["layer_offset"]
             outputs["layer_width_adjusted"] = inputs["layer_width"]
+
+    def setup_partials(self):
+        if self.place_webs_caps:
+            self.declare_partials("web_offset_adjusted", ["s", "web_offset", "coord_xy_dim"])
+            self.declare_partials("layer_offset_adjusted", ["s", "coord_xy_dim"])
+            self.declare_partials("layer_width_adjusted", ["layer_width", "coord_xy_dim"])
+        else:
+            for k in ("web_offset", "layer_offset", "layer_width"):
+                self.declare_partials(k + "_adjusted", k)
+
+    def jacobian(self, inputs, discrete_inputs):
+        if not self.place_webs_caps:
+            return {(k + "_adjusted", k): sparse.eye(inputs[k].size, format="csr") for k in ("web_offset", "layer_offset", "layer_width")}
+
+        # Quantities at all stations, with their derivatives in sparse matrices that have a column for each s, web offset
+        # and coordinate
+        n, s, xy = self.n_span, inputs["s"], inputs["coord_xy_dim"]
+        names = ["s", "web_offset", "coord_xy_dim"]
+        ends = np.cumsum([0] + [inputs[k].size for k in names])
+        entries = lambda values, rows, cols: sparse.csr_matrix((np.ravel(values), (np.ravel(rows), np.ravel(cols))), (n, ends[-1]))
+        scale = lambda v, d: sparse.diags(np.broadcast_to(v, n)) @ d
+        stations = np.arange(n)
+        x_at = lambda station, point: ends[2] + 2 * (station * self.n_xy + point)
+
+        i_le, i_te = np.argmin(xy[:, :, 0], axis=1), np.argmax(xy[:, :, 0], axis=1)
+        le, te = xy[stations, i_le, 0], xy[stations, i_te, 0]
+        d_le, d_te = (entries(np.ones(n), stations, x_at(stations, i)) for i in (i_le, i_te))
+
+        # Values at the two reference stations, and the straight line through them
+        ref = np.array([np.argmin(np.abs(s - 0.1)), np.argmin(np.abs(s - 0.9))])
+        span = s[ref[1]] - s[ref[0]]
+        t = (s - s[ref[0]]) / span
+
+        def line(v, cols, values):
+            """Line through the values v, whose derivatives have the given columns and values."""
+            d = entries((v[1] - v[0]) / span * np.array([np.ones(n), t - 1.0, -t]).T, np.repeat(stations, 3), np.array([stations, 0 * stations + ref[0], 0 * stations + ref[1]]).T)
+            for weight, c, dv in zip((1.0 - t, t), cols, values):
+                d = d + entries(np.outer(weight, dv), np.repeat(stations, len(dv)), np.tile(c, n))
+            return v[0] * (1.0 - t) + v[1] * t, d
+
+        v, cols, values = np.zeros(2), [], []
+        for k, i in enumerate(ref):
+            v[k], points, weights = self.max_thickness(xy[i])
+            cols.append(x_at(i, points))
+            values.append(weights)
+        x, d_x = line(v, cols, values)
+        webs = inputs["web_offset"][:2, ref]
+        sign = np.sign(webs[1] - webs[0])
+        distance, d_distance = line(
+            np.abs(webs[1] - webs[0]), [ends[1] + np.array([i, n + i]) for i in ref], [np.array([-1.0, 1.0]) * k for k in sign]
+        )
+
+        # The factor that makes the webs fit is set by one station
+        front = np.where(x - le < te - x, 1.0, np.where(x - le > te - x, 0.0, 0.5))
+        room = np.minimum(x - le, te - x) - 0.05 * (te - le)
+        d_room = scale(2.0 * front - 1.0, d_x) + scale(0.05 - front, d_le) + scale(0.95 - front, d_te)
+        need = 0.5 * np.maximum(distance, 1e-6)
+        i = np.argmin(room / need)
+        factor = room[i] / need[i]
+        if 0.1 <= factor < 1.0:
+            d_need = 0.5 * d_distance[i] if distance[i] > 1e-6 else 0.0 * d_distance[i]
+            d_factor = d_room[i] / need[i] - factor / need[i] * d_need
+            d_distance = factor * d_distance + sparse.csr_matrix(distance[:, np.newaxis]) @ d_factor
+        else:
+            d_distance = min(max(factor, 0.1), 1.0) * d_distance
+
+        d_web, d_offset, d_width, own_width = [], [], [], np.ones((self.n_layers, n))
+        nothing = sparse.csr_matrix((n, ends[-1]))
+        for j in range(self.n_webs):
+            built = discrete_inputs["build_web"][j]
+            d_web.append(d_x + (j / (self.n_webs - 1) - 0.5) * d_distance if built else nothing)
+        for j in range(self.n_layers):
+            if discrete_inputs["build_layer"][j] in [1, 2]:
+                half, margin = 0.5 * inputs["layer_width"][j], 0.05 * (te - le)
+                reduced = (x - half < le + margin) | (x + half > te - margin)
+                own_width[j] = ~reduced
+                d_offset.append(d_x)
+                d_width.append(scale(0.9 * reduced, d_te - d_le))
+            else:
+                d_offset.append(nothing)
+                d_width.append(nothing)
+        J = {("layer_width_adjusted", "layer_width"): sparse.diags(own_width.ravel()).tocsr()}
+        for of, rows in (("web_offset_adjusted", d_web), ("layer_offset_adjusted", d_offset), ("layer_width_adjusted", d_width)):
+            rows = sparse.vstack(rows, format="csc")
+            for k, wrt in enumerate(names):
+                if (of, wrt) not in (("layer_offset_adjusted", "web_offset"), ("layer_width_adjusted", "web_offset"), ("layer_width_adjusted", "s")):
+                    J[of, wrt] = rows[:, ends[k] : ends[k + 1]].tocsr()
+        return J
+
+    @staticmethod
+    def max_thickness(xy):
+        """Position of the maximum thickness of a profile, and the points and weights whose sum it is."""
+        x, y = xy[:, 0], xy[:, 1]
+        i_le = np.argmin(x)
+        # Common x-range of the two sides, which both start at the leading edge
+        side1, side2 = np.arange(i_le, -1, -1), np.arange(i_le, len(x))
+        i_te = min(side1[np.argmax(x[side1])], side2[np.argmax(x[side2])], key=lambda i: np.real(x[i]))
+        n = int(1e3)
+        xq = np.linspace(x[i_le], x[i_te], n)
+        i_tmax = np.argmax(np.abs(np.interp(xq, x[side1], y[side1]) - np.interp(xq, x[side2], y[side2])))
+        weight = i_tmax / (n - 1)
+        return xq[i_tmax], np.array([i_le, i_te]), np.array([1.0 - weight, weight])
+
 
 class Compute_Blade_Structure(ExplicitComponent):
     def initialize(self):
@@ -1536,29 +1892,26 @@ class Compute_Blade_Structure(ExplicitComponent):
             for i in range(self.n_span):
 
                 xy_coord_i = inputs["coord_xy_dim"][i, :, :]
-                idx_le = np.argmin(xy_coord_i[:, 0])
-                theta = np.deg2rad(inputs["web_rotation"][j])
-                rotation_matrix = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
-                xy_coord_rotated = xy_coord_i @ rotation_matrix.T
                 web_offset = inputs["web_offset_adjusted"][j, i]
-                idx_web_ss = np.argmin(np.abs(xy_coord_rotated[:idx_le, 0] - web_offset))
-                idx_web_ps = np.argmin(np.abs(xy_coord_rotated[idx_le:, 0] - web_offset)) + idx_le
+                idx_web_ss, idx_web_ps = [
+                    self.nearest_point(xy_coord_i, inputs["web_rotation"][j], web_offset, side) for side in (1, 2)
+                ]
                 xy_arc_i = arc_length(xy_coord_i)
                 web_start_nd[j, i] = xy_arc_i[idx_web_ss] / xy_arc_i[-1]
                 web_end_nd[j, i] = xy_arc_i[idx_web_ps] / xy_arc_i[-1]
 
-        if np.any(web_start_nd < 0):
+        if np.any(np.real(web_start_nd) < 0):
             logger.debug("Web start points must be larger than 0. Setting the value to 0.")
-            web_start_nd[web_start_nd < 0] = 0
-        if np.any(web_start_nd > 1):
+            web_start_nd[np.real(web_start_nd) < 0] = 0
+        if np.any(np.real(web_start_nd) > 1):
             logger.debug("Web start points must be smaller than 1. Setting the value to 1.")
-            web_start_nd[web_start_nd > 1] = 1
-        if np.any(web_end_nd < 0):
+            web_start_nd[np.real(web_start_nd) > 1] = 1
+        if np.any(np.real(web_end_nd) < 0):
             logger.debug("Web end points must be larger than 0. Setting the value to 0.")
-            web_end_nd[web_end_nd < 0] = 0
-        if np.any(web_end_nd > 1):
+            web_end_nd[np.real(web_end_nd) < 0] = 0
+        if np.any(np.real(web_end_nd) > 1):
             logger.debug("Web end points must be smaller than 1. Setting the value to 1.")
-            web_end_nd[web_end_nd > 1] = 1
+            web_end_nd[np.real(web_end_nd) > 1] = 1
 
         outputs["web_start_nd"] = web_start_nd
         outputs["web_end_nd"] = web_end_nd
@@ -1573,15 +1926,9 @@ class Compute_Blade_Structure(ExplicitComponent):
                 for i in range(self.n_span):
 
                     xy_coord_i = inputs["coord_xy_dim"][i, :, :]
-                    idx_le = np.argmin(xy_coord_i[:, 0])
-                    theta = np.deg2rad(inputs["layer_rotation"][j])
-                    rotation_matrix = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
-                    xy_coord_rotated = xy_coord_i @ rotation_matrix.T
                     layer_offset = inputs["layer_offset_adjusted"][j, i]
-                    if discrete_inputs["build_layer"][j] == 1:  # suction side
-                        idx_layer = np.argmin(np.abs(xy_coord_rotated[:idx_le, 0] - layer_offset))
-                    else:  # pressure side
-                        idx_layer = np.argmin(np.abs(xy_coord_rotated[idx_le:, 0] - layer_offset)) + idx_le
+                    side = discrete_inputs["build_layer"][j]
+                    idx_layer = self.nearest_point(xy_coord_i, inputs["layer_rotation"][j], layer_offset, side)
                     xy_arc_i = arc_length(xy_coord_i)
                     arc_L_i = xy_arc_i[-1]
                     width_i = inputs["layer_width_adjusted"][j, i]
@@ -1626,21 +1973,108 @@ class Compute_Blade_Structure(ExplicitComponent):
                 layer_start_nd[j, :] = layer_end_nd[int(discrete_inputs["index_layer_start"][j]), :]
                 layer_end_nd[j, :] = layer_start_nd[int(discrete_inputs["index_layer_end"][j]), :]
 
-        if np.any(layer_start_nd < 0):
+        if np.any(np.real(layer_start_nd) < 0):
             logger.debug("Layer start points must be larger than 0. Setting the value to 0.")
-            layer_start_nd[layer_start_nd < 0] = 0
-        if np.any(layer_start_nd > 1):
+            layer_start_nd[np.real(layer_start_nd) < 0] = 0
+        if np.any(np.real(layer_start_nd) > 1):
             logger.debug("Layer start points must be smaller than 1. Setting the value to 1.")
-            layer_start_nd[layer_start_nd > 1] = 1
-        if np.any(layer_end_nd < 0):
+            layer_start_nd[np.real(layer_start_nd) > 1] = 1
+        if np.any(np.real(layer_end_nd) < 0):
             logger.debug("Layer end points must be larger than 0. Setting the value to 0.")
-            layer_end_nd[layer_end_nd < 0] = 0
-        if np.any(layer_end_nd > 1):
+            layer_end_nd[np.real(layer_end_nd) < 0] = 0
+        if np.any(np.real(layer_end_nd) > 1):
             logger.debug("Layer end points must be smaller than 1. Setting the value to 1.")
-            layer_end_nd[layer_end_nd > 1] = 1
+            layer_end_nd[np.real(layer_end_nd) > 1] = 1
 
         outputs["layer_start_nd"] = layer_start_nd
         outputs["layer_end_nd"] = layer_end_nd
+
+    @staticmethod
+    def nearest_point(xy, rotation, offset, side):
+        """Index of the profile point on a side, 1 for suction and 2 for pressure, that is closest to an offset."""
+        idx_le = np.argmin(xy[:, 0])
+        theta = np.deg2rad(rotation)
+        rotation_matrix = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+        x = (xy @ rotation_matrix.T)[:, 0]
+        if side == 1:
+            return np.argmin(np.abs(x[:idx_le] - offset))
+        return np.argmin(np.abs(x[idx_le:] - offset)) + idx_le
+
+    def setup_partials(self):
+        """Webs and layers sit at the nearest points of the profiles, so that they do not depend on offsets and rotations."""
+        n, m = self.n_span, 2 * self.n_xy
+        for name, count in (("web", self.n_webs), ("layer", self.n_layers)):
+            rows = np.repeat(np.arange(count * n), m)
+            cols = np.tile(np.arange(n * m), count)
+            self.declare_partials([name + "_start_nd", name + "_end_nd"], "coord_xy_dim", rows=rows, cols=cols)
+
+        # A layer can start and end at others, which are only known when the model runs
+        layer, other, station = [v.ravel() for v in np.meshgrid(np.arange(self.n_layers), np.arange(self.n_layers), np.arange(n), indexing="ij")]
+        self.declare_partials(
+            ["layer_start_nd", "layer_end_nd"], ["layer_start_nd_yaml", "layer_end_nd_yaml", "layer_width_adjusted"],
+            rows=layer * n + station, cols=other * n + station,
+        )  # fmt: skip
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n, xy = self.n_span, inputs["coord_xy_dim"]
+        directions = arc_directions(xy)
+        arcs = np.array([arc_length(p) for p in xy])
+        length = arcs[:, -1]
+        d_length = np.array([arc_partials(d, self.n_xy - 1) for d in directions])
+
+        def position(i, point):
+            """Relative position of a point of the profile and its derivatives by the coordinates."""
+            s = arcs[i, point] / length[i]
+            return s, (arc_partials(directions[i], point) - s * d_length[i]) / length[i]
+
+        for of, side in (("web_start_nd", 1), ("web_end_nd", 2)):
+            d_xy = np.zeros((self.n_webs,) + xy.shape)
+            for j in range(self.n_webs):
+                for i in range(n):
+                    point = self.nearest_point(xy[i], inputs["web_rotation"][j], inputs["web_offset_adjusted"][j, i], side)
+                    d_xy[j, i] = position(i, point)[1]
+            partials[of, "coord_xy_dim"] = d_xy.ravel()
+
+        # Values and derivatives of the start and the end of the layers, in this order along the first axis
+        k, width = self.n_layers, inputs["layer_width_adjusted"]
+        value = np.zeros((2, k, n))
+        d_xy = np.zeros((2, k) + xy.shape)
+        d_yaml, d_width = np.zeros((2, 2, k, k, n)), np.zeros((2, k, k, n))  # by the values of the other layers, second to last
+        for j, build in enumerate(discrete_inputs["build_layer"]):
+            if build == 0:
+                for e, name in enumerate(("layer_start_nd_yaml", "layer_end_nd_yaml")):
+                    value[e, j] = inputs[name][j]
+                    d_yaml[e, e, j, j] = 1.0
+            elif build in (1, 2, 3, 4, 5):
+                # Start and end are position + weight * width / length
+                weights = {4: (0.0, 1.0), 5: (-1.0, 0.0)}.get(build, (-0.5, 0.5))
+                for i in range(n):
+                    if build == 3:
+                        point = np.argmin(xy[i, :, 0])
+                    elif build == 4:
+                        point = 0
+                    elif build == 5:
+                        point = self.n_xy - 1
+                    else:
+                        point = self.nearest_point(xy[i], inputs["layer_rotation"][j], inputs["layer_offset_adjusted"][j, i], build)
+                    s, d_s = position(i, point)
+                    for e, weight in enumerate(weights):
+                        value[e, j, i] = s + weight * width[j, i] / length[i]
+                        d_xy[e, j, i] = d_s - weight * width[j, i] / length[i] ** 2 * d_length[i]
+                        d_width[e, j, j, i] = weight / length[i]
+            elif build == 6:
+                for e, name in enumerate(("index_layer_start", "index_layer_end")):
+                    other = int(discrete_inputs[name][j])
+                    value[e, j], d_xy[e, j] = value[1 - e, other], d_xy[1 - e, other]
+                    d_yaml[e, :, j], d_width[e, j] = d_yaml[1 - e, :, other], d_width[1 - e, other]
+
+        inside = (value >= 0.0) & (value <= 1.0)
+        for e, of in enumerate(("layer_start_nd", "layer_end_nd")):
+            partials[of, "coord_xy_dim"] = (d_xy[e] * inside[e][:, :, np.newaxis, np.newaxis]).ravel()
+            free = inside[e][:, np.newaxis, :]
+            partials[of, "layer_start_nd_yaml"] = (d_yaml[e, 0] * free).ravel()
+            partials[of, "layer_end_nd_yaml"] = (d_yaml[e, 1] * free).ravel()
+            partials[of, "layer_width_adjusted"] = (d_width[e] * free).ravel()
 
 
 class Hub(om.Group):
@@ -1996,8 +2430,6 @@ class Compute_Grid(ExplicitComponent):
             desc="Foundation height in respect to the ground level.",
         )
 
-        # Declare all partial derivatives.
-
     def compute(self, inputs, outputs):
         # Compute tower height and tower length (a straight tower will be high as long)
         outputs["foundation_height"] = inputs["ref_axis"][0, 2]
@@ -2007,6 +2439,21 @@ class Compute_Grid(ExplicitComponent):
 
         if myarc[-1] > 0.0:
             outputs["s"] = myarc / myarc[-1]
+
+    def setup_partials(self):
+        n = self.options["n_height"]
+        self.declare_partials("foundation_height", "ref_axis", rows=[0], cols=[2], val=1.0)
+        self.declare_partials("height", "ref_axis", rows=[0, 0], cols=[2, 3 * n - 1], val=[-1.0, 1.0])
+        self.declare_partials(["length", "s"], "ref_axis")
+
+    def compute_partials(self, inputs, partials):
+        n = self.options["n_height"]
+        directions = arc_directions(inputs["ref_axis"])
+        arcs = arc_length(inputs["ref_axis"])
+        d_arcs = np.array([arc_partials(directions, i).ravel() for i in range(n)])
+        partials["length", "ref_axis"] = d_arcs[-1]
+        if arcs[-1] > 0.0:
+            partials["s", "ref_axis"] = (d_arcs - np.outer(arcs / arcs[-1], d_arcs[-1])) / arcs[-1]
 
 
 class Monopile(om.Group):
@@ -2312,6 +2759,19 @@ class NodeDVs(ExplicitComponent):
 
         outputs["location"] = xyz
 
+    def setup_partials(self):
+        opt = self.options["options"]
+        n = 3 * opt["n_joints"]
+        source = np.full(n, -1, dtype=int).reshape((-1, 3))  # the last design variable that sets a coordinate
+        for i, linked_node_dict in enumerate(opt["design_variable_data"]):
+            source[linked_node_dict["indices"], linked_node_dict["dimension"]] = i
+        free = np.flatnonzero(source < 0)
+        if len(free) > 0:
+            self.declare_partials("location", "location_in", rows=free, cols=free, val=1.0)
+        for i in np.unique(source[source >= 0]):
+            rows = np.flatnonzero(source == i)
+            self.declare_partials("location", f"jointdv_{i}", rows=rows, cols=np.zeros(len(rows), dtype=int), val=1.0)
+
 
 # Component that interpolates the diameter/thickness nodes to all of the other points needed in the member discretization
 # TODO: This can be cleaned by generalizing the variables, set variables as options and loop all required variables to interpolate
@@ -2386,6 +2846,38 @@ class MemberGrid(ExplicitComponent):
 
         for k in range(n_layers):
             outputs["layer_thickness"][k, :] = PchipInterpolator(s_in, inputs["layer_thickness_in"][k, :])(s_grid)
+
+    def setup_partials(self):
+        n_layers, n_height, n_geom = (self.options[k] for k in ("n_layers", "n_height", "n_geom"))
+        grid = np.arange(n_height)
+        for of, wrt in self.interpolated():
+            self.declare_partials(of, [wrt, "s_in"])
+            self.declare_partials(of, "s_grid", rows=grid, cols=grid)
+        layer, i, k = [v.ravel() for v in np.meshgrid(np.arange(n_layers), grid, np.arange(n_geom), indexing="ij")]
+        rows = layer * n_height + i
+        self.declare_partials("layer_thickness", "layer_thickness_in", rows=rows, cols=layer * n_geom + k)
+        self.declare_partials("layer_thickness", "s_in", rows=rows, cols=k)
+        self.declare_partials("layer_thickness", "s_grid", rows=np.arange(n_layers * n_height), cols=np.tile(grid, n_layers))
+
+    def interpolated(self):
+        """Names of the outputs and inputs, without the layers."""
+        if self.options["member_shape"] == "circular":
+            geometry, coefficients = ["outer_diameter"], ["ca_usr", "cd_usr"]
+        else:
+            geometry, coefficients = ["side_length_a", "side_length_b"], ["ca_usr", "cd_usr", "cay_usr", "cdy_usr"]
+        return [(k, k + "_in") for k in geometry] + [(k + "_grid", k + "_geom") for k in coefficients]
+
+    def compute_partials(self, inputs, partials):
+        s_in, s_grid = inputs["s_in"], inputs["s_grid"]
+        for of, wrt in self.interpolated():
+            if len(inputs[wrt]) > 1:
+                _, partials[of, "s_grid"], partials[of, "s_in"], partials[of, wrt] = pchip_partials(s_in, inputs[wrt], s_grid)
+            else:
+                partials[of, "s_grid"], partials[of, "s_in"], partials[of, wrt] = 0.0, 0.0, 1.0
+        _, by_grid, by_s, by_t = pchip_partials(s_in, inputs["layer_thickness_in"].T, s_grid)
+        partials["layer_thickness", "s_grid"] = by_grid.T.ravel()
+        partials["layer_thickness", "s_in"] = np.moveaxis(by_s, 2, 0).ravel()
+        partials["layer_thickness", "layer_thickness_in"] = np.moveaxis(by_t, 2, 0).ravel()
 
 
 class AggregateJoints(ExplicitComponent):
@@ -2485,7 +2977,7 @@ class AggregateJoints(ExplicitComponent):
                     continue
 
                 iname = memopt["name"][k]
-                s = 0.5 * inputs[f"member{k}_{iname}:s"]
+                s = inputs[f"member{k}_{iname}:s"]
                 Rk = 0.5 * inputs[f"member{k}_{iname}:outer_diameter"]
                 dxyz = joint2xyz - joint1xyz
 
@@ -2532,15 +3024,123 @@ class AggregateJoints(ExplicitComponent):
             Rk = 0.5 * inputs[f"member{k}_{iname}:outer_diameter"]
             s_ghost1 = 0.0
             s_ghost2 = 1.0
-            if intersects[joint1id] > 1 and node_r[joint1id] > Rk[0]:
+            if intersects[joint1id] > 1 and np.real(node_r[joint1id]) > np.real(Rk[0]):
                 s_ghost1 = node_r[joint1id] / hk
-            if intersects[joint2id] > 1 and node_r[joint2id] > Rk[-1]:
+            if intersects[joint2id] > 1 and np.real(node_r[joint2id]) > np.real(Rk[-1]):
                 s_ghost2 = 1.0 - node_r[joint2id] / hk
             outputs[f"member{k}_{iname}:s_ghost1"] = s_ghost1
             outputs[f"member{k}_{iname}:s_ghost2"] = s_ghost2
 
         # Store outputs
         outputs["joints_xyz"] = joints_xyz
+
+    def axial_joints(self):
+        """Index of the joint, index of the member and position in its list for all axial joints, in the order of compute."""
+        opt = self.options["floating_init_options"]
+        name2idx, memopt = opt["joints"]["name2idx"], opt["members"]
+        known, count, out = set(range(opt["joints"]["n_joints"])), opt["joints"]["n_joints"], []
+        members = list(range(memopt["n_members"]))
+        while count < len(name2idx):
+            for k in members[:]:
+                if not {name2idx[memopt["joint1"][k]], name2idx[memopt["joint2"][k]]} <= known:
+                    continue
+                members.remove(k)
+                for a in range(memopt["n_axial_joints"][k]):
+                    out.append((count, k, a))
+                    known.add(count)
+                    count += 1
+        return out
+
+    def setup_partials(self):
+        opt = self.options["floating_init_options"]
+        name2idx, memopt = opt["joints"]["name2idx"], opt["members"]
+        names = [f"member{k}_{name}" for k, name in enumerate(memopt["name"][: memopt["n_members"]])]
+        ends = [[name2idx[memopt[joint][k]] for joint in ("joint1", "joint2")] for k in range(len(names))]
+
+        # Inputs on which the position and the largest radius at the joints depend
+        position, radius = [{"location"} for _ in name2idx], [set() for _ in name2idx]
+        for i, k, _ in self.axial_joints():
+            position[i] = position[ends[k][0]] | position[ends[k][1]] | {names[k] + ":grid_axial_joints"}
+            radius[i] |= {names[k] + ":" + v for v in ("s", "outer_diameter", "grid_axial_joints")}
+        for k, name in enumerate(names):
+            if not memopt["no_intersect"][k]:
+                for i in ends[k]:
+                    radius[i].add(name + ":outer_diameter")
+
+        self.declare_partials("joints_xyz", sorted(set.union(*position)))
+        for name, (i, j) in zip(names, ends):
+            self.declare_partials(name + ":joint1", sorted(position[i]))
+            self.declare_partials(name + ":joint2", sorted(position[j]))
+            self.declare_partials(name + ":height", sorted(position[i] | position[j]))
+            self.declare_partials(name + ":s_ghost1", sorted(position[i] | position[j] | radius[i]))
+            self.declare_partials(name + ":s_ghost2", sorted(position[i] | position[j] | radius[j]))
+
+    def compute_partials(self, inputs, partials):
+        opt = self.options["floating_init_options"]
+        name2idx, memopt = opt["joints"]["name2idx"], opt["members"]
+        n_joints, n_joint_tot, n_members = opt["joints"]["n_joints"], len(name2idx), memopt["n_members"]
+        names = [f"member{k}_{name}" for k, name in enumerate(memopt["name"][:n_members])]
+        ends = [[name2idx[memopt[joint][k]] for joint in ("joint1", "joint2")] for k in range(n_members)]
+
+        # Derivatives have all inputs along the last axis
+        sizes = [inputs[k].size for k in inputs]
+        columns = {k: slice(end - size, end) for k, size, end in zip(inputs, sizes, np.cumsum(sizes))}
+        xyz, d_xyz = np.zeros((n_joint_tot, 3)), np.zeros((n_joint_tot, 3, sum(sizes)))
+        xyz[:n_joints] = inputs["location"]
+        d_xyz[:n_joints, :, columns["location"]] = np.eye(3 * n_joints).reshape(n_joints, 3, -1)
+        for i, other in enumerate(opt["joints"]["relative"][:n_joints]):
+            if other != "origin":
+                dims = np.array(opt["joints"]["relative_dims"][i])
+                for v in (xyz, d_xyz):
+                    v[i][dims] += v[name2idx[other]][dims]
+        for i in np.arange(n_joints)[opt["joints"]["cylindrical"]]:
+            r, (cos, sin) = xyz[i, 0], (f(np.deg2rad(xyz[i, 1])) for f in (np.cos, np.sin))
+            turn = np.array([[cos, -r * sin * np.pi / 180.0], [sin, r * cos * np.pi / 180.0]])
+            xyz[i, :2] = r * cos, r * sin
+            d_xyz[i, :2] = turn @ d_xyz[i, :2]
+
+        radius, d_radius, intersects = np.zeros(n_joint_tot), np.zeros((n_joint_tot, sum(sizes))), np.zeros(n_joint_tot)
+
+        def join(i, r, d_r):
+            """A member with radius r meets joint i; equal radii share the derivative, as in cnumpy.maximum."""
+            if abs(r - radius[i]) <= 1e-14 * min(r, radius[i]):
+                d_radius[i] = 0.5 * (d_radius[i] + d_r)
+            elif r > radius[i]:
+                radius[i], d_radius[i] = r, d_r
+            intersects[i] += 1
+
+        for i, k, a in self.axial_joints():
+            name, (i1, i2) = names[k], ends[k]
+            s_axial = inputs[name + ":grid_axial_joints"][a]
+            xyz[i] = xyz[i1] + s_axial * (xyz[i2] - xyz[i1])
+            d_xyz[i] = (1.0 - s_axial) * d_xyz[i1] + s_axial * d_xyz[i2]
+            d_xyz[i, :, columns[name + ":grid_axial_joints"].start + a] += xyz[i2] - xyz[i1]
+            r, by_q, by_s, by_d = pchip_partials(inputs[name + ":s"], inputs[name + ":outer_diameter"], np.array([s_axial]))
+            d_r = np.zeros(sum(sizes))
+            d_r[columns[name + ":grid_axial_joints"].start + a] = 0.5 * by_q[0]
+            d_r[columns[name + ":s"]], d_r[columns[name + ":outer_diameter"]] = 0.5 * by_s[0], 0.5 * by_d[0]
+            join(i, 0.5 * r[0], d_r)
+
+        for k, name in enumerate(names):
+            if not memopt["no_intersect"][k]:
+                for i, end in zip(ends[k], (0, -1)):
+                    d_r = np.zeros(sum(sizes))
+                    d_r[columns[name + ":outer_diameter"]][end] = 0.5
+                    join(i, 0.5 * inputs[name + ":outer_diameter"][end], d_r)
+
+        J = {"joints_xyz": d_xyz.reshape(3 * n_joint_tot, -1)}
+        for name, (i1, i2) in zip(names, ends):
+            axis = xyz[i2] - xyz[i1]
+            height = np.sqrt(np.sum(axis**2))
+            J[name + ":joint1"], J[name + ":joint2"] = d_xyz[i1], d_xyz[i2]
+            J[name + ":height"] = d_height = axis @ (d_xyz[i2] - d_xyz[i1]) / height
+            for ghost, i, end, sign in ((":s_ghost1", i1, 0, 1.0), (":s_ghost2", i2, -1, -1.0)):
+                inside = intersects[i] > 1 and radius[i] > 0.5 * inputs[name + ":outer_diameter"][end]
+                J[name + ghost] = sign * (d_radius[i] - radius[i] / height * d_height) / height if inside else 0.0 * d_height
+        for of, d in J.items():
+            for wrt, column in columns.items():
+                if (of, wrt) in partials:
+                    partials[of, wrt] = d[..., column]
 
 
 class Mooring(om.Group):
@@ -2593,6 +3193,7 @@ class MooringProperties(ExplicitComponent):
         mooring_init_options = self.options["mooring_init_options"]
         n_lines = mooring_init_options["n_lines"]
         n_design = 1 if mooring_init_options["symmetric"] else n_lines
+        self.line_props = loadLineProps("default")
 
         self.add_input("unstretched_length_in", val=np.zeros(n_design), units="m")
         self.add_input("line_diameter_in", val=np.zeros(n_design), units="m")
@@ -2625,24 +3226,14 @@ class MooringProperties(ExplicitComponent):
 
         for i_line, lm in enumerate(line_mat):
             if lm == "custom":
-                varlist = [
-                    "line_mass_density",
-                    "line_stiffness",
-                    "line_breaking_load",
-                    "line_cost_rate",
-                    "line_transverse_added_mass",
-                    "line_tangential_added_mass",
-                    "line_transverse_drag",
-                    "line_tangential_drag",
-                ]
-                for var in varlist:
-                    outputs[var] = d2 * inputs[var + "_coeff"]
+                for var in self.properties + self.coefficients:
+                    outputs[var][i_line] = d2[i_line] * inputs[var + "_coeff"][i_line]
                 line_props = None
 
             elif lm == "chain_stud":
-                line_props = getLineProps(1e3 * d[i_line] / 1.89, material="chain_studlink", source="default")
+                line_props = getLineProps(1e3 * d[i_line] / 1.89, material="chain_studlink", lineProps=self.line_props)
             else:
-                line_props = getLineProps(1e3 * d[i_line] / 1.8, material="chain", source="default")
+                line_props = getLineProps(1e3 * d[i_line] / 1.8, material="chain", lineProps=self.line_props)
             if line_props is not None:
                 outputs["line_mass_density"][i_line] = line_props["m"]
                 outputs["line_stiffness"][i_line] = line_props["EA"]
@@ -2653,6 +3244,31 @@ class MooringProperties(ExplicitComponent):
                 outputs["line_tangential_added_mass"][i_line] = line_props["CaAx"]
                 outputs["line_transverse_drag"][i_line] = line_props["Cd"]
                 outputs["line_tangential_drag"][i_line] = line_props["CdAx"]
+
+    properties = ["line_mass_density", "line_stiffness", "line_breaking_load", "line_cost_rate"]
+    coefficients = ["line_transverse_added_mass", "line_tangential_added_mass", "line_transverse_drag", "line_tangential_drag"]
+
+    def setup_partials(self):
+        opt = self.options["mooring_init_options"]
+        lines = np.arange(opt["n_lines"])
+        design = 0 * lines if opt["symmetric"] else lines
+        self.declare_partials("line_diameter", "line_diameter_in", rows=lines, cols=design, val=1.0)
+        self.declare_partials("unstretched_length", "unstretched_length_in", rows=lines, cols=design, val=1.0)
+        self.declare_partials(self.properties + self.coefficients, "line_diameter_in", rows=lines, cols=design)
+        custom = np.array([i for i in lines if opt["line_material"][i] == "custom"], dtype=int)
+        if len(custom) > 0:
+            for k in self.properties + self.coefficients:
+                self.declare_partials(k, k + "_coeff", rows=custom, cols=custom)
+
+    def compute_partials(self, inputs, partials):
+        opt = self.options["mooring_init_options"]
+        # Every line only depends on its own diameter
+        by_diameter = self.directional_derivative(inputs, {"line_diameter_in": np.ones(inputs["line_diameter_in"].shape)})
+        d = (inputs["line_diameter_in"] * np.ones(opt["n_lines"]))[[lm == "custom" for lm in opt["line_material"]]]
+        for k in self.properties + self.coefficients:
+            partials[k, "line_diameter_in"] = by_diameter[k]
+            if len(d) > 0:
+                partials[k, k + "_coeff"] = d**2
 
 
 class MooringJoints(ExplicitComponent):
@@ -2716,6 +3332,39 @@ class MooringJoints(ExplicitComponent):
         outputs["fairlead"] = -z_fair  # Positive is defined below the waterline here
         outputs["fairlead_radius"] = np.sqrt(np.sum(node_fair[:, :2] ** 2, axis=1))
         outputs["anchor_radius"] = np.sqrt(np.sum(node_anch[:, :2] ** 2, axis=1))
+
+    def setup_partials(self):
+        self.declare_partials("*", ["nodes_location", "joints_xyz"])
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        mooring_init_options = self.options["options"]["mooring"]
+        idx_map = self.options["options"]["floating"]["joints"]["name2idx"]
+        n_nodes = mooring_init_options["n_nodes"]
+        joints = [idx_map[name] if name != "" else -1 for name in discrete_inputs["nodes_joint_name"][:n_nodes]]
+        own = np.array([k < 0 for k in joints])
+        nodes = np.where(own[:, np.newaxis], inputs["nodes_location"], inputs["joints_xyz"][joints])
+
+        # Derivatives of the nodes, with axes for the node, its coordinate and the inputs
+        d_nodes = {k: np.zeros((n_nodes, 3) + inputs[k].shape) for k in ("nodes_location", "joints_xyz")}
+        for k in range(n_nodes):
+            source, i = ("nodes_location", k) if own[k] else ("joints_xyz", joints[k])
+            d_nodes[source][k, np.arange(3), i, np.arange(3)] = 1.0
+        d_nodes = {k: v.reshape((n_nodes, 3, -1)) for k, v in d_nodes.items()}
+
+        ends = {}
+        for name, kind in (("fairlead", "vessel"), ("anchor", "fixed")):
+            idx = np.flatnonzero(np.array(mooring_init_options["node_type"]) == kind)
+            order = idx[np.argsort(np.arctan2(nodes[idx, 1], nodes[idx, 0]))]
+            ends[name] = order[np.unique(nodes[order], axis=0, return_index=True)[1]]
+        vessel = np.flatnonzero(np.array(mooring_init_options["node_type"]) == "vessel")
+        for wrt, d in d_nodes.items():
+            partials["mooring_nodes", wrt] = d.reshape((3 * n_nodes, -1))
+            partials["fairlead", wrt] = np.tile(-d[vessel, 2].mean(axis=0), (mooring_init_options["n_lines"], 1))
+            for name, idx in ends.items():
+                partials[name + "_nodes", wrt] = d[idx].reshape((3 * len(idx), -1))
+                radius = np.sqrt(np.sum(nodes[idx, :2] ** 2, axis=1))
+                outward = nodes[idx, :2] / np.where(radius > 0.0, radius, 1.0)[:, np.newaxis]
+                partials[name + "_radius", wrt] = np.sum(outward[:, :, np.newaxis] * d[idx, :2], axis=1)
 
 
 class ComputeMaterialsProperties(ExplicitComponent):
@@ -2806,7 +3455,7 @@ class ComputeMaterialsProperties(ExplicitComponent):
             if discrete_inputs["orth"][i] == 1:  # It's a composite
                 # Formula to estimate the fiber volume fraction fvf from the laminate and the fiber densities
                 fvf[i] = (inputs["rho"][i] - density_resin) / (inputs["rho_fiber"][i] - density_resin)
-                if inputs["fvf_from_yaml"][i] > 0.0:
+                if np.real(inputs["fvf_from_yaml"][i]) > 0.0:
                     if np.abs(fvf[i] - inputs["fvf_from_yaml"][i]) > 1e-3:
                         raise ValueError(
                             "Error: the fvf of composite "
@@ -2828,7 +3477,7 @@ class ComputeMaterialsProperties(ExplicitComponent):
                     * outputs["fvf"][i]
                     / (density_resin + ((inputs["rho_fiber"][i] - density_resin) * outputs["fvf"][i]))
                 )
-                if inputs["fwf_from_yaml"][i] > 0.0:
+                if np.real(inputs["fwf_from_yaml"][i]) > 0.0:
                     if np.abs(fwf[i] - inputs["fwf_from_yaml"][i]) > 1e-3:
                         raise ValueError(
                             "Error: the fwf of composite "
@@ -2846,7 +3495,7 @@ class ComputeMaterialsProperties(ExplicitComponent):
 
                 # Formula to estimate the plyt thickness ply_t of a laminate from the aerial density, the laminate density and the fiber weight fraction
                 ply_t[i] = inputs["rho_area_dry"][i] / inputs["rho"][i] / outputs["fwf"][i]
-                if inputs["ply_t_from_yaml"][i] > 0.0:
+                if np.real(inputs["ply_t_from_yaml"][i]) > 0.0:
                     if np.abs(ply_t[i] - inputs["ply_t_from_yaml"][i]) > 1.0e-4:
                         raise ValueError(
                             "Error: the ply_t of composite "
@@ -2863,6 +3512,55 @@ class ComputeMaterialsProperties(ExplicitComponent):
                         outputs["ply_t"][i] = inputs["ply_t_from_yaml"][i]
                 else:
                     outputs["ply_t"][i] = ply_t[i]
+
+    def setup_partials(self):
+        materials = np.arange(self.n_mat)
+        self.declare_partials(["fvf", "fwf", "ply_t"], "rho")  # all depend on the density of the resin
+        self.declare_partials(["fvf", "fwf", "ply_t"], ["rho_fiber", "fvf_from_yaml"], rows=materials, cols=materials)
+        self.declare_partials(["fwf", "ply_t"], "fwf_from_yaml", rows=materials, cols=materials)
+        self.declare_partials("ply_t", ["ply_t_from_yaml", "rho_area_dry"], rows=materials, cols=materials)
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n = self.n_mat
+        resin = [i for i in range(n) if discrete_inputs["name"][i] == "resin"][-1:]
+        r = inputs["rho"][resin[0]] if resin else 0.0
+        wrt = ["rho", "resin", "rho_fiber", "fvf_from_yaml", "fwf_from_yaml", "ply_t_from_yaml", "rho_area_dry"]
+        d = {of: {k: np.zeros(n) for k in wrt} for of in ("fvf", "fwf", "ply_t")}
+        for i in np.flatnonzero(np.asarray(discrete_inputs["orth"]) == 1):
+            rho, fiber, area = (inputs[k][i] for k in ("rho", "rho_fiber", "rho_area_dry"))
+            if inputs["fvf_from_yaml"][i] > 0.0:
+                v = inputs["fvf_from_yaml"][i]
+                d["fvf"]["fvf_from_yaml"][i] = 1.0
+            else:
+                v = (rho - r) / (fiber - r)
+                d["fvf"]["rho"][i] = 1.0 / (fiber - r)
+                d["fvf"]["rho_fiber"][i] = -v / (fiber - r)
+                d["fvf"]["resin"][i] = (v - 1.0) / (fiber - r)
+            if inputs["fwf_from_yaml"][i] > 0.0:
+                w = inputs["fwf_from_yaml"][i]
+                d["fwf"]["fwf_from_yaml"][i] = 1.0
+            else:
+                total = r + (fiber - r) * v
+                w = fiber * v / total
+                for k in wrt:
+                    d["fwf"][k][i] = fiber * r / total**2 * d["fvf"][k][i]
+                d["fwf"]["rho_fiber"][i] += v * r * (1.0 - v) / total**2
+                d["fwf"]["resin"][i] -= fiber * v * (1.0 - v) / total**2
+            if inputs["ply_t_from_yaml"][i] > 0.0:
+                d["ply_t"]["ply_t_from_yaml"][i] = 1.0
+            else:
+                for k in wrt:
+                    d["ply_t"][k][i] = -area / rho / w**2 * d["fwf"][k][i]
+                d["ply_t"]["rho_area_dry"][i] = 1.0 / rho / w
+                d["ply_t"]["rho"][i] -= area / rho**2 / w
+        for of in d:
+            by_rho = np.diag(d[of]["rho"])
+            if resin:
+                by_rho[:, resin[0]] += d[of]["resin"]
+            partials[of, "rho"] = by_rho
+            for k in wrt[2:]:
+                if (of, k) in partials:
+                    partials[of, k] = d[of][k]
 
 
 class Materials(om.Group):
@@ -3071,7 +3769,7 @@ class ComputeHighLevelBladeProperties(ExplicitComponent):
         outputs["blade_ref_axis"][:, 0] = inputs["blade_ref_axis_user"][:, 0]
         outputs["blade_ref_axis"][:, 1] = inputs["blade_ref_axis_user"][:, 1]
         # Scale z if the blade length provided by the user does not match the rotor diameter. D = (blade length + hub radius) * 2
-        if inputs["rotor_diameter_user"] != 0.0:
+        if np.real(inputs["rotor_diameter_user"]) != 0.0:  # not switched by a complex step
             outputs["rotor_diameter"] = inputs["rotor_diameter_user"]
             outputs["blade_ref_axis"][:, 2] = (
                 inputs["blade_ref_axis_user"][:, 2]
@@ -3107,6 +3805,76 @@ class ComputeHighLevelBladeProperties(ExplicitComponent):
                 np.pi * outputs["rotor_diameter"] ** 2.0 / 4.0
             )
         outputs["rotor_solidity"] = outputs["blade_solidity"] * discrete_inputs["n_blades"]
+
+    def setup_partials(self):
+        n = self.options["rotorse_options"]["n_span"]
+        i = np.arange(n)
+        axis, scale = "blade_ref_axis_user", ["rotor_diameter_user", "hub_radius", "cone"]
+        for k, name in enumerate(("prebend", "presweep")):
+            self.declare_partials(name, axis, rows=i, cols=3 * i + k, val=1.0)
+            self.declare_partials(name + "Tip", axis, rows=[0], cols=[3 * (n - 1) + k], val=1.0)
+        z = 3 * i + 2
+        tip = np.full(n - 1, z[-1])  # its z-coordinate scales all others
+        self.declare_partials("blade_ref_axis", axis, rows=np.r_[3 * i, 3 * i + 1, z, z[:-1]], cols=np.r_[3 * i, 3 * i + 1, z, tip])
+        self.declare_partials("blade_ref_axis", scale, rows=3 * i + 2, cols=0 * i)
+        self.declare_partials("r_blade", axis, rows=np.r_[i, i[:-1]], cols=np.r_[z, tip])
+        self.declare_partials("r_blade", scale)
+        self.declare_partials(["rotor_diameter", "Rtip"], axis, rows=[0], cols=[3 * n - 1])
+        self.declare_partials(["rotor_diameter", "Rtip"], scale)
+        self.declare_partials("blade_length", [axis] + scale)
+        self.declare_partials(["blade_solidity", "rotor_solidity"], [axis, "chord"] + scale)
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        axis, diameter, hub = inputs["blade_ref_axis_user"], inputs["rotor_diameter_user"][0], inputs["hub_radius"][0]
+        z, cone, deg = axis[:, 2], np.deg2rad(inputs["cone"][0]), np.pi / 180.0
+        n, tip, cos = len(z), z[-1] + hub, np.cos(cone)
+
+        # Derivatives of the rotor diameter and of the scaled z-coordinates; those by z are those by the one of the tip
+        if diameter != 0.0:
+            factor = diameter / (2.0 * tip * cos)
+            d_diameter = {"tip": 0.0, "hub_radius": 0.0, "cone": 0.0, "rotor_diameter_user": 1.0}
+            by_tip = -z * factor / tip
+            d_z = {"tip": by_tip, "hub_radius": by_tip, "cone": z * factor * np.tan(cone) * deg, "rotor_diameter_user": z * factor / diameter}
+        else:
+            factor, diameter = 1.0, 2.0 * tip * cos
+            d_diameter = {"tip": 2.0 * cos, "hub_radius": 2.0 * cos, "cone": -2.0 * tip * np.sin(cone) * deg, "rotor_diameter_user": 0.0}
+            d_z = {k: np.zeros(n) for k in d_diameter}
+        ones = np.ones(n)
+        new = np.c_[axis[:, :2], z * factor]
+        d_length = arc_partials(arc_directions(new), n - 1)
+        area = np.pi * diameter**2 / 4.0
+        chord, r = inputs["chord"], new[:, 2] + hub
+        by_chord, by_r = trapezoid_partials(chord, r)
+        solidity = np.sum(0.5 * (chord[1:] + chord[:-1]) * np.diff(r)) / area
+
+        d_solidity = {"chord": by_chord / area}
+        for k in ("hub_radius", "cone", "rotor_diameter_user", "tip"):
+            d_r = d_z[k] + (1.0 if k == "hub_radius" else 0.0)
+            d_solidity[k] = by_r @ d_r / area - 2.0 * solidity / diameter * d_diameter[k]
+            if k != "tip":
+                partials["rotor_diameter", k] = d_diameter[k]
+                partials["blade_ref_axis", k] = d_z[k]
+                partials["r_blade", k] = d_r
+                partials["Rtip", k] = d_r[-1]
+                partials["blade_length", k] = d_length[:, 2] @ d_z[k]
+
+        user = "blade_ref_axis_user"
+        partials["rotor_diameter", user] = d_diameter["tip"]
+        by_z = factor * ones
+        by_z[-1] += d_z["tip"][-1]
+        partials["blade_ref_axis", user] = np.r_[ones, ones, by_z, d_z["tip"][:-1]]
+        partials["r_blade", user] = np.r_[by_z, d_z["tip"][:-1]]
+        partials["Rtip", user] = factor + d_z["tip"][-1]
+        by_tip = np.zeros(n)
+        by_tip[-1] = 1.0
+        d_length[:, 2] = factor * d_length[:, 2] + d_length[:, 2] @ d_z["tip"] * by_tip
+        partials["blade_length", user] = d_length.ravel()
+        by_axis = np.zeros((n, 3))
+        by_axis[:, 2] = factor * by_r / area + d_solidity.pop("tip") * by_tip
+        d_solidity[user] = by_axis.ravel()
+        for k, v in d_solidity.items():
+            partials["blade_solidity", k] = v
+            partials["rotor_solidity", k] = v * discrete_inputs["n_blades"]
 
 
 class ComputeHighLevelTowerProperties(ExplicitComponent):
@@ -3152,11 +3920,12 @@ class ComputeHighLevelTowerProperties(ExplicitComponent):
 
     def compute(self, inputs, outputs):
         modeling_options = self.options["modeling_options"]
-        if inputs["hub_height_user"][0] != 0.0:
+        user = np.real(inputs["hub_height_user"][0]) != 0.0  # not switched by a complex step
+        if user:
             outputs["hub_height"] = inputs["hub_height_user"]
 
         if modeling_options["flags"]["tower"]:
-            if inputs["hub_height_user"][0] != 0.0:
+            if user:
                 z_base = inputs["tower_ref_axis_user"][0, 2]
                 z_current = inputs["tower_ref_axis_user"][:, 2] - z_base
                 h_needed = inputs["hub_height_user"] - inputs["distance_tt_hub"] - z_base
@@ -3176,8 +3945,79 @@ class ComputeHighLevelTowerProperties(ExplicitComponent):
                 "The rotor blade extends past the ground or water line. Please adjust hub height and/or rotor diameter."
             )
 
+    def setup_partials(self):
+        self.declare_partials("hub_height", ["hub_height_user", "distance_tt_hub"])
+        if self.options["modeling_options"]["flags"]["tower"]:
+            self.declare_partials("hub_height", "tower_ref_axis_user")
+            self.declare_partials("tower_ref_axis", ["tower_ref_axis_user", "hub_height_user", "distance_tt_hub"])
 
-class Airfoil3DCorrection(ExplicitComponent):
+    def compute_partials(self, inputs, partials):
+        tower, axis = self.options["modeling_options"]["flags"]["tower"], inputs["tower_ref_axis_user"]
+        n = len(axis)
+        user = inputs["hub_height_user"][0] != 0.0
+        partials["hub_height", "hub_height_user"] = 1.0 if user else 0.0
+        partials["hub_height", "distance_tt_hub"] = 1.0 if tower and not user else 0.0
+        if not tower:
+            return
+        d_hub = np.zeros(3 * n)
+        if user:
+            # z_new = z_base + (z - z_base) * needed / current
+            z, base = axis[:, 2], axis[0, 2]
+            current = z[-1] - base
+            factor = (inputs["hub_height_user"][0] - inputs["distance_tt_hub"][0] - base) / current
+            share = (z - base) / current
+            d_axis = np.zeros((n, 3, n, 3))
+            d_axis[np.arange(n), 2, np.arange(n), 2] = factor
+            d_axis[:, 2, 0, 2] += 1.0 - factor - share + share * factor
+            d_axis[:, 2, -1, 2] -= share * factor
+            d_height = np.zeros((n, 3))
+            d_height[:, 2] = share
+        else:
+            d_hub[-1] = 1.0
+            d_axis, d_height = np.eye(3 * n), np.zeros((n, 3))
+        partials["hub_height", "tower_ref_axis_user"] = d_hub
+        partials["tower_ref_axis", "tower_ref_axis_user"] = d_axis.reshape((3 * n, 3 * n))
+        partials["tower_ref_axis", "hub_height_user"] = d_height.ravel()
+        partials["tower_ref_axis", "distance_tt_hub"] = -d_height.ravel()
+
+
+def lift_line_partials(alpha, cl):
+    """Slope of the linear region and angle of zero lift, as in Polar.cl_linear_slope, and their derivatives.
+
+    Returns slope, alpha0, d_slope and d_alpha0; the last two are arrays[2, n] with the derivatives by alpha and by cl.
+    """
+    d_slope, d_alpha0 = np.zeros((2, len(alpha))), np.zeros((2, len(alpha)))
+    alpha0 = _find_alpha0(alpha, cl, _alpha_window_in_bounds(alpha, [-30, 30]))
+    if np.all(cl == cl[0]):
+        return 0.0, alpha0, d_slope, d_alpha0
+    i = np.clip(np.searchsorted(alpha, alpha0, side="right") - 1, 0, len(alpha) - 2)
+    if cl[i] * cl[i + 1] < 0.0:
+        dx, dy = alpha[i + 1] - alpha[i], cl[i + 1] - cl[i]
+        d_alpha0[0, i : i + 2] = cl[i + 1] / dy, -cl[i] / dy
+        d_alpha0[1, i : i + 2] = -dx * cl[i + 1] / dy**2, dx * cl[i] / dy**2
+
+    if np.nanmin(cl) > 0 or np.nanmax(cl) < 0:
+        window = [alpha[0], alpha[-1]]
+    else:
+        window = alpha0 + np.array([-5, +20])
+    window = _alpha_window_in_bounds(alpha, window)
+    region = np.flatnonzero((alpha >= window[0]) & (alpha <= window[1]) & ~np.isnan(cl))
+    y = cl[region]
+    region = region[np.flatnonzero(y == np.min(y))[-1] : np.argmax(y) + 1]
+    if len(region) >= 4:
+        start, end = _find_linear_region(alpha[region], cl[region], max(3, int(len(region) / 2)), alpha0)[2:]
+        region = region[start : end + 1]
+
+    # Least squares fit of a line through alpha0
+    x, y = alpha[region] - alpha0, cl[region]
+    slope = x @ y / (x @ x)
+    by_x = (y - 2.0 * slope * x) / (x @ x)
+    d_slope[0, region], d_slope[1, region] = by_x, x / (x @ x)
+    d_slope -= np.sum(by_x) * d_alpha0
+    return slope, alpha0, d_slope, d_alpha0
+
+
+class Airfoil3DCorrection(SparseComponent):
     def initialize(self):
         self.options.declare("rotorse_options")
 
@@ -3283,3 +4123,80 @@ class Airfoil3DCorrection(ExplicitComponent):
         outputs["cl_corrected"] = cl_corrected
         outputs["cd_corrected"] = cd_corrected
         outputs["cm_corrected"] = cm_corrected
+
+    def setup_partials(self):
+        for k in ("cl", "cd", "cm"):
+            self.declare_partials(k + "_corrected", k)
+        if self.af_correction:
+            self.declare_partials("cl_corrected", ["aoa", "rated_TSR", "r_blade", "rotor_diameter", "chord"])
+
+    def jacobian(self, inputs, discrete_inputs):
+        """Derivatives of Polar.correction3D with its default options: the method of Du and Selig for lift, no change of drag.
+
+        The lift is cl + adj * g * (alpha - alpha0 - cl / slope), with adj from the angle of attack, g from the position on the
+        blade, and slope and alpha0 of the linear region from a few points of the polar.
+        """
+        n_aoa, n_Re = self.n_aoa, self.n_Re
+        size = self.n_span * n_aoa * n_Re
+        J = {(k + "_corrected", k): sparse.eye(size, format="csr") for k in ("cl", "cd", "cm")}
+        if not self.af_correction:
+            return J
+
+        alpha, r, chord = inputs["aoa"], inputs["r_blade"], inputs["chord"]
+        radius, tsr = 0.5 * inputs["rotor_diameter"][0], inputs["rated_TSR"][0]
+        limits = np.array([-180.0, -45.0, -25.0, 25.0, 45.0, 180.0])
+        adj = np.interp(np.radians(alpha), np.radians(limits), [0.0, 0.0, 1.0, 1.0, 0.0, 0.0])
+        adj_alpha = np.array([0.0, 1.0, 0.0, -1.0, 0.0])[np.clip(np.searchsorted(limits, alpha, side="right") - 1, 0, 4)] / 20.0
+
+        index = np.arange(size).reshape(self.n_span, n_aoa, n_Re)
+        diagonal, rows, cols, values = np.ones(index.shape), [], [], []
+        by_alpha = np.zeros((self.n_span, n_Re, n_aoa, n_aoa))
+        by_scalar = {k: np.zeros(index.shape) for k in ("rated_TSR", "r_blade", "rotor_diameter", "chord")}
+        for i in np.flatnonzero(inputs["rthick"] < 0.7):
+            # The factor of Du and Selig in 1/deg, g = pi/180 * (a * c * (1 - p) / (1 + p) - 1), with p = c**e
+            c, position = chord[i] / r[i], r[i] / radius
+            lam = tsr / np.sqrt(1.0 + tsr**2)
+            inner = np.abs(position) <= 1e-4
+            e = 1.0 / lam / (1e-4 if inner else position)
+            p, a = c**e, 1.6 / 0.1267
+            g = np.radians(a * c * (1.0 - p) / (1.0 + p) - 1.0)
+            g_p = -np.radians(a * c * 2.0 / (1.0 + p) ** 2)
+            g_c = np.radians(a * (1.0 - p) / (1.0 + p)) + g_p * e * p / c
+            g_e = g_p * p * np.log(c)
+            d_g = {
+                "rated_TSR": -g_e * e / (tsr * (1.0 + tsr**2)),
+                "r_blade": -g_c * c / r[i] - (0.0 if inner else g_e * e / r[i]),
+                "rotor_diameter": 0.0 if inner else 0.5 * g_e * e / radius,
+                "chord": g_c / r[i],
+            }
+            for j in range(n_Re):
+                cl = inputs["cl"][i, :, j]
+                slope, alpha0, d_slope, d_alpha0 = lift_line_partials(alpha, cl)
+                if np.degrees(np.abs(slope)) <= 1e-4 or g / slope < 0.0:
+                    continue
+                change = g * (alpha - alpha0 - cl / slope)
+                free = adj * (np.abs(change) <= 0.25)
+                diagonal[i, :, j] = 1.0 - g / slope * free
+                by_slope, by_alpha0 = g * cl / slope**2 * free, -g * free
+                for k in by_scalar:
+                    by_scalar[k][i, :, j] = d_g[k] * (alpha - alpha0 - cl / slope) * free
+                block = np.outer(by_slope, d_slope[1]) + np.outer(by_alpha0, d_alpha0[1])
+                m, k = np.nonzero(block)
+                rows.append(index[i, m, j])
+                cols.append(index[i, k, j])
+                values.append(block[m, k])
+                by_alpha[i, j] = np.outer(by_slope, d_slope[0]) + np.outer(by_alpha0, d_alpha0[0])
+                by_alpha[i, j] += np.diag(g * free + np.clip(change, -0.25, 0.25) * adj_alpha)
+
+        J["cl_corrected", "cl"] = sparse.diags(diagonal.ravel()).tocsr()
+        if rows:
+            entries = np.concatenate(values), (np.concatenate(rows), np.concatenate(cols))
+            J["cl_corrected", "cl"] = J["cl_corrected", "cl"] + sparse.csr_matrix(entries, (size, size))
+        J["cl_corrected", "aoa"] = sparse.csr_matrix(np.moveaxis(by_alpha, 1, 2).reshape(size, n_aoa))
+        station = np.repeat(np.arange(self.n_span), n_aoa * n_Re)
+        for k, v in by_scalar.items():
+            if inputs[k].size == 1:
+                J["cl_corrected", k] = sparse.csr_matrix(v.reshape(size, 1))
+            else:
+                J["cl_corrected", k] = sparse.csr_matrix((v.ravel(), (np.arange(size), station)), (size, self.n_span))
+        return J

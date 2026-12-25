@@ -130,6 +130,47 @@ class TestDrag(unittest.TestCase):
 
         assert_check_partials(check, rtol=5e-5, atol=1e-1)
 
+    def check(self, comp, **inputs):
+        prob = om.Problem(reports=False)
+        prob.model.add_subsystem("comp", comp, promotes=["*"])
+        prob.setup(force_alloc_complex=True)
+        for k, v in inputs.items():
+            prob.set_val(k, v)
+        prob.run_model()
+        assert_check_partials(prob.check_partials(out_stream=None, method="cs"), atol=1e-7, rtol=1e-7)
+
+    def test_rectangle_drag(self):
+        """The interpolation goes through the data."""
+        cd, _ = wwd.rectangular_cylinderDrag(np.array([0.5, 1.0, 2.0]))
+        npt.assert_allclose(cd, [1.4, 2.0, 2.2])
+
+    def test_drag_derivs(self):
+        """Coefficients from the user and from the Reynolds number or the aspect ratio, for all components."""
+        n = 6
+        U, A = np.array([-3.0, 0.0, 0.5, 2.0, 11.0, 30.0]), np.linspace(-1.0, 2.0, n)
+        wind = dict(U=np.abs(U), z=np.linspace(0.0, 50.0, n), beta_wind=130.0, rho_air=1.2, mu_air=1.8e-5)
+        wave = dict(U=U, A=A, p=A**2, z=np.linspace(-50.0, 0.0, n), beta_wave=200.0, rho_water=1025.0, mu_water=1e-3)
+        circle, rectangle = dict(d=np.linspace(6.0, 4.0, n)), dict(a=np.linspace(3.0, 8.0, n), b=np.linspace(6.0, 5.0, n))
+        for user in ({}, dict(cd_usr=np.linspace(0.5, 1.0, n))):
+            added = dict(ca_usr=np.linspace(0.8, 1.2, n)) if user else {}
+            self.check(wwd.CylinderWindDrag(nPoints=n), **wind, **circle, **user)
+            self.check(wwd.CylinderWaveDrag(nPoints=n), **wave, **circle, **user, **added)
+            if user:
+                user, added = dict(user, cdy_usr=np.linspace(1.5, 1.0, n)), dict(added, cay_usr=np.linspace(1.4, 1.0, n))
+            self.check(wwd.RectangularCylinderWindDrag(nPoints=n), **wind, **rectangle, **user)
+            self.check(wwd.RectangularCylinderWaveDrag(nPoints=n), **wave, **rectangle, **user, **added)
+
+    def test_load_derivs(self):
+        """Points between, at, and outside of the points of the loads."""
+        rng = np.random.default_rng(0)
+        n = 5
+        z = np.linspace(-20.0, 20.0, n)
+        loads = {f"{k}Loads_{v}": rng.uniform(-1e3, 1e3, n) for k in ("wind", "wave") for v in ("Px", "Py", "Pz", "qdyn")}
+        for points in (z, np.array([-30.0, -12.0, 3.0, 10.0, 25.0])):
+            self.check(
+                wwd.AeroHydroLoads(nPoints=n), z=points, windLoads_z=z, waveLoads_z=z, windLoads_beta=20.0, waveLoads_beta=-70.0, yaw=8.0, **loads
+            )  # fmt: skip
+
 
 if __name__ == "__main__":
     unittest.main()

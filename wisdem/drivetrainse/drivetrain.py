@@ -15,6 +15,16 @@ class DriveMaterials(ExplicitComponent):
     This component sifts through the material database and sets the material property data structures needed in this module
     """
 
+    # For each part the outputs and the properties of its material that they are
+    PROPERTIES = {
+        "hub": {"E": "E", "G": "G", "rho": "rho", "Xy": "Xy", "wohler_exp": "wohler_exp", "wohler_A": "wohler_A", "mat_cost": "unit_cost"},
+        "spinner": {"rho": "rho", "Xt": "Xt", "mat_cost": "unit_cost"},
+        "bedplate": {"E": "E", "G": "G", "rho": "rho", "Xy": "Xy", "mat_cost": "unit_cost"},
+    }
+    PROPERTIES["lss"] = PROPERTIES["hss"] = {
+        "E": "E", "G": "G", "rho": "rho", "Xy": "Xy", "Xt": "Xt", "wohler_exp": "wohler_exp", "wohler_A": "wohler_A", "cost": "unit_cost"
+    }  # fmt: skip
+
     def initialize(self):
         self.options.declare("n_mat")
         self.options.declare("direct", default=False)
@@ -74,7 +84,7 @@ class DriveMaterials(ExplicitComponent):
         E = np.mean(inputs["E_mat"], axis=1)
         G = np.mean(inputs["G_mat"], axis=1)
         # Take the minimum Xt in longitudinal and transversal diretion, neglect direction 3 (through the fibers)
-        Xt = inputs["Xt_mat"][:, [0, 1]].min(axis=1)
+        Xt = np.minimum(inputs["Xt_mat"][:, 0], inputs["Xt_mat"][:, 1])
         sigy = inputs["Xy_mat"]
         m = inputs["wohler_exp_mat"]
         A = inputs["wohler_A_mat"]
@@ -143,6 +153,29 @@ class DriveMaterials(ExplicitComponent):
             outputs["hss_wohler_exp"] = m[hss_imat]
             outputs["hss_wohler_A"] = A[hss_imat]
             outputs["hss_cost"] = cost[hss_imat]
+
+    def _pairs(self):
+        """Part, output and input for all outputs."""
+        for part, properties in self.PROPERTIES.items():
+            if part == "hss" and self.options["direct"]:
+                continue
+            for name, source in properties.items():
+                yield part, part + "_" + name, source + "_mat"
+
+    def setup_partials(self):
+        for _, of, wrt in self._pairs():
+            self.declare_partials(of, wrt)
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        for part, of, wrt in self._pairs():
+            k = discrete_inputs["material_names"].index(discrete_inputs[part + "_material"])
+            d = np.zeros(inputs[wrt].shape)
+            if wrt == "Xt_mat":
+                x, y = inputs[wrt][k, :2]
+                d[k, :2] = 0.5 if x == y else (x < y, y < x)
+            else:
+                d[k] = 1.0 / d[k].size  # mean of the directions
+            partials[of, wrt] = d.ravel()
 
 
 # ----------------------------------------------------------------------------------------------

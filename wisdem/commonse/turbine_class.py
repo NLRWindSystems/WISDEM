@@ -1,4 +1,6 @@
 import openmdao.api as om
+
+import wisdem.commonse.cnumpy as np
 from wisdem.commonse.component import ExplicitComponent
 
 
@@ -49,14 +51,22 @@ class TurbineClass(ExplicitComponent):
         else:
             raise ValueError("turbine_class input must be I/II/III/IV")
 
-        if inputs["V_mean_overwrite"] == 0.0:
+        if np.real(inputs["V_mean_overwrite"]) == 0.0:
             outputs["V_mean"] = 0.2 * Vref
         else:
             outputs["V_mean"] = inputs["V_mean_overwrite"]
 
         outputs["V_extreme1"] = 0.8 * Vref
 
-        if inputs["V_extreme50_overwrite"] == 0.0:
+        if np.real(inputs["V_extreme50_overwrite"]) == 0.0:
             outputs["V_extreme50"] = 1.4 * Vref
         else:
             outputs["V_extreme50"] = inputs["V_extreme50_overwrite"]
+
+    def setup_partials(self):
+        self.declare_partials("V_mean", "V_mean_overwrite")
+        self.declare_partials("V_extreme50", "V_extreme50_overwrite")
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        for name in ("V_mean", "V_extreme50"):
+            partials[name, name + "_overwrite"] = 0.0 if inputs[name + "_overwrite"][0] == 0.0 else 1.0

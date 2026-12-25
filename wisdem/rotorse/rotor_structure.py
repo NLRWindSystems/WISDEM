@@ -5,15 +5,27 @@ from openmdao.api import Group
 from scipy.interpolate import interp1d
 
 import wisdem.commonse.utilities as util
-import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
 from wisdem.rotorse import RPM2RS, RS2RPM
 from wisdem.commonse import gravity
 from wisdem.commonse.csystem import DirectionVector
 from wisdem.ccblade.ccblade_component import CCBladeLoads, CCBladeEvaluate
 from wisdem.rotorse.geometry_tools.geometry import remap2grid
 from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.frame import SECTION, Links, ModeShapes, frame_model, linear_loads
 
 logger = logging.getLogger("wisdem/weis")
+
+# Columns of the forces at the ends of the elements in gradframe for the outputs of RunFrame3DD
+FORCES = {"F2": 2, "F3": 0, "M1": 4, "M2": 5}
+
+
+def _vector_partials(vector, angles):
+    """Derivatives of the components x, y and z of a rotated DirectionVector.
+
+    Returns a list for x, y and z of {input: derivative}, for the components dx, dy, dz before the rotations and the angles
+    by the names that DirectionVector gives them.
+    """
+    return [{k: d["d" + k] for k in ("x", "y", "z") + angles} for d in (vector.dx, vector.dy, vector.dz)]
 
 
 class BladeCurvature(ExplicitComponent):
@@ -79,6 +91,49 @@ class BladeCurvature(ExplicitComponent):
         cg = r_cg * np.sin(np.deg2rad(cone_cg))
         outputs["blades_cg_hubcc"] = cg
 
+    def setup_partials(self):
+        n = self.options["modeling_options"]["WISDEM"]["RotorSE"]["n_span"]
+        diagonal = np.arange(n)
+        for of, wrt in (("x_az", "precurve"), ("y_az", "presweep"), ("z_az", "r")):
+            self.declare_partials(of, wrt, rows=diagonal, cols=diagonal, val=1.0)
+        self.declare_partials("3d_curv", ["r", "precurve"])
+        self.declare_partials("3d_curv", "precone", val=1.0)
+        self.declare_partials("s", ["r", "precurve", "presweep"])
+        self.declare_partials("blades_cg_hubcc", ["r", "precurve", "precone", "blade_cg_hubcs"])
+
+    def compute_partials(self, inputs, partials):
+        r = inputs["r"]
+        n = len(r)
+        diff = np.eye(n)[1:] - np.eye(n)[:-1]  # differences between consecutive stations
+        dx, dy, dz = (np.diff(inputs[k]) for k in ("precurve", "presweep", "r"))
+
+        L = np.sqrt(dx**2 + dy**2 + dz**2)
+        for wrt, d in (("precurve", dx), ("presweep", dy), ("r", dz)):
+            partials["s", wrt] = np.r_[np.zeros((1, n)), np.cumsum((d / L)[:, np.newaxis] * diff, axis=0)]
+        partials["s", "r"][:, 0] += 1.0
+
+        mean = np.zeros((n, n - 1))  # from the segments to the stations
+        mean[np.arange(1, n), np.arange(n - 1)] = mean[np.arange(n - 1), np.arange(n - 1)] = 0.5
+        mean[0, 0] = mean[-1, -1] = 1.0
+        h2 = dx**2 + dz**2
+        slope = np.arctan2(-dx, dz)
+        cone = inputs["precone"] + np.degrees(mean @ slope)
+        dcone = {
+            "precurve": np.degrees(mean @ ((-dz / h2)[:, np.newaxis] * diff)),
+            "r": np.degrees(mean @ ((dx / h2)[:, np.newaxis] * diff)),
+        }
+        for wrt, J in dcone.items():
+            partials["3d_curv", wrt] = J
+
+        r_cg = inputs["blade_cg_hubcs"]
+        W, D = util.interp_weights(r_cg, r)
+        angle, slope = np.deg2rad(W @ cone), np.deg2rad(D @ cone)
+        c = r_cg * np.cos(angle)
+        partials["blades_cg_hubcc", "blade_cg_hubcs"] = np.sin(angle) + c * slope
+        partials["blades_cg_hubcc", "precone"] = np.deg2rad(c)
+        partials["blades_cg_hubcc", "precurve"] = c * np.deg2rad(W @ dcone["precurve"])
+        partials["blades_cg_hubcc", "r"] = c * (np.deg2rad(W @ dcone["r"]) - slope * W)
+
 
 class TotalBladeLoads(ExplicitComponent):
     # OpenMDAO component that takes as input the rotor configuration (tilt, cone), the blade twist and mass distributions, 
@@ -125,11 +180,14 @@ class TotalBladeLoads(ExplicitComponent):
 
     def compute(self, inputs, outputs):
         dynamicFactor = inputs["dynamicFactor"]
-        r = inputs["r"]
-        theta = inputs["theta"]
-        tilt = inputs["tilt"]
+        P, _, _ = self.loads(inputs)
+        outputs["Px_af"] = dynamicFactor * P.x
+        outputs["Py_af"] = dynamicFactor * P.y
+        outputs["Pz_af"] = dynamicFactor * P.z
+
+    def loads(self, inputs):
+        """Loads in the airfoil c.s., and the weight and centrifugal loads in the blade c.s., with their derivatives"""
         totalCone = inputs["3d_curv"]
-        z_az = inputs["z_az"]
         rhoA = inputs["rhoA"]
 
         # keep all in blade c.s. then rotate all at end
@@ -141,23 +199,59 @@ class TotalBladeLoads(ExplicitComponent):
         # --- weight loads ---
         # yaw c.s.
         weight = DirectionVector(0.0, 0.0, -rhoA * gravity)
-        P_w = weight.yawToHub(tilt).hubToAzimuth(inputs["aeroloads_azimuth"]).azimuthToBlade(totalCone)
+        P_w = weight.yawToHub(inputs["tilt"]).hubToAzimuth(inputs["aeroloads_azimuth"]).azimuthToBlade(totalCone)
 
         # --- centrifugal loads ---
         # azimuthal c.s.
         Omega = inputs["aeroloads_Omega"] * RPM2RS
-        load = DirectionVector(0.0, 0.0, rhoA * Omega**2 * z_az)
+        load = DirectionVector(0.0, 0.0, rhoA * Omega**2 * inputs["z_az"])
         P_c = load.azimuthToBlade(totalCone)
 
         # --- total loads ---
         P = P_a + P_w + P_c
 
         # rotate to airfoil c.s.
-        P = P.bladeToAirfoil(theta + inputs["aeroloads_pitch"])
+        P = DirectionVector(P.x, P.y, P.z).bladeToAirfoil(inputs["theta"] + inputs["aeroloads_pitch"])
+        return P, P_w, P_c
 
-        outputs["Px_af"] = dynamicFactor * P.x
-        outputs["Py_af"] = dynamicFactor * P.y
-        outputs["Pz_af"] = dynamicFactor * P.z
+    def setup_partials(self):
+        n = self.options["modeling_options"]["WISDEM"]["RotorSE"]["n_span"]
+        diagonal = np.arange(n)
+        axial = ["Pz_af"]
+        loads = ["Px_af", "Py_af"]
+        self.declare_partials(loads, ["aeroloads_Px", "aeroloads_Py", "theta"], rows=diagonal, cols=diagonal)
+        self.declare_partials(axial, "aeroloads_Pz", rows=diagonal, cols=diagonal)
+        self.declare_partials(loads + axial, ["3d_curv", "z_az", "rhoA"], rows=diagonal, cols=diagonal)
+        self.declare_partials(loads, "aeroloads_pitch", rows=diagonal, cols=0 * diagonal)
+        scalars = ["aeroloads_Omega", "aeroloads_azimuth", "tilt", "dynamicFactor"]
+        self.declare_partials(loads + axial, scalars, rows=diagonal, cols=0 * diagonal)
+
+    def compute_partials(self, inputs, partials):
+        factor = inputs["dynamicFactor"]
+        rhoA, z_az = inputs["rhoA"], inputs["z_az"]
+        Omega = inputs["aeroloads_Omega"] * RPM2RS
+        P, P_w, P_c = self.loads(inputs)
+        dw, dc = _vector_partials(P_w, ("tilt", "azimuth", "precone")), _vector_partials(P_c, ("precone",))
+        dP = _vector_partials(P, ("theta",))
+
+        # Loads in the blade c.s. before the last rotation
+        blade = {
+            "3d_curv": [w["precone"] + c["precone"] for w, c in zip(dw, dc)],
+            "rhoA": [-gravity * w["z"] + Omega**2 * z_az * c["z"] for w, c in zip(dw, dc)],
+            "z_az": [rhoA * Omega**2 * c["z"] for c in dc],
+            "aeroloads_Omega": [2.0 * rhoA * Omega * RPM2RS * z_az * c["z"] for c in dc],
+            "aeroloads_azimuth": [w["azimuth"] for w in dw],
+            "tilt": [w["tilt"] for w in dw],
+        }
+        for of, value, d in zip(("Px_af", "Py_af", "Pz_af"), (P.x, P.y, P.z), dP):
+            for wrt, (x, y, z) in blade.items():
+                partials[of, wrt] = factor * (d["x"] * x + d["y"] * y + d["z"] * z)
+            partials[of, "dynamicFactor"] = value
+            if of == "Pz_af":
+                partials[of, "aeroloads_Pz"] = factor * d["z"]
+            else:
+                partials[of, "aeroloads_Px"], partials[of, "aeroloads_Py"] = factor * d["x"], factor * d["y"]
+                partials[of, "theta"] = partials[of, "aeroloads_pitch"] = factor * d["theta"]
 
 
 class RunFrame3DD(ExplicitComponent):
@@ -335,192 +429,181 @@ class RunFrame3DD(ExplicitComponent):
             desc="axial resultant along blade span",
         )
 
-    def compute(self, inputs, outputs):
-        # Unpack inputs
-        r = inputs["r"]
-        x_az = inputs["x_az"]
-        y_az = inputs["y_az"]
-        z_az = inputs["z_az"]
-        theta = inputs["theta"]
-        A = inputs["A"]
-        rhoA = inputs["rhoA"]
-        rhoJ = inputs["rhoJ"]
-        GJ = inputs["GJ"]
-        EA = inputs["EA"]
-        EIxx = inputs["EIxx"]
-        EIyy = inputs["EIyy"]
-        EIxy = inputs["EIxy"]
-        Px_af = inputs["Px_af"]
-        Py_af = inputs["Py_af"]
-        Pz_af = inputs["Pz_af"]
-        #np.savez('nrel5mw_test.npz',
-        #         r=r,x_az=x_az,y_az=y_az,z_az=z_az,theta=theta,x_ec=x_ec,y_ec=y_ec,A=A,rhoA=rhoA,
-        #         rhoJ=rhoJ,GJ=GJ,EA=EA,EIxx=EIxx,EIyy=EIyy,EIxy=EIxy,Px_af=Px_af,Py_af=Py_af,Pz_af=Pz_af)
+    def setup_partials(self):
+        n = self.n_span
+        self.declare_partials("*", "*")
+        self.declare_partials("*", ["x_az", "y_az", "z_az"], dependent=False)
+        properties = ["EI11", "EI22", "alpha"]
+        self.declare_partials(properties, "*", dependent=False)
+        self.declare_partials(properties, ["EIxx", "EIyy", "EIxy"], rows=np.arange(n), cols=np.arange(n))
 
-        # Determine principal C.S. (with swap of x, y for profile c.s.)
+    def principal(self, inputs):
+        """Bending stiffness about the principal axes, and their angle in the profile c.s. (rad)"""
         # Can get to Hansen's c.s. from Precomp's c.s. by rotating around z -90 deg, then y by 180 (swap x-y)
-        EIxx_cs, EIyy_cs = EIyy.copy(), EIxx.copy()
-        EIxy_cs = EIxy.copy()
+        EIxx, EIyy, EIxy = inputs["EIyy"], inputs["EIxx"], inputs["EIxy"]
+        alpha = 0.5 * np.arctan2(2 * EIxy, EIyy - EIxx)
+        return EIxx - EIxy * np.tan(alpha), EIyy + EIxy * np.tan(alpha), alpha
 
-        # get rotation angle
-        alpha = 0.5 * np.arctan2(2 * EIxy_cs, (EIyy_cs - EIxx_cs))
+    def principal_partials(self, inputs):
+        """Derivatives of the results of principal with respect to EIxx, EIyy and EIxy"""
+        half = 0.5 * (inputs["EIxx"] - inputs["EIyy"])
+        EIxy = inputs["EIxy"]
+        size = np.sqrt(half**2 + EIxy**2)
+        # The angle of equal stiffness in all directions is arbitrary
+        round_ = size == 0.0
+        size = np.where(round_, 1.0, size)
+        c, s = np.where(round_, 0.0, 0.5 * half / size), np.where(round_, 0.0, 0.5 * EIxy / size)
+        # EI11 and EI22 are the mean stiffness minus and plus size
+        dEI11 = {"EIxx": 0.5 - c, "EIyy": 0.5 + c, "EIxy": -2.0 * s}
+        dEI22 = {"EIxx": 0.5 + c, "EIyy": 0.5 - c, "EIxy": 2.0 * s}
+        dalpha = {"EIxx": -0.5 * s / size, "EIyy": 0.5 * s / size, "EIxy": c / size}
+        return dEI11, dEI22, dalpha
 
-        # get moments and positions in principal axes
-        EI11 = EIxx_cs - EIxy_cs * np.tan(alpha)
-        EI22 = EIyy_cs + EIxy_cs * np.tan(alpha)
-
-        # Now store alpha for later use in degrees
-        alpha = np.rad2deg(alpha)
-
-        # Frame3dd call
-        # ------- node data ----------------
-        n = len(z_az)
-        rad = np.zeros(n)  # 'radius' of rigidity at node- set to zero
-        inode = 1 + np.arange(n)  # Node numbers (1-based indexing)
-        # Frame3DD does a coordinate rotation for the local axis and when x_az is negative for precurve, this makes the local axis
-        # rotate relative to the global axis and we get inconsistent results.  Best to compute deflections on the reference axis (x=y=0)
-        nodes = pyframe3dd.NodeData(inode, np.zeros(n), np.zeros(n), r, rad)
-        L = np.diff(r)
-        # if self.options["pbeam"]:
-        #    nodes = pyframe3dd.NodeData(inode, np.zeros(n), np.zeros(n), r, rad)
-        #    L = np.diff(r)
-        # else:
-        #    nodes = pyframe3dd.NodeData(inode, x_az, y_az, z_az, rad)
-        #    L = np.sqrt(np.diff(x_az) ** 2 + np.diff(y_az) ** 2 + np.diff(z_az) ** 2)
-        # -----------------------------------
-
-        # ------ reaction data ------------
-        # Pinned at root
-        rnode = np.array([1])
-        rigid = np.array([1e16])
-        reactions = pyframe3dd.ReactionData(rnode, rigid, rigid, rigid, rigid, rigid, rigid, np.scalar(rigid[0]))
-        # -----------------------------------
-
-        # ------ frame element data ------------
-        elem = np.arange(1, n)  # Element Numbers
-        N1 = np.arange(1, n)  # Node number start
-        N2 = np.arange(2, n + 1)  # Node number finish
-
+    def section(self, inputs, EI11, EI22):
+        """Section properties of gradframe at the nodes, and their derivatives as {(property, input): values}"""
+        A, EA, GJ, rhoA, rhoJ = (inputs[k] for k in ("A", "EA", "GJ", "rhoA", "rhoJ"))
         E = EA / A
         rho = rhoA / A
         J = rhoJ / rho
-        G = GJ / J
-        if self.options["pbeam"]:
-            # Use airfoil c.s.
-            Ix = EIyy / E
-            Iy = EIxx / E
-        else:
-            # Will further rotate to principle axes
-            Ix = EI11 / E
-            Iy = EI22 / E
+        # Shear stiffness is not used
+        values = dict(A=A, Asy=np.full(len(A), 1e-6), Asz=np.full(len(A), 1e-6), J=J, Iy=EI11 / E, Iz=EI22 / E, E=E, G=GJ / J, rho=rho)
+        d = {
+            ("A", "A"): np.ones(len(A)),
+            ("E", "EA"): 1.0 / A, ("E", "A"): -E / A,
+            ("rho", "rhoA"): 1.0 / A, ("rho", "A"): -rho / A,
+            ("J", "rhoJ"): 1.0 / rho, ("J", "A"): J / A, ("J", "rhoA"): -J / rhoA,
+            ("G", "GJ"): 1.0 / J, ("G", "rhoJ"): -GJ / J / rhoJ, ("G", "A"): -GJ / J / A, ("G", "rhoA"): GJ / J / rhoA,
+        }  # fmt: skip
+        for k in ("Iy", "Iz"):
+            d[k, "A"], d[k, "EA"], d[k, "EI"] = values[k] / A, -values[k] / EA, 1.0 / E
+        return np.stack([values[k] for k in SECTION], axis=1), d
 
-        # Have to convert nodal values to find average at center of element
-        Abar, _ = util.nodal2sectional(A)
-        Ebar, _ = util.nodal2sectional(E)
-        rhobar, _ = util.nodal2sectional(rho)
-        Jbar, _ = util.nodal2sectional(J)
-        Gbar, _ = util.nodal2sectional(G)
-        Ixbar, _ = util.nodal2sectional(Ix)
-        Iybar, _ = util.nodal2sectional(Iy)
+    def model(self, inputs):
+        """The model of gradframe: a cantilever along the reference axis.
 
-        # Angle of element principal axes relative to global coordinate system
-        if self.options["pbeam"]:
+        Prebend and sweep are left out, because they would turn the local axes of the elements relative to the airfoils.
+        Local x runs along the blade, y is the y-axis and z the x-axis of the airfoil or, without pbeam, the principal axes.
+        """
+        n = self.n_span
+        pbeam = self.options["pbeam"]
+        P = np.stack([inputs["Pz_af"], inputs["Py_af"], inputs["Px_af"]], axis=1)
+        if pbeam:
             # Work in airfoil c.s. for both global and local c.s.
-            roll = np.zeros(n - 1)
+            EI11, EI22, roll = inputs["EIyy"], inputs["EIxx"], np.zeros(n - 1)
         else:
             # Global c.s. is blade, local element c.s. is airfoil (twist + principle rotation)
-            roll, _ = util.nodal2sectional(theta + alpha)
+            EI11, EI22, alpha = self.principal(inputs)
+            roll = util.nodal2sectional(np.deg2rad(inputs["theta"]) + alpha)[0]
+            c, s = np.cos(alpha), np.sin(alpha)
+            P = np.stack([P[:, 0], P[:, 2] * s + P[:, 1] * c, P[:, 2] * c - P[:, 1] * s], axis=1)
+        section = util.nodal2sectional(self.section(inputs, EI11, EI22)[0])[0]
 
-        Asx = Asy = 1e-6 * np.ones(elem.shape)  # Unused when shear=False
-        elements = pyframe3dd.ElementData(elem, N1, N2, Abar, Asx, Asy, Jbar, Ixbar, Iybar, Ebar, Gbar, roll, rhobar)
-        # -----------------------------------
+        xyz = np.stack([np.zeros(n), np.zeros(n), inputs["r"]], axis=1)
+        elem = np.arange(n - 1)
+        # The loads already have gravity and centrifugal forces.  Without pbeam the deflected structure is in equilibrium, which
+        # includes the stiffening by rotation.
+        return frame_model(
+            xyz, np.c_[elem, elem + 1], section, {0: "all"}, roll=roll, cases=[dict(dist_load=(elem, linear_loads(P)))],
+            shear=False, geometric=not pbeam,
+        )  # fmt: skip
 
-        # ------ options ------------
-        shear = False  # If not false, have to compute Asx or Asy
-        geom = not self.options["pbeam"]  # Must be true for spin-stiffening
-        dx = -1  # Don't need stress changes within element for now
-        options = pyframe3dd.Options(shear, geom, dx)
-        # -----------------------------------
+    def modes(self, model):
+        """Modes about the loaded state, with enough of them to find those of all directions"""
+        modes = model.modes(2 * self.n_freq, case=0)
+        return modes, {name: ModeShapes(modes, i, self.n_freq // 2) for i, name in enumerate(("flap", "edge", "tors"))}
 
-        # initialize frame3dd object
-        blade = pyframe3dd.Frame(nodes, reactions, elements, options)
+    def compute(self, inputs, outputs):
+        outputs["EI11"], outputs["EI22"], alpha = self.principal(inputs)
+        outputs["alpha"] = np.rad2deg(alpha)
 
-        # ------- enable dynamic analysis ----------
-        Mmethod = 1  # 1= Subspace-Jacobi iteration, 2= Stodola (matrix iteration) method
-        lump = 0  # 0= consistent mass matrix, 1= lumped mass matrix
-        tol = 1e-9  # frequency convergence tolerance
-        shift = 0.0  # frequency shift-factor for rigid body modes, make 0 for pos.def. [K]
-        # Run twice the number of modes to ensure that we can ignore the torsional modes and still get the desired number of fore-aft, side-side modes
-        blade.enableDynamics(2 * self.n_freq, Mmethod, lump, tol, shift)
-        # ----------------------------
+        model = self.model(inputs)
+        static = model.static(0)
+        modes, shapes = self.modes(model)
 
-        # ------ load case 1, blade 1 ------------
-        # trapezoidally distributed loads- already has gravity, centrifugal, aero, etc.
-        gx = gy = gz = 0.0
-        load = pyframe3dd.StaticLoadCase(gx, gy, gz)
-
-        if not self.options["pbeam"]:
-            # Have to further move the loads into principle directions
-            P = DirectionVector(Px_af, Py_af, Pz_af).bladeToAirfoil(alpha)
-            Px_af = P.x
-            Py_af = P.y
-            Pz_af = P.z
-
-        Px, Py, Pz = Pz_af, Py_af, Px_af  # switch to local c.s.
-        xx1 = xy1 = xz1 = np.zeros(n - 1)
-        xx2 = xy2 = xz2 = L
-        wx1 = Px[:-1]
-        wx2 = Px[1:]
-        wy1 = Py[:-1]
-        wy2 = Py[1:]
-        wz1 = Pz[:-1]
-        wz2 = Pz[1:]
-        load.changeTrapezoidalLoads(elem, xx1, xx2, wx1, wx2, xy1, xy2, wy1, wy2, xz1, xz2, wz1, wz2)
-        blade.addLoadCase(load)
-
-        # Debugging
-        # blade.write('blade.3dd')
-
-        # run the analysis
-        displacements, forces, reactions, internalForces, mass, modal = blade.run()
-
-        # For now, just 1 load case and blade
-        iCase = 0
-
-        # Mode shapes and frequencies
-        n_freq2 = int(self.n_freq / 2)
-        flap, edge, tors = pyframe3dd.mode_shapes(modal, n_freq2)
-
+        outputs["root_F"] = -static.reactions[0, :3]
+        outputs["root_M"] = -static.reactions[0, 3:]
         # shear and bending w.r.t. principal axes
-        F2 = np.r_[-forces.Vz[iCase, 0], forces.Vz[iCase, 1::2]]  # TODO verify if this is correct
-        F3 = np.r_[-forces.Nx[iCase, 0], forces.Nx[iCase, 1::2]]
-        M1 = np.r_[-forces.Myy[iCase, 0], forces.Myy[iCase, 1::2]]
-        M2 = np.r_[-forces.Mzz[iCase, 0], forces.Mzz[iCase, 1::2]]
+        for name, i in FORCES.items():
+            outputs[name] = np.r_[-static.end_forces[0, i], static.end_forces[:, 6 + i]]
+        # Displacements in global (blade) c.s.
+        outputs["dx"] = -static.disp[:, 0]
+        outputs["dy"] = static.disp[:, 1]
+        outputs["dz"] = -static.disp[:, 2]
 
-        # Store outputs
-        outputs["root_F"] = -1.0 * np.array([reactions.Fx.sum(), reactions.Fy.sum(), reactions.Fz.sum()])
-        outputs["root_M"] = -1.0 * np.array([reactions.Mxx.sum(), reactions.Myy.sum(), reactions.Mzz.sum()])
-        outputs["freqs"] = modal.freq[: self.n_freq]
-        outputs["edge_mode_shapes"] = edge.coeffs
-        outputs["flap_mode_shapes"] = flap.coeffs
-        outputs["tors_mode_shapes"] = tors.coeffs
+        freq = np.zeros(self.n_freq)
+        freq[: len(modes.freq)] = modes.freq[: self.n_freq]
+        outputs["freqs"] = freq
+        for name, v in shapes.items():
+            outputs[name + "_mode_freqs"], outputs[name + "_mode_shapes"] = v.freq, v.coeffs
+        flap, edge = shapes["flap"], shapes["edge"]
         # Dense numpy command that interleaves and alternates flap and edge modes
         outputs["all_mode_shapes"] = np.c_[flap.coeffs, edge.coeffs].flatten().reshape((self.n_freq, 5))
-        outputs["edge_mode_freqs"] = edge.freq
-        outputs["flap_mode_freqs"] = flap.freq
-        outputs["tors_mode_freqs"] = tors.freq
         outputs["freq_distance"] = edge.freq[0] / flap.freq[0]
-        # Displacements in global (blade) c.s.
-        outputs["dx"] = -displacements.dx[iCase, :]
-        outputs["dy"] = displacements.dy[iCase, :]
-        outputs["dz"] = -displacements.dz[iCase, :]
-        outputs["EI11"] = EI11
-        outputs["EI22"] = EI22
-        outputs["M1"] = M1
-        outputs["M2"] = M2
-        outputs["F2"] = F2
-        outputs["F3"] = F3
-        outputs["alpha"] = alpha
+
+    def links(self, model, inputs):
+        """How the arrays of the model depend on the inputs"""
+        pbeam = self.options["pbeam"]
+        elem = np.arange(self.n_span - 1)
+        links = Links(model)
+        links.add("xyz", (np.arange(self.n_span), 2), "r", np.arange(self.n_span))
+
+        dEI11, dEI22, dalpha = self.principal_partials(inputs)
+        EI11, EI22, alpha = self.principal(inputs)
+        if pbeam:
+            one = np.ones(self.n_span)
+            EI11, EI22, dEI11, dEI22 = inputs["EIyy"], inputs["EIxx"], {"EIyy": one}, {"EIxx": one}
+        for (name, wrt), v in self.section(inputs, EI11, EI22)[1].items():
+            stiffness = {"Iy": dEI11, "Iz": dEI22}[name] if wrt == "EI" else {wrt: 1.0}
+            for k, dEI in stiffness.items():
+                for node in (elem, elem + 1):  # elements have the average of their nodes
+                    links.add("section", (elem, SECTION[name]), k, node, 0.5 * (v * dEI)[node])
+
+        load = "case0.dist_load"
+        x, y, z = 2, 1, 0  # local directions of the loads in the airfoil c.s.
+        c, s = (1.0, 0.0) if pbeam else (np.cos(alpha), np.sin(alpha))
+        Px, Py = inputs["Px_af"], inputs["Py_af"]
+        one = np.ones(self.n_span)
+        terms = [("Pz_af", z, one), ("Px_af", x, c * one), ("Py_af", x, -s * one), ("Px_af", y, s * one), ("Py_af", y, c * one)]
+        if not pbeam:
+            for node in (elem, elem + 1):
+                links.add("roll", elem, "theta", node, np.deg2rad(0.5))
+                for k, d in dalpha.items():
+                    links.add("roll", elem, k, node, 0.5 * d[node])
+            for k, d in dalpha.items():
+                terms += [(k, x, (-s * Px - c * Py) * d), (k, y, (c * Px - s * Py) * d)]
+        for wrt, i, d in terms:
+            links.add(load, (elem, 2 + i), wrt, elem, d[:-1])
+            links.add(load, (elem, 5 + i), wrt, elem + 1, d[1:])
+        return links
+
+    def compute_partials(self, inputs, partials):
+        dEI11, dEI22, dalpha = self.principal_partials(inputs)
+        for wrt in dalpha:
+            partials["EI11", wrt], partials["EI22", wrt], partials["alpha", wrt] = dEI11[wrt], dEI22[wrt], np.rad2deg(dalpha[wrt])
+
+        n_freq = self.n_freq
+        model = self.model(inputs)
+        model.static(0)
+        modes, shapes = self.modes(model)
+        links = self.links(model, inputs)
+        J = links.jacobian(["case0.disp", "case0.reactions", "case0.end_forces", "freq", "shapes"], {k: inputs[k].size for k in inputs})
+        for wrt in {k for _, k in J}:
+            disp, reactions, ends = (J["case0." + k, wrt] for k in ("disp", "reactions", "end_forces"))
+            partials["root_F", wrt], partials["root_M", wrt] = -reactions[:3], -reactions[3:6]
+            for name, i in FORCES.items():
+                partials[name, wrt] = np.r_[-ends[i : i + 1], ends[6 + i :: 12]]
+            partials["dx", wrt], partials["dy", wrt], partials["dz", wrt] = -disp[0::6], disp[1::6], -disp[2::6]
+
+            freq = np.zeros((n_freq, inputs[wrt].size))
+            freq[: len(modes.freq)] = J["freq", wrt][:n_freq]
+            partials["freqs", wrt] = freq
+            d = {name: v.jacobian(links, J["freq", wrt], wrt) for name, v in shapes.items()}
+            for name, (dfreq, dcoeffs) in d.items():
+                partials[name + "_mode_freqs", wrt], partials[name + "_mode_shapes", wrt] = dfreq, dcoeffs
+            both = np.stack([d[k][1].reshape(-1, 5, inputs[wrt].size) for k in ("flap", "edge")], axis=1)
+            partials["all_mode_shapes", wrt] = both.reshape(-1, inputs[wrt].size)
+            flap, edge = shapes["flap"].freq[0], shapes["edge"].freq[0]
+            partials["freq_distance", wrt] = (d["edge"][0][0] - edge / flap * d["flap"][0][0]) / flap
 
 
 class ComputeStrains(ExplicitComponent):
@@ -678,9 +761,6 @@ class ComputeStrains(ExplicitComponent):
         M2_principle = inputs["M2"]
         alpha = inputs["alpha"]
         n_sec = EA.size
-        #np.savez('nrel5mw_test2.npz',
-        #         EA=EA,EI11=EI11,EI22=EI22,xu_spar=xu_spar,xl_spar=xl_spar,yu_spar=yu_spar,yl_spar=yl_spar,
-        #         xu_te=xu_te,xl_te=xl_te,yu_te=yu_te,yl_te=yl_te, F3=F3_principle, M1=M1_principle, M2=M2_principle, alpha=alpha)
 
         ca = np.cos(np.deg2rad(alpha))
         sa = np.sin(np.deg2rad(alpha))
@@ -768,6 +848,74 @@ class ComputeStrains(ExplicitComponent):
         outputs["axial_maxc_teU_load2stress"] = ax_teU_load2stress[imaxc, :]
         outputs["axial_maxc_teL_load2stress"] = ax_teL_load2stress[imaxc, :]
 
+    def setup_partials(self):
+        n = self.n_span
+        diagonal = np.arange(n)
+        section = ["EA", "EI11", "EI22", "alpha"]
+        for side in ("U", "L"):
+            for part, stress in (("spar", "axial_root_spar"), ("te", "axial_maxc_te")):
+                position = ["x{}_{}".format(side.lower(), part), "y{}_{}".format(side.lower(), part)]
+                self.declare_partials("strain{}_{}".format(side, part), section + ["M1", "M2", "F3"] + position, rows=diagonal, cols=diagonal)
+                self.declare_partials("{}{}_load2stress".format(stress, side), section + ["A"] + position)
+
+    def compute_partials(self, inputs, partials):
+        EA, A, EI11, EI22, M1, M2, F3 = (inputs[k] for k in ("EA", "A", "EI11", "EI22", "M1", "M2", "F3"))
+        E = EA / A
+        ca, sa = np.cos(np.deg2rad(inputs["alpha"])), np.sin(np.deg2rad(inputs["alpha"]))
+        pbeam = self.options["pbeam"]
+        imaxc = np.argmax(inputs["chord"])
+
+        def strain(x, y, m1, m2, f):
+            """Strain at x, y in the airfoil c.s. from moments and force, and its derivatives.  The moments are in the airfoil
+            c.s. (m1 edgewise, m2 flapwise) with rotated, and otherwise about the principal axes."""
+            a, b = y * ca + x * sa, -y * sa + x * ca  # distances along the principal axes
+            value = m1 / EI11 * b - m2 / EI22 * a - f / EA
+            d = {
+                "EI11": -m1 / EI11**2 * b,
+                "EI22": m2 / EI22**2 * a,
+                "EA": f / EA**2,
+                "x": m1 / EI11 * ca - m2 / EI22 * sa,
+                "y": -m1 / EI11 * sa - m2 / EI22 * ca,
+                "alpha": np.deg2rad(-m1 / EI11 * a - m2 / EI22 * b),
+                "m1": b / EI11,
+                "m2": -a / EI22,
+                "F3": -1.0 / EA,
+            }
+            return value, d
+
+        def turned(x, y, m1, m2, f):
+            """Same for moments that are turned by alpha first"""
+            value, d = strain(x, y, m1 * ca + m2 * sa, -m1 * sa + m2 * ca, f)
+            p, q = d["m1"], d["m2"]
+            d["alpha"] = d["alpha"] + np.deg2rad(p * (-m1 * sa + m2 * ca) - q * (m1 * ca + m2 * sa))
+            d["m1"], d["m2"] = p * ca - q * sa, p * sa + q * ca
+            return value, d
+
+        # Moments about x and y and axial force of one, in the order of the columns of the conversion factors
+        units = {2: (0.0, 0.0, 1.0), 3: (0.0, 1.0, 0.0), 4: (1.0, 0.0, 0.0)}
+        for side in ("U", "L"):
+            for part, stress, i in (("spar", "axial_root_spar", 0), ("te", "axial_maxc_te", imaxc)):
+                names = {"x": "x{}_{}".format(side.lower(), part), "y": "y{}_{}".format(side.lower(), part)}
+                x, y = inputs[names["x"]], inputs[names["y"]]
+                of = "strain{}_{}".format(side, part)
+                if pbeam:
+                    _, d = turned(x, y, M2, M1, F3)
+                    d["M1"], d["M2"] = d.pop("m2"), d.pop("m1")
+                else:
+                    _, d = strain(x, y, M1, M2, F3)
+                    d["M1"], d["M2"] = d.pop("m1"), d.pop("m2")
+                for k, v in d.items():
+                    partials[of, names.get(k, k)] = v
+
+                of = "{}{}_load2stress".format(stress, side)
+                for column, (m1, m2, f) in units.items():
+                    # With pbeam compute turns the moments twice, which leaves them as they are in the other order
+                    value, d = strain(x, y, m2, m1, f) if pbeam else turned(x, y, m1, m2, f)
+                    for k in ("EI11", "EI22", "EA", "x", "y", "alpha"):
+                        partials[of, names.get(k, k)][column, i] = (E * d[k])[i]
+                    partials[of, "EA"][column, i] += (value / A)[i]
+                    partials[of, "A"][column, i] = -(E * value / A)[i]
+
 
 class TipDeflection(ExplicitComponent):
     # OpenMDAO component that computes the blade deflection at tip in yaw x-direction
@@ -787,6 +935,10 @@ class TipDeflection(ExplicitComponent):
         self.add_output("tip_deflection", val=0.0, units="m", desc="deflection at tip in yaw x-direction")
 
     def compute(self, inputs, outputs):
+        outputs["tip_deflection"] = inputs["dynamicFactor"] * self.deflection(inputs).x
+
+    def deflection(self, inputs):
+        """Deflection of the tip in the yaw c.s."""
         dx = inputs["dx_tip"]
         dy = inputs["dy_tip"]
         dz = inputs["dz_tip"]
@@ -794,13 +946,21 @@ class TipDeflection(ExplicitComponent):
         azimuth = 180.0  # The blade is assumed in front of the tower, although the loading may correspond to another azimuthal position
         tilt = inputs["tilt"]
         totalConeTip = inputs["3d_curv_tip"]
-        dynamicFactor = inputs["dynamicFactor"]
 
         dr = DirectionVector(dx, dy, dz)
 
-        delta = dr.airfoilToBlade(pitch).bladeToAzimuth(totalConeTip).azimuthToHub(azimuth).hubToYaw(tilt)
+        return dr.airfoilToBlade(pitch).bladeToAzimuth(totalConeTip).azimuthToHub(azimuth).hubToYaw(tilt)
 
-        outputs["tip_deflection"] = dynamicFactor * delta.x
+    def setup_partials(self):
+        self.declare_partials("*", "*")
+
+    def compute_partials(self, inputs, partials):
+        delta = self.deflection(inputs)
+        d = _vector_partials(delta, ("theta", "precone", "tilt"))[0]
+        names = {"dx_tip": "x", "dy_tip": "y", "dz_tip": "z", "pitch_load": "theta", "3d_curv_tip": "precone", "tilt": "tilt"}
+        for wrt, k in names.items():
+            partials["tip_deflection", wrt] = inputs["dynamicFactor"] * d[k]
+        partials["tip_deflection", "dynamicFactor"] = delta.x
 
 
 class DesignConstraints(ExplicitComponent):
@@ -971,6 +1131,44 @@ class DesignConstraints(ExplicitComponent):
             [min([threeP - (2 - gamma) * f, gamma * f - threeP]) for f in edge_f]
         ).flatten()
 
+    # constraint, strain, and grid of each strain constraint
+    STRAINS = (
+        ("constr_max_strainU_spar", "strainU_spar", "s_opt_spar_cap_ss"),
+        ("constr_max_strainL_spar", "strainL_spar", "s_opt_spar_cap_ps"),
+        ("constr_max_strainU_te", "strainU_te", "s_opt_te_ss"),
+        ("constr_max_strainL_te", "strainL_te", "s_opt_te_ps"),
+    )
+
+    def setup_partials(self):
+        for of, strain, grid in self.STRAINS:
+            n = self._var_rel2meta[grid]["size"]
+            self.declare_partials(of, [strain, "s", "max_" + strain])
+            self.declare_partials(of, grid, rows=np.arange(n), cols=np.arange(n))
+        n = self._var_rel2meta["flap_mode_freqs"]["size"]
+        for name in ("flap", "edge"):
+            self.declare_partials("constr_{}_f_margin".format(name), name + "_mode_freqs", rows=np.arange(n), cols=np.arange(n))
+            self.declare_partials("constr_{}_f_margin".format(name), "rated_Omega")
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        for of, strain, grid in self.STRAINS:
+            W, D = util.interp_weights(inputs[grid], inputs["s"])
+            value, slope = W @ inputs[strain], D @ inputs[strain]
+            scale = np.sign(value) / inputs["max_" + strain]
+            partials[of, strain] = scale[:, np.newaxis] * W
+            partials[of, grid] = scale * slope
+            partials[of, "s"] = -(scale * slope)[:, np.newaxis] * W
+            partials[of, "max_" + strain] = -np.abs(value) / inputs["max_" + strain] ** 2
+
+        per_rpm = discrete_inputs["blade_number"] / 60.0
+        threeP = per_rpm * inputs["rated_Omega"]
+        gamma = self.options["modeling_options"]["WISDEM"]["RotorSE"]["gamma_freq"]
+        for name in ("flap", "edge"):
+            f = inputs[name + "_mode_freqs"]
+            below = threeP - (2 - gamma) * f <= gamma * f - threeP
+            of = "constr_{}_f_margin".format(name)
+            partials[of, name + "_mode_freqs"] = np.where(below, gamma - 2, gamma)
+            partials[of, "rated_Omega"] = np.where(below, per_rpm, -per_rpm)
+
 
 class BladeRootSizing(ExplicitComponent):
     """
@@ -1046,26 +1244,41 @@ class BladeRootSizing(ExplicitComponent):
 
         d_r = np.sqrt((48.0 * Mxy * inputs["s_f"]) / (np.pi**2.0 * inputs["sigma_max"] * inputs["d_f"]))
 
-        sectors = np.array([])
-        for i in range(self.n_layers):
-            sectors = np.unique(np.hstack([sectors, inputs["layer_start_nd"][i, 0], inputs["layer_end_nd"][i, 0]]))
-
-        thick = np.zeros(len(sectors))
-        for j in range(len(sectors)):
-            for i in range(self.n_layers):
-                if inputs["layer_start_nd"][i, 0] <= sectors[j] and inputs["layer_end_nd"][i, 0] >= sectors[j]:
-                    thick[j] += inputs["layer_thickness"][i, 0]
-
-        # check = np.all(thick == thick[0])
-        # if not check:
-        #     raise Exception('All Values in Array are not same')
-        d_r_actual = inputs["rootD"] - 0.5 * thick[0]
+        d_r_actual = inputs["rootD"] - 0.5 * np.sum(inputs["layer_thickness"][self.first_sector(inputs), 0])
 
         ratio = d_r / d_r_actual
 
         outputs["d_r"] = d_r
         outputs["ratio"] = ratio
-     
+
+    def first_sector(self, inputs):
+        """Layers at the first of the start and end points around the root section"""
+        start, end = np.real(inputs["layer_start_nd"][:, 0]), np.real(inputs["layer_end_nd"][:, 0])
+        first = min(start.min(), end.min())
+        return (start <= first) & (end >= first)
+
+    def setup_partials(self):
+        self.declare_partials("*", ["s_f", "d_f", "sigma_max"])
+        self.declare_partials("*", "root_M", rows=[0, 0], cols=[0, 1])
+        self.declare_partials("ratio", "rootD")
+        self.declare_partials("ratio", "layer_thickness", rows=np.zeros(self.n_layers, dtype=int), cols=np.arange(self.n_layers) * self.n_span)
+
+    def compute_partials(self, inputs, partials):
+        Mx, My, _ = inputs["root_M"]
+        s_f, d_f, sigma_max = (inputs[k][0] for k in ("s_f", "d_f", "sigma_max"))
+        M2 = Mx**2 + My**2
+        d_r = np.sqrt(48.0 * np.sqrt(M2) * s_f / (np.pi**2.0 * sigma_max * d_f))
+        first = self.first_sector(inputs)
+        actual = inputs["rootD"][0] - 0.5 * np.sum(inputs["layer_thickness"][first, 0])
+        for of, scale in (("d_r", 1.0), ("ratio", 1.0 / actual)):
+            partials[of, "root_M"] = 0.5 * scale * d_r * np.array([Mx, My]) / (M2 if M2 > 0.0 else 1.0)
+            partials[of, "s_f"] = 0.5 * scale * d_r / s_f
+            partials[of, "d_f"] = -0.5 * scale * d_r / d_f
+            partials[of, "sigma_max"] = -0.5 * scale * d_r / sigma_max
+        partials["ratio", "rootD"] = -d_r / actual**2
+        partials["ratio", "layer_thickness"] = 0.5 * d_r / actual**2 * first
+
+
 class RotorStructure(Group):
     # OpenMDAO group to compute the blade elastic properties, deflections, and loading
     def initialize(self):

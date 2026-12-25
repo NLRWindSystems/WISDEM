@@ -161,24 +161,35 @@ class Constraints(ExplicitComponent):
         self.add_output("D_ratio_L", val=0.0)
         self.add_output("D_ratio_U", val=0.0)
 
+    # Outputs and the two inputs of which they are the difference
+    DIFFERENCES = {
+        "con_uas": ("u_allow_s", "u_as"),
+        "con_zas": ("z_allow_s", "z_as"),
+        "con_yas": ("y_allow_s", "y_as"),
+        "con_bst": ("b_allow_s", "b_st"),
+        "con_uar": ("u_allow_r", "u_ar"),
+        "con_yar": ("y_allow_r", "y_ar"),
+        "con_TC2r": ("TC2r", "TC1"),
+        "con_TC2s": ("TC2s", "TC1"),
+        "con_Bsmax": ("B_g", "B_smax"),
+        "con_zar": ("z_allow_r", "z_ar"),
+        "con_br": ("b_allow_r", "b_arm"),
+        "TCr": ("TC2r", "TC1"),
+        "TCs": ("TC2s", "TC1"),
+        "K_rad_L": ("K_rad", "K_rad_LL"),
+        "K_rad_U": ("K_rad", "K_rad_UL"),
+        "D_ratio_L": ("D_ratio", "D_ratio_LL"),
+        "D_ratio_U": ("D_ratio", "D_ratio_UL"),
+    }
+
     def compute(self, inputs, outputs):
-        outputs["con_uas"] = inputs["u_allow_s"] - inputs["u_as"]
-        outputs["con_zas"] = inputs["z_allow_s"] - inputs["z_as"]
-        outputs["con_yas"] = inputs["y_allow_s"] - inputs["y_as"]
-        outputs["con_bst"] = inputs["b_allow_s"] - inputs["b_st"]  # b_st={'units':'m'}
-        outputs["con_uar"] = inputs["u_allow_r"] - inputs["u_ar"]
-        outputs["con_yar"] = inputs["y_allow_r"] - inputs["y_ar"]
-        outputs["con_TC2r"] = inputs["TC2s"] - inputs["TC1"]
-        outputs["con_TC2s"] = inputs["TC2s"] - inputs["TC1"]
-        outputs["con_Bsmax"] = inputs["B_g"] - inputs["B_smax"]
-        outputs["con_zar"] = inputs["z_allow_r"] - inputs["z_ar"]
-        outputs["con_br"] = inputs["b_allow_r"] - inputs["b_arm"]  # b_r={'units':'m'}
-        outputs["TCr"] = inputs["TC2r"] - inputs["TC1"]
-        outputs["TCs"] = inputs["TC2s"] - inputs["TC1"]
-        outputs["K_rad_L"] = inputs["K_rad"] - inputs["K_rad_LL"]
-        outputs["K_rad_U"] = inputs["K_rad"] - inputs["K_rad_UL"]
-        outputs["D_ratio_L"] = inputs["D_ratio"] - inputs["D_ratio_LL"]
-        outputs["D_ratio_U"] = inputs["D_ratio"] - inputs["D_ratio_UL"]
+        for of, (a, b) in self.DIFFERENCES.items():
+            outputs[of] = inputs[a] - inputs[b]
+
+    def setup_partials(self):
+        for of, (a, b) in self.DIFFERENCES.items():
+            self.declare_partials(of, a, val=1.0)
+            self.declare_partials(of, b, val=-1.0)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -232,10 +243,31 @@ class MofI(ExplicitComponent):
         I[0] = 0.50 * Mass * R_out**2
         I[1] = I[2] = 0.5 * I[0] + Mass * len_s**2 / 12.0
         outputs["generator_I"] = I
-        coeff = m_stator / Mass if m_stator > 0.0 else 0.5
+        coeff = m_stator / Mass if np.real(m_stator) > 0.0 else 0.5
         outputs["stator_I"] = coeff * I
-        coeff = m_rotor / Mass if m_rotor > 0.0 else 0.5
+        coeff = m_rotor / Mass if np.real(m_rotor) > 0.0 else 0.5
         outputs["rotor_I"] = coeff * I
+
+    def setup_partials(self):
+        self.declare_partials("generator_I", ["R_out", "generator_mass", "len_s"])
+        self.declare_partials("stator_I", ["R_out", "generator_mass", "len_s", "stator_mass"])
+        self.declare_partials("rotor_I", ["R_out", "generator_mass", "len_s", "rotor_mass"])
+
+    def compute_partials(self, inputs, partials):
+        R_out, len_s, mass = inputs["R_out"][0], inputs["len_s"][0], inputs["generator_mass"][0]
+        per_mass = np.array([0.5 * R_out**2] + 2 * [0.25 * R_out**2 + len_s**2 / 12.0])
+        for part in ("generator", "stator", "rotor"):
+            m, dm = mass, 1.0
+            if part != "generator":
+                m = inputs[part + "_mass"][0]
+                own = m > 0.0
+                dm = 0.0 if own else 0.5  # half of the generator without a mass of its own
+                partials[part + "_I", part + "_mass"] = own * per_mass
+                if not own:
+                    m = 0.5 * mass
+            partials[part + "_I", "generator_mass"] = dm * per_mass
+            partials[part + "_I", "R_out"] = m * R_out * np.array([1.0, 0.5, 0.5])
+            partials[part + "_I", "len_s"] = m * len_s / 6.0 * np.array([0.0, 1.0, 1.0])
 
 
 # ----------------------------------------------------------------------------------------------
@@ -287,27 +319,30 @@ class Cost(ExplicitComponent):
         # Outputs
         self.add_output("generator_cost", val=0.0, units="USD")
 
+    # Industrial electricity rate $/kWh https://www.eia.gov/electricity/monthly/epm_table_grapher.php?t=epmt_5_6_a
+    K_E = 0.064
+    # For each mass its unit cost, the factor on it for waste, the electricity usage [kWh/kg], and the share of the cost
+    # that is not for capital and labor, from BLS MFP by NAICS
+    MATERIALS = {
+        "Copper": ("C_Cu", 1.26, 96.2, 0.619),
+        "mass_PM": ("C_PM", 1.0, 79.0, 0.619),
+        "Iron": ("C_Fe", 1.21, 26.9, 0.684),
+        "Structural_mass": ("C_Fes", 1.21, 15.9, 0.684),
+    }
 
     def compute(self, inputs, outputs):
-        Copper = inputs["Copper"]
-        Iron = inputs["Iron"]
-        mass_PM = inputs["mass_PM"]
-        Structural_mass = inputs["Structural_mass"]
-        C_Cu = inputs["C_Cu"]
-        C_Fes = inputs["C_Fes"]
-        C_Fe = inputs["C_Fe"]
-        C_PM = inputs["C_PM"]
+        outputs["generator_cost"] = sum(
+            inputs[mass] * (waste * inputs[cost] + energy * self.K_E) / share
+            for mass, (cost, waste, energy, share) in self.MATERIALS.items()
+        )
 
-        # Industrial electricity rate $/kWh https://www.eia.gov/electricity/monthly/epm_table_grapher.php?t=epmt_5_6_a
-        k_e = 0.064
+    def setup_partials(self):
+        self.declare_partials("generator_cost", "*")
 
-        # Material cost ($/kg) and electricity usage cost (kWh/kg)*($/kWh) for the materials with waste fraction
-        K_copper = Copper * (1.26 * C_Cu + 96.2 * k_e)
-        K_iron = Iron * (1.21 * C_Fe + 26.9 * k_e)
-        K_pm = mass_PM * (1.0 * C_PM + 79.0 * k_e)
-        K_steel = Structural_mass * (1.21 * C_Fes + 15.9 * k_e)
-        # Account for capital cost and labor share from BLS MFP by NAICS
-        outputs["generator_cost"] = (K_copper + K_pm) / 0.619 + (K_iron + K_steel) / 0.684
+    def compute_partials(self, inputs, partials):
+        for mass, (cost, waste, energy, share) in self.MATERIALS.items():
+            partials["generator_cost", mass] = (waste * inputs[cost] + energy * self.K_E) / share
+            partials["generator_cost", cost] = waste * inputs[mass] / share
 
 
 # ----------------------------------------------------------------------------------------------
@@ -351,40 +386,58 @@ class PowerElectronicsEff(ExplicitComponent):
         self.add_output("transformer_efficiency", val=np.zeros(n_pc))
         self.add_output("generator_efficiency", val=np.zeros(n_pc))
 
-    def compute(self, inputs, outputs):
-        # Unpack inputs
+    def efficiencies(self, inputs):
+        """Efficiencies of converter and transformer, each with its derivatives to the rating and to the speed ratio."""
         rating = inputs["machine_rating"]
-        rpmData = inputs["shaft_rpm"]
-        rpmRatio = rpmData / rpmData[-1]
+        x = inputs["shaft_rpm"] / inputs["shaft_rpm"][-1]
 
         # This converter efficiency is from the APEEM Group in 2020
         # See Sreekant Narumanchi, Kevin Bennion, Bidzina Kekelia, Ramchandra Kotecha
         # Converter constants
         v_dc, v_dc0, c0, c1, c2, c3 = 6600, 6200, -2.1e-10, 1.2e-5, 1.46e-3, -2e-4
-        p_ac0, p_dc0 = 0.99 * rating, rating
-        p_s0 = 1e-3 * p_dc0
 
-        # calculated parameters
-        a = p_dc0 * (1.0 + c1 * (v_dc - v_dc0))
-        b = p_s0 * (1.0 + c2 * (v_dc - v_dc0))
+        # calculated parameters, a and b relative to the rating
+        a = 1.0 + c1 * (v_dc - v_dc0)
+        b = 1e-3 * (1.0 + c2 * (v_dc - v_dc0))
         c = c0 * (1.0 + c3 * (v_dc - v_dc0))
 
         # Converter efficiency
-        p_dc = rpmRatio * p_dc0
-        p_ac = (p_ac0 / (a - b) - c * (a - b)) * (p_dc - b) + c * ((p_dc - b) ** 2)
-        conv_eff = p_ac / p_dc
+        above = (x - b) / x
+        slope = 0.99 / (a - b) + c * (x - a) * rating
+        conv = above * slope, above * c * (x - a), b / x**2 * slope + above * c * rating
 
         # Transformer loss model is P_loss = P_0 + a^2 * P_k
         # a is output power/rated
         p0, pk, rT = 16.0, 111.0, 5.0 / 3.0
-        a = rpmRatio * (1 / rT)
         # This gives loss in kW, so need to convert to efficiency
-        trans_eff = 1.0 - (p0 + a * a * pk) / (1e-3 * rating)
+        loss = (p0 + (x / rT) ** 2 * pk) / (1e-3 * rating)
+        trans = 1.0 - loss, loss / rating, -2.0 * x * pk / rT**2 / (1e-3 * rating)
+        return conv, trans
 
-        # Store outputs
+    def compute(self, inputs, outputs):
+        (conv_eff, *_), (trans_eff, *_) = self.efficiencies(inputs)
         outputs["converter_efficiency"] = conv_eff
         outputs["transformer_efficiency"] = trans_eff
         outputs["generator_efficiency"] = conv_eff * trans_eff * inputs["eandm_efficiency"]
+
+    def setup_partials(self):
+        n = self.options["n_pc"]
+        i = np.arange(n - 1)
+        of = ["converter_efficiency", "transformer_efficiency", "generator_efficiency"]
+        self.declare_partials(of, "machine_rating")
+        # Own speed and rated speed.  The last point is at the rated speed, where the ratio is always 1.
+        self.declare_partials(of, "shaft_rpm", rows=np.r_[i, i], cols=np.r_[i, 0 * i + n - 1])
+        self.declare_partials("generator_efficiency", "eandm_efficiency", rows=np.arange(n), cols=np.arange(n))
+
+    def compute_partials(self, inputs, partials):
+        (conv, *dconv), (trans, *dtrans) = self.efficiencies(inputs)
+        rpm, eandm = inputs["shaft_rpm"], inputs["eandm_efficiency"]
+        dgen = [eandm * (dc * trans + conv * dt) for dc, dt in zip(dconv, dtrans)]
+        for name, (d_rating, d_ratio) in (("converter", dconv), ("transformer", dtrans), ("generator", dgen)):
+            partials[name + "_efficiency", "machine_rating"] = d_rating
+            d = (d_ratio / rpm[-1])[:-1]
+            partials[name + "_efficiency", "shaft_rpm"] = np.r_[d, -d * rpm[:-1] / rpm[-1]]
+        partials["generator_efficiency", "eandm_efficiency"] = conv * trans
 
 
 # ----------------------------------------------------------------------------------------------

@@ -117,11 +117,12 @@ class TestTowerOnMonopile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
             p = problem("monopile", folder)
             comp = p.model.wt.fixedse.monopile
-            modal = comp.frame.run()[-1]
+            modal = comp.frame.modes(20, case=comp.options["nLC"] - 1)
         n = len(p.get_val("fixedse.tower_xyz"))
-        z = comp.frame.nz[-n:]
+        z = comp.frame.get("xyz")[-n:, 2]
         s = (z - z[0]) / (z[-1] - z[0])
-        for name, y, slope in (("fore_aft", modal.xdsp, modal.yrot), ("side_side", modal.ydsp, -modal.xrot)):
+        x = np.moveaxis(modal.shapes, 2, 0)  # displacements and rotations of all modes and nodes
+        for name, y, slope in (("fore_aft", x[0], x[4]), ("side_side", x[1], -x[3])):
             freq = p.get_val("fixedse." + name + "_freqs")
             coeffs = p.get_val("fixedse.tower_" + name + "_modes")
             clamped = p.get_val("towerse.tower." + name + "_freqs")

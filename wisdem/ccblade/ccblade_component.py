@@ -1,5 +1,6 @@
 import wisdem.commonse.cnumpy as np
 from wisdem.ccblade.ccblade import CCAirfoil, CCBlade
+from wisdem.ccblade.derivatives import Inputs, RotorDerivatives, SparseJacobianComponent, concatenate, interp, pchip
 from wisdem.commonse.cnumpy import PchipInterpolator
 from wisdem.commonse.component import ExplicitComponent
 from wisdem.commonse.csystem import DirectionVector
@@ -41,14 +42,20 @@ def make_rotor(inputs, discrete_inputs, theta=None):
     )
 
 
+# Inputs of the rotor analysis with derivatives.  The angles of attack and Reynolds numbers of the tables are constants for
+# CCBlade, and the moment coefficients have no influence on its results.
+ROTOR_SCALARS = ["Rhub", "Rtip", "hub_height", "precone", "tilt", "yaw", "precurveTip", "rho", "mu", "shearExp"]
+ROTOR_TABLES = ["airfoils_cl", "airfoils_cd"]
+
+
 class CCBladeLoads(ExplicitComponent):
     """
     Compute the aerodynamic forces along the blade span given a rotor speed,
     pitch angle, and wind speed.
 
     This component instantiates and calls a CCBlade instance to compute the loads.
-    Analytic derivatives are provided for all inptus except all airfoils*,
-    mu, rho, and shearExp.
+    Analytic derivatives are provided for all inputs.  The loads do not depend on airfoils_cm,
+    and airfoils_aoa and airfoils_Re are constants.
 
     Parameters
     ----------
@@ -188,8 +195,36 @@ class CCBladeLoads(ExplicitComponent):
         outputs["loads_Py"] = -loads["Tp"]
         outputs["loads_Pz"] = 0.0
 
+    def setup_partials(self):
+        n, loads, i = self.n_span, ["loads_Px", "loads_Py"], np.arange(self.n_span)
+        self.declare_partials("loads_r", "r", rows=i, cols=i, val=1.0)
+        self.declare_partials(loads, ["V_load", "Omega_load", "pitch_load", "azimuth_load", "r", "precurve"] + ROTOR_SCALARS)
+        self.declare_partials(loads, ["chord", "theta"], rows=i, cols=i)
+        table = self.n_aoa * self.n_Re  # the loads of a station depend on its own table
+        self.declare_partials(loads, ROTOR_TABLES, rows=np.repeat(i, table), cols=np.arange(n * table))
 
-class CCBladeTwist(ExplicitComponent):
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        x = Inputs(inputs)
+        rotor = RotorDerivatives(make_rotor(inputs, discrete_inputs), x)
+        loads = rotor.loads(*(x[k + "_load"] for k in ("V", "Omega", "pitch", "azimuth")), ["Np", "Tp"])
+        for of, y in (("loads_Px", loads["Np"]), ("loads_Py", -loads["Tp"])):
+            for wrt in ["V_load", "Omega_load", "pitch_load", "azimuth_load", "r", "precurve"] + ROTOR_SCALARS:
+                partials[of, wrt] = x.block(y, wrt).toarray()
+            for wrt in ["chord", "theta"]:
+                partials[of, wrt] = x.block(y, wrt).diagonal()
+            for wrt in ROTOR_TABLES:  # every column has one entry
+                partials[of, wrt] = np.asarray(x.block(y, wrt).sum(axis=0)).ravel()
+
+
+class CCBladeTwist(SparseJacobianComponent):
+    """
+    Rotor performance and loads along the blade at one operating point.  The twist is an input, or designed for given
+    angles of attack.
+
+    The derivatives are analytic.  With a designed twist the loads of a station depend on the airfoil tables of all
+    stations, and a dense Jacobian would have about 400 x 84000 entries.  Few of them are not zero.
+    """
+
     def initialize(self):
         self.options.declare("modeling_options")
         self.options.declare("opt_options")
@@ -334,6 +369,39 @@ class CCBladeTwist(ExplicitComponent):
         self.add_output("L_n_opt", val=np.zeros(n_opt), units="N/m", desc="Distributed lift force")
         self.add_output("D_n_opt", val=np.zeros(n_opt), units="N/m", desc="Distributed drag force")
 
+    def _design_alpha(self, inputs, af, Omega):
+        """Angles of attack (rad) along the blade for the inverse design of the twist.
+
+        They are those of aoa_op at the stations of the second result where the third one is true, and constant elsewhere.
+        """
+        inverse = self.options["opt_options"]["design_variables"]["blade"]["aero_shape"]["twist"]
+        alpha = np.zeros(self.n_span)
+        margin2stall = self.options["opt_options"]["constraints"]["blade"]["stall"]["margin"]
+        Re = Omega * inputs["r"] * inputs["chord"] * inputs["rho"][0] / inputs["mu"][0]
+        aoa_op = inputs["aoa_op"]
+        given = np.abs(aoa_op - np.pi) > 1.0e-4
+        for i in range(self.n_span):
+            # Use the required angle of attack if defined. If it isn't defined (==pi), then take the stall point minus the margin
+            if given[i]:
+                alpha[i] = aoa_op[i]
+            elif inverse["inverse_target"] == "stall_margin":
+                af[i].eval_unsteady(
+                    inputs["airfoils_aoa"],
+                    inputs["airfoils_cl"][i, :, 0],
+                    inputs["airfoils_cd"][i, :, 0],
+                    inputs["airfoils_cm"][i, :, 0],
+                )
+                alpha[i] = np.deg2rad(af[i].unsteady["alpha1"] - margin2stall)
+            elif inverse["inverse_target"] == "max_efficiency":
+                alpha[i] = af[i].max_eff(Re[i])[1]
+            else:
+                raise Exception('The flags for the twist inverse design are not set appropriately. Please check documentation for the available analysis options.')
+
+        # Overwrite aoa of high thickness airfoils at blade root
+        idx_min = [i for i, thk in enumerate(inputs["rthick"]) if thk < 95.0][0]
+        station = np.maximum(np.arange(self.n_span), idx_min)
+        return alpha[station], station, given[station]
+
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         inverse = self.options["opt_options"]["design_variables"]["blade"]["aero_shape"]["twist"]
         ccblade = make_rotor(inputs, discrete_inputs, theta=np.zeros(self.n_span))
@@ -347,31 +415,7 @@ class CCBladeTwist(ExplicitComponent):
                 raise Exception(
                     "Twist cannot be simultaneously optimized and set to be defined inverting the BEM equations. Please check your analysis options yaml."
                 )
-            # Find the angle of attack along blade span
-            alpha = np.zeros(self.n_span)
-            margin2stall = self.options["opt_options"]["constraints"]["blade"]["stall"]["margin"]
-            Re = Omega * inputs["r"] * inputs["chord"] * inputs["rho"][0] / inputs["mu"][0]
-            aoa_op = inputs["aoa_op"]
-            for i in range(self.n_span):
-                # Use the required angle of attack if defined. If it isn't defined (==pi), then take the stall point minus the margin
-                if np.abs(aoa_op[i] - np.pi) > 1.0e-4:
-                    alpha[i] = aoa_op[i]
-                elif inverse["inverse_target"] == "stall_margin":
-                    af[i].eval_unsteady(
-                        inputs["airfoils_aoa"],
-                        inputs["airfoils_cl"][i, :, 0],
-                        inputs["airfoils_cd"][i, :, 0],
-                        inputs["airfoils_cm"][i, :, 0],
-                    )
-                    alpha[i] = np.deg2rad(af[i].unsteady["alpha1"] - margin2stall)
-                elif inverse["inverse_target"] == "max_efficiency":
-                    alpha[i] = af[i].max_eff(Re[i])[1]
-                else:
-                    raise Exception('The flags for the twist inverse design are not set appropriately. Please check documentation for the available analysis options.')
-
-            # Overwrite aoa of high thickness airfoils at blade root
-            idx_min = [i for i, thk in enumerate(inputs["rthick"]) if thk < 95.0][0]
-            alpha[0:idx_min] = alpha[idx_min]
+            alpha, _, _ = self._design_alpha(inputs, af, Omega)
 
             # Twist for the desired angles of attack, capped in the root region
             training_theta = ccblade.rotor.design_twist(
@@ -436,6 +480,55 @@ class CCBladeTwist(ExplicitComponent):
         outputs["L_n_opt"] = np.interp(inputs["s_opt_theta"], s, F.x)
         outputs["D_n_opt"] = np.interp(inputs["s_opt_theta"], s, F.y)
         # print(CP[0])
+
+    def setup_partials(self):
+        inverse = self.options["opt_options"]["design_variables"]["blade"]["aero_shape"]["twist"]["inverse"]
+        operation = ["Uhub", "tsr", "pitch", "Rtip", "precone"]
+        twist = ["aoa_op", "s_opt_theta"] if inverse else ["theta_in"]
+        rotor = operation + ["r", "chord", "precurve", "presweep", "presweepTip"] + ROTOR_SCALARS + ROTOR_TABLES
+        rotor = list(dict.fromkeys(rotor + twist))
+        loads = ["CP", "CM", "local_airfoil_velocities", "a", "ap", "alpha", "cl", "cd", "Px_b", "Py_b", "Px_af", "Py_af"]
+        self.declare_partials("theta", rotor if inverse else twist)
+        self.declare_partials(loads + ["LiftF", "DragF"], rotor)
+        self.declare_partials(["cl_n_opt", "cd_n_opt", "L_n_opt", "D_n_opt"], rotor + ([] if inverse else ["s_opt_theta"]))
+
+    def derivatives(self, inputs, discrete_inputs):
+        x, deg = Inputs(inputs), np.pi / 180.0
+        inverse = self.options["opt_options"]["design_variables"]["blade"]["aero_shape"]["twist"]
+        ccblade = make_rotor(inputs, discrete_inputs, theta=np.zeros(self.n_span))
+        U, pitch, cone, r, s_opt = (x[k] for k in ("Uhub", "pitch", "precone", "r", "s_opt_theta"))
+        Omega = x["tsr"] * U / (x["Rtip"] * cone.map(np.cos(cone.v * deg), -np.sin(cone.v * deg) * deg)) * (30.0 / np.pi)
+        s = (r - r[0]) / (r[-1] - r[0])
+
+        if inverse["inverse"]:
+            alpha, station, given = self._design_alpha(inputs, ccblade.af, Omega.v[0] * np.pi / 30.0)
+            alpha = x["aoa_op"][station].map(alpha / deg, given / deg)
+            design = RotorDerivatives(ccblade, x).design_twist(U, Omega, pitch, alpha, inverse["cap_twist_root"])
+            theta = pchip(s_opt, pchip(s, design, s_opt), s)
+        else:
+            theta = x["theta_in"] * (1 / deg)
+        ccblade.theta = theta.v * deg
+
+        rotor = RotorDerivatives(ccblade, x, theta)
+        names = dict(a="a", ap="ap", alpha="alpha", cl="cl", cd="cd", Px_b="Np", Py_b="Tp")
+        loads = rotor.loads(U, Omega, pitch, U.constant(0.0), list(names.values()))
+        total = rotor.evaluate(U, Omega, pitch, ["CP", "CMb"], coefficients="turbine")
+        out = {k: loads[v] for k, v in names.items()}
+        out["Py_b"] = -out["Py_b"]
+        last = U.constant(ccblade.rotor.sectors()[-1])
+        out.update(theta=theta * deg, CP=total["CP"], CM=total["CMb"])
+        out["local_airfoil_velocities"] = rotor.loads(U, Omega, pitch, last, ["W"])["W"]
+
+        def rotate(angle):
+            c = angle.map(np.cos(angle.v * deg), -np.sin(angle.v * deg) * deg)
+            s = angle.map(np.sin(angle.v * deg), np.cos(angle.v * deg) * deg)
+            return out["Px_b"] * c - out["Py_b"] * s, out["Px_b"] * s + out["Py_b"] * c
+
+        out["Px_af"], out["Py_af"] = rotate(theta)
+        out["LiftF"], out["DragF"] = rotate(theta + out["alpha"] + pitch)
+        for k, v in dict(cl_n_opt="cl", cd_n_opt="cd", L_n_opt="LiftF", D_n_opt="DragF").items():
+            out[k] = interp(s_opt, s, out[v])
+        return out
 
 
 class CCBladeEvaluate(ExplicitComponent):
@@ -510,3 +603,20 @@ class CCBladeEvaluate(ExplicitComponent):
         outputs["Mhub"] = np.array([loads[k] for k in ("Q", "My", "Mz")])
         outputs["CFhub"] = np.array([loads[k] for k in ("CT", "CY", "CZ")])
         outputs["CMhub"] = np.array([loads[k] for k in ("CQ", "CMy", "CMz")])
+
+    def setup_partials(self):
+        rotor = ["V_load", "Omega_load", "pitch_load", "r", "chord", "theta", "precurve", "presweep", "presweepTip"]
+        self.declare_partials("*", rotor + ROTOR_SCALARS + ROTOR_TABLES)
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        x = Inputs(inputs)
+        rotor = RotorDerivatives(make_rotor(inputs, discrete_inputs), x)
+        force, moment = ["T", "Y", "Z"], ["Q", "My", "Mz"]
+        names = dict(P=["P"], Mb=["Mb"], Fhub=force, Mhub=moment, CP=["CP"], CMb=["CMb"])
+        names.update(CFhub=["C" + k for k in force], CMhub=["C" + k for k in moment])
+        loads = rotor.evaluate(x["V_load"], x["Omega_load"], x["pitch_load"], sum(names.values(), []), coefficients="turbine")
+        for of, parts in names.items():
+            y = concatenate([loads[k] for k in parts])
+            for wrt in inputs:
+                if (of, wrt) in partials:
+                    partials[of, wrt] = x.block(y, wrt).toarray()

@@ -7,6 +7,7 @@ import numpy.testing as npt
 import wisdem.floatingse.floating_system as sys
 from wisdem.commonse import gravity as g
 from wisdem.commonse.cylinder_member import NULL, MEMMAX
+from wisdem.test.test_floatingse.partials import problem, set_inputs, assert_partials
 
 
 class TestPlatform(unittest.TestCase):
@@ -241,6 +242,39 @@ class TestPlatform(unittest.TestCase):
         )
         npt.assert_array_less(self.outputs["platform_I_hull"], self.outputs["platform_I_total"])
         npt.assert_allclose(self.outputs["platform_mass"], 6e3 + 1e3 + self.outputs["variable_ballast_mass"], 1e-6)
+
+        # The variable ballast in a vertical member is a cylinder along z
+        npt.assert_allclose(self.outputs["member3_d:variable_ballast_I"][3:], 0.0, atol=1e-12)
+
+    def testPartials(self):
+        """Partials with a rectangular member and a rigid body, also after the numbers of nodes and elements have changed."""
+        self.opt["floating"]["members"]["outer_shape"][1] = "rectangular"
+        self.opt["floating"]["rigid_bodies"]["n_bodies"] = 1
+        body = {"rigid_body_0_node": [0.3, 0.2, 2.0], "rigid_body_0_mass": 50.0, "rigid_body_0_inertia": [3.0, 4.0, 5.0]}
+        self.inputs.update(body)
+        size = np.where(self.inputs["member1_b:section_D"] == NULL, NULL, 2.0)
+        self.inputs["member1_b:section_a"], self.inputs["member1_b:section_b"] = size, size
+        self.inputs["member0_a:added_mass"] = np.arange(6) + 100.0
+        self.inputs["transition_node"] = np.array([0.0, 0.1, 1.2])
+        platform = problem(sys.PlatformFrame(options=self.opt), self.inputs)
+        assert_partials(platform)
+        inputs = {**self.inputs, **{k: platform[k] for k in platform.model.comp._var_rel_names["output"]}}
+        system = problem(sys.PlatformTurbineSystem(options=self.opt), inputs)
+        assert_partials(system)
+
+        # Two elements in the first member, and its other end away from the second one
+        xyz = self.inputs["member0_a:nodes_xyz"].copy()
+        xyz[:3, :] = [[0, 0, 0], [0.6, 0.1, 0.1], [1.1, 0.1, 0.2]]
+        changes = {"member0_a:nodes_xyz": xyz}
+        for k, v in self.inputs.items():
+            if k.startswith("member0_a:section_"):
+                changes[k] = np.where(np.arange(MEMMAX) == 1, 1.5 * v[0], v)
+        before = platform["platform_elem_n1"].copy(), platform["platform_elem_n2"].copy()
+        for p in (platform, system):
+            set_inputs(p, changes)
+            assert_partials(p)
+        self.assertEqual(np.sum(platform["platform_elem_n1"] != NULL), 7)
+        self.assertTrue(np.any(platform["platform_elem_n1"][1:7] != before[0][:6]))
 
 
 class TestGroup(unittest.TestCase):

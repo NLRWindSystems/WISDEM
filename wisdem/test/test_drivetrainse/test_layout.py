@@ -2,8 +2,10 @@ import unittest
 
 import numpy as np
 import numpy.testing as npt
+import openmdao.api as om
 
 import wisdem.drivetrainse.layout as lay
+from wisdem.test.test_drivetrainse.test_hub import check_partials
 
 npts = 12
 ct = np.cos(np.deg2rad(5))
@@ -490,10 +492,40 @@ class TestGearedLayout(unittest.TestCase):
         npt.assert_almost_equal(self.outputs["bedplate_cm"], np.r_[0.5 * (6.95+2.) - 2 - 2.0, 0.0, 0.5 * 4.725 + 0.05])
 
 
+def layout_problem(component, **changes):
+    values = {
+        "L_12": 2.0, "L_h1": 1.0, "L_generator": 3.25, "L_hss": 0.75, "L_gearbox": 1.2, "overhang": 11.5, "drive_height": 4.875,
+        "tilt": 5.0, "access_diameter": 0.9, "D_top": 6.5, "hub_diameter": 4.0, "lss_rho": 7850.0, "hss_rho": 7800.0,
+        "bedplate_rho": 7700.0, "lss_diameter": [2.3, 2.6], "nose_diameter": [1.33, 1.5], "lss_wall_thickness": [0.05, 0.06],
+        "nose_wall_thickness": [0.04, 0.05], "bedplate_wall_thickness": [0.06, 0.05, 0.07, 0.04], "hss_diameter": [0.5, 0.6],
+        "hss_wall_thickness": [0.05, 0.06], "bedplate_flange_width": 1.5, "bedplate_flange_thickness": 0.05,
+        "bedplate_web_thickness": 0.04,
+    }  # fmt: skip
+    values.update(changes)
+    p = om.Problem(reports=False)
+    comp = p.model.add_subsystem("comp", component())
+    p.setup(force_alloc_complex=True)
+    for k in list(comp._var_rel_names["input"]) + list(comp._discrete_inputs):
+        if k in values:
+            p["comp." + k] = values[k]
+    p.run_model()
+    return p
+
+
+class TestPartials(unittest.TestCase):
+    def testPartials(self):
+        users = {"lss_mass_user": 1e4, "hss_mass_user": 1e3, "bedplate_mass_user": 5e4}
+        for component in (lay.DirectLayout, lay.GearedLayout):
+            for changes in ({}, {"upwind": False}, {"overhang": 7.0}, {"tilt": 0.0}, users):
+                p = layout_problem(component, **changes)
+                check_partials(self, p.model.comp)
+
+
 def suite():
     suite = [
         unittest.TestLoader().loadTestsFromTestCase(TestDirectLayout),
         unittest.TestLoader().loadTestsFromTestCase(TestGearedLayout),
+        unittest.TestLoader().loadTestsFromTestCase(TestPartials),
     ]
     return unittest.TestSuite(suite)
 

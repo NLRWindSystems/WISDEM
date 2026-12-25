@@ -13,7 +13,7 @@ from warnings import warn
 
 import openmdao.api as om
 
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import MatrixFreeComponent
 from ORBIT import ProjectManager
 
 
@@ -79,7 +79,7 @@ class Orbit(om.Group):
         )
 
 
-class OrbitWisdem(ExplicitComponent):
+class OrbitWisdem(MatrixFreeComponent):
     """ORBIT-WISDEM Fixed Substructure API."""
 
     derivative_method = "fd"  # the model rounds and works with tables, so that complex step is not possible
@@ -780,6 +780,9 @@ class OrbitWisdem(ExplicitComponent):
 
         self._orbit_config = config
         return config
+
+    def setup_partials(self):
+        self.declare_partials("*", "*")  # by finite differences, see MatrixFreeComponent
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         """Creates and runs the project, then gathers the results."""

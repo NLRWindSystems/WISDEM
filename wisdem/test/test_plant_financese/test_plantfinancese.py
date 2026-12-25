@@ -2,7 +2,9 @@ import unittest
 
 import numpy as np
 import numpy.testing as npt
+import openmdao.api as om
 from openmdao.api import Group, Problem
+from openmdao.utils.assert_utils import assert_check_partials
 
 import wisdem.plant_financese.plant_finance as pf
 
@@ -66,6 +68,26 @@ class TestPlantFinance(unittest.TestCase):
         for k in self.discrete_inputs.keys():
             prob[k] = self.discrete_inputs[k]
         # prob.check_partials()
+
+
+class TestPartials(unittest.TestCase):
+    def check(self, component, discrete=None, **values):
+        """Compare the partials with complex steps at random inputs, some of which can be given."""
+        rng = np.random.default_rng(1)
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("comp", component, promotes=["*"])
+        p.setup(force_alloc_complex=True)
+        p.final_setup()
+        for k in list(component._inputs):
+            p.set_val(k, values.get(k, rng.uniform(1.0, 3.0)))
+        for k, v in (discrete or {}).items():
+            p.set_val(k, v)
+        p.run_model()
+        assert_check_partials(p.check_partials(method="cs", out_stream=None), atol=1e-8, rtol=1e-8)
+
+    def test_branches(self):
+        for plant_aep in (0.0, 9.0):
+            self.check(pf.PlantFinance(), dict(turbine_number=7), plant_aep_in=plant_aep, wake_loss_factor=0.15)
 
 
 if __name__ == "__main__":

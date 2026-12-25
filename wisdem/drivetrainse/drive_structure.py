@@ -4,16 +4,21 @@
 import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
-import wisdem.pyframe3dd.pyframe3dd as frame3dd
 from wisdem.commonse import gravity
-from wisdem.commonse.csystem import DirectionVector
+from wisdem.commonse.frame import SECTION, Links, frame_model
 from wisdem.commonse.utilities import find_nearest, nodal2sectional
 from wisdem.commonse.cross_sections import Tube, IBeam
 from wisdem.commonse.utilization_constraints import TubevonMisesStressUtilization
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import STEP, ExplicitComponent
 
-RIGID = 1
-FREE = 0
+# Properties of the cross sections in the columns of the section array of gradframe, where the local y-axes are horizontal
+TUBE = {"A": "Area", "Asy": "Asx", "Asz": "Asx", "J": "J0", "Iy": "Ixx", "Iz": "Ixx"}
+IBEAM = {"A": "Area", "Asy": "Asx", "Asz": "Asy", "J": "J0", "Iy": "Ixx", "Iz": "Iyy"}
+PROPERTIES = ("Area", "Asx", "Asy", "Ixx", "Iyy", "J0", "Sx", "Sy", "C")
+
+# The four frames below are static models.  The moments of inertia of the masses have no effect on them, so that these inputs
+# are not used and no output depends on them.  The positions of bearings, generator and gearbox only select the nearest
+# node: what moves the attachments, and has derivatives, are the coordinates of the nodes.
 
 
 def tube_prop(s, Di, ti):
@@ -31,6 +36,145 @@ def tube_prop(s, Di, ti):
     D = equal_pts(Di)
     t = equal_pts(ti)
     return Tube(nodal2sectional(D)[0], nodal2sectional(t)[0])
+
+
+def section_derivatives(shape, *sizes):
+    """Derivatives of the properties of a Tube or an IBeam, {property: [with respect to each of the sizes]}.
+
+    They are from the complex step method, which costs little for these formulas and follows changes of the cross sections.
+    """
+    out = {name: [] for name in PROPERTIES}
+    for i in range(len(sizes)):
+        section = shape(*(x + 1j * STEP if i == j else x for j, x in enumerate(sizes)))
+        for name in PROPERTIES:
+            out[name].append(np.imag(getattr(section, name)) / STEP)
+    return out
+
+
+def tube_derivatives(s, Di, ti, names, flip=False):
+    """Derivatives of the properties of tube_prop(s, Di, ti), {input: {property: array (elements, size of the input)}}.
+
+    names has the inputs for s, Di and ti.  With flip Di and ti are the inputs in reverse order.
+    """
+    n = len(s)
+    unit = np.eye(n)
+    mean = 0.5 * (unit[:-1] + unit[1:])
+    if len(Di) == n:
+        weight, dx = unit, np.zeros((n, n))
+    else:
+        first, last = unit[np.argmin(s)], unit[np.argmax(s)]
+        L = s.max() - s.min()
+        x = (s - s.min()) / L
+        weight, dx = np.c_[1.0 - x, x], (unit - first - np.outer(x, last - first)) / L
+    d = section_derivatives(Tube, mean @ weight @ Di, mean @ weight @ ti)
+    dsize = mean @ (weight[:, ::-1] if flip else weight)
+    out = {name: {} for name in names}
+    for k, (by_D, by_t) in d.items():
+        by_D, by_t = by_D[:, np.newaxis], by_t[:, np.newaxis]
+        out[names[0]][k] = (by_D * (Di[-1] - Di[0]) + by_t * (ti[-1] - ti[0])) * (mean @ dx)
+        out[names[1]][k], out[names[2]][k] = by_D * dsize, by_t * dsize
+    return out
+
+
+def section_array(section, columns, n, E, G, rho):
+    """Section array of gradframe for n elements."""
+    ones = np.ones(n)
+    return np.stack([getattr(section, v) * ones for v in columns.values()] + [E * ones, G * ones, rho * ones], axis=1)
+
+
+def link_sections(links, elements, columns, dsection, material):
+    """Dependence of the sections of some elements on the inputs of dsection, and on those for E, G and density."""
+    for wrt, d in dsection.items():
+        for column, name in columns.items():
+            links.add("section", (elements[:, np.newaxis], SECTION[column]), wrt, np.arange(d[name].shape[1]), d[name])
+    for column, wrt in zip(("E", "G", "rho"), material):
+        links.add("section", (elements, SECTION[column]), wrt, 0)
+
+
+def tilt_gravity(tilt):
+    """Gravity in the axes of a shaft that is tilted by an angle in degrees, and its derivative."""
+    angle = np.deg2rad(tilt)
+    c, s = gravity * np.cos(angle), gravity * np.sin(angle)
+    return np.array([-s, 0.0, -c]), np.deg2rad(np.array([-c, 0.0, s]))
+
+
+def tilt_rotation(tilt):
+    """Matrix that rotates vectors from the axes of the tilted shaft to those of the tower top, and its derivative."""
+    angle = np.deg2rad(tilt)
+    c, s = np.cos(angle), np.sin(angle)
+    R = np.array([[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]])
+    return R, np.deg2rad(np.array([[-s, 0.0, -c], [0.0, 0.0, 0.0], [c, 0.0, -s]]))
+
+
+def safety_factor(modeling_options):
+    return np.prod([np.scalar(modeling_options[k]) for k in ("gamma_f", "gamma_m", "gamma_n")])
+
+
+class FrameDerivatives:
+    """Derivatives of the displacements, reactions and forces at the element ends, zero for inputs that do not act on them."""
+
+    def __init__(self, links, inputs, n_dlcs):
+        self.size = {k: inputs[k].size for k in inputs}
+        self.shape = {"disp": links.model.n_nodes, "reactions": links.model.n_nodes, "end_forces": links.model.n_elem}
+        self.J = links.jacobian(["case{}.{}".format(k, v) for k in range(n_dlcs) for v in self.shape], self.size)
+
+    def __call__(self, case, wrt):
+        out = []
+        for name, n in self.shape.items():
+            J = self.J.get(("case{}.{}".format(case, name), wrt), np.zeros((n * (12 if name == "end_forces" else 6), self.size[wrt])))
+            out.append(J.reshape(n, -1, self.size[wrt]))
+        return out
+
+
+def length_derivative(v, dv):
+    """Derivative of the length of vectors v, with shape (..., 2 or 3), from those of their components (..., 2 or 3, size)."""
+    length = np.sqrt(np.sum(v**2, axis=-1, keepdims=True))
+    return np.einsum("...i,...ij->...j", v / np.where(length > 0.0, length, 1.0), dv)
+
+
+def tube_stress(forces, tube):
+    """Axial and shear stress, and bending moment, at the second ends of tubes from the end forces of gradframe."""
+    f = forces[:, 6:]
+    F = np.sqrt(f[:, 1] ** 2 + f[:, 2] ** 2)
+    M = np.sqrt(f[:, 4] ** 2 + f[:, 5] ** 2)
+    return np.abs(f[:, 0]) / tube.Area + M / tube.S, 2.0 * F / tube.Asx + np.abs(f[:, 3]) / tube.C, M
+
+
+def tube_stress_derivatives(forces, dforces, tube, dtube):
+    """Derivatives of tube_stress; dtube has those of the properties for one input, or is empty."""
+    f, df = forces[:, 6:], dforces[:, 6:]
+    dF, dM = length_derivative(f[:, 1:3], df[:, 1:3]), length_derivative(f[:, 4:], df[:, 4:])
+    A, As, S, C = (v[:, np.newaxis] for v in (tube.Area, tube.Asx, tube.S, tube.C))
+    dA, dAs, dS, dC = (dtube.get(k, 0.0) for k in ("Area", "Asx", "Sx", "C"))
+    F, M = (np.sqrt(np.sum(v**2, axis=1, keepdims=True)) for v in (f[:, 1:3], f[:, 4:]))
+    N, T = f[:, 0:1], f[:, 3:4]
+    axial = np.sign(N) * df[:, 0] / A + dM / S - np.abs(N) / A**2 * dA - M / S**2 * dS
+    shear = 2.0 * dF / As + np.sign(T) * df[:, 3] / C - 2.0 * F / As**2 * dAs - np.abs(T) / C**2 * dC
+    return axial, shear, dM
+
+
+def von_mises_derivative(utilization, axial, hoop, shear, daxial, dhoop, dshear, gamma, sigma_y):
+    """Derivative of TubevonMisesStressUtilization from those of the stresses, arrays (elements, size)."""
+    factor = (gamma / sigma_y) ** 2 / np.where(utilization > 0.0, 2.0 * utilization, 1.0)
+    a, h, s = (v[:, np.newaxis] for v in (factor * (2 * axial - hoop), factor * (2 * hoop - axial), factor * 6 * shear))
+    return a * daxial + h * dhoop + s * dshear
+
+
+def torsion_spring(s, tube, G):
+    """Stiffness of a shaft in torsion."""
+    return 1.0 / np.sum(np.diff(s) / (G * tube.J0))
+
+
+def torsion_spring_partials(partials, shaft, inputs, tube, dtube):
+    """Derivatives of torsion_spring for the shaft lss or hss."""
+    of, s, G = shaft + "_spring_constant", inputs["s_" + shaft], inputs[shaft + "_G"][0]
+    k = torsion_spring(s, tube, G)
+    for wrt, d in dtube.items():
+        dk = k**2 / G * (np.diff(s) / tube.J0**2) @ d["J0"]
+        if wrt == "s_" + shaft:
+            dk = dk - k**2 / G * (1.0 / tube.J0) @ np.diff(np.eye(len(s)), axis=0)
+        partials[of, wrt] = dk
+    partials[of, shaft + "_G"] = k / G
 
 
 class Hub_Rotor_LSS_Frame(ExplicitComponent):
@@ -174,247 +318,191 @@ class Hub_Rotor_LSS_Frame(ExplicitComponent):
         self.add_output("constr_shaft_deflection", 0.0)
         self.add_output("constr_shaft_angle", 0.0)
 
-    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
-        # Unpack inputs
-        upwind = discrete_inputs["upwind"]
+    def setup_partials(self):
+        direct = self.options["direct_drive"]
+        shaft = ["s_lss", "lss_diameter", "lss_wall_thickness"]
+        self.masses = ["generator_rotor_mass", "brake_mass"] if direct else ["gearbox_mass", "carrier_mass"]
+        self.frame_inputs = shaft + self.masses + [
+            "tilt", "hub_system_mass", "hub_system_cm", "blades_mass", "blades_cm", "F_aero_hub", "M_aero_hub",
+            "lss_E", "lss_G", "lss_rho",
+        ]  # fmt: skip
+        frame_outputs = [
+            "torq_deflection", "torq_angle", "constr_shaft_deflection", "constr_shaft_angle", "lss_axial_stress",
+            "lss_shear_stress", "constr_lss_vonmises", "F_mb1", "F_mb2", "F_torq", "M_mb1", "M_mb2", "M_torq",
+        ]  # fmt: skip
+        self.declare_partials(frame_outputs, self.frame_inputs)
+        self.declare_partials("constr_lss_vonmises", "lss_Xy")
+        self.declare_partials("constr_shaft_deflection", "shaft_deflection_allowable")
+        self.declare_partials("constr_shaft_angle", "shaft_angle_allowable")
+        self.declare_partials("lss_spring_constant", shaft + ["lss_G"])
+        self.declare_partials(["lss_axial_load2stress", "lss_shear_load2stress"], shaft)
+
+    def model(self, inputs, upwind):
+        """The model of gradframe, the cross sections, and the nodes of the bearings, torque reaction and brake or carrier."""
         Cup = -1.0 if upwind else 1.0
-        tilt = np.scalar(np.deg2rad(inputs["tilt"][0]))
-
-        s_lss = inputs["s_lss"]
-        D_lss = inputs["lss_diameter"]
-        t_lss = inputs["lss_wall_thickness"]
-
-        s_mb1 = np.scalar(inputs["s_mb1"][0])
-        s_mb2 = np.scalar(inputs["s_mb2"][0])
-
-        if self.options["direct_drive"]:
-            s_rotor = np.scalar(inputs["s_rotor"][0])
-            m_rotor = np.scalar(inputs["generator_rotor_mass"][0])
-            I_rotor = inputs["generator_rotor_I"]
-
-            m_brake = np.scalar(inputs["brake_mass"][0])
-            I_brake = inputs["brake_I"]
-        else:
-            m_gearbox = np.scalar(inputs["gearbox_mass"][0])
-            I_gearbox = inputs["gearbox_I"]
-
-            m_carrier = np.scalar(inputs["carrier_mass"][0])
-            I_carrier = inputs["carrier_I"]
-
-        rho = np.scalar(inputs["lss_rho"][0])
-        E = np.scalar(inputs["lss_E"][0])
-        G = np.scalar(inputs["lss_G"][0])
-        sigma_y = np.scalar(inputs["lss_Xy"][0])
-        gamma_f = np.scalar(self.options["modeling_options"]["gamma_f"])
-        gamma_m = np.scalar(self.options["modeling_options"]["gamma_m"])
-        gamma_n = np.scalar(self.options["modeling_options"]["gamma_n"])
-        gamma = gamma_f * gamma_m * gamma_n
-
-        m_hub = np.scalar(inputs["hub_system_mass"][0])
-        cm_hub = Cup*np.scalar(inputs["hub_system_cm"][0])
-        I_hub = inputs["hub_system_I"]
-        m_blades = np.scalar(inputs['blades_mass'][0])
-        cm_blades = Cup*np.scalar(inputs["blades_cm"][0])
-        I_blades = inputs["blades_I"]
-        m_blades_hub = m_blades + m_hub + 1e-10
-        cm_blades_hub = (m_blades*cm_blades + m_hub*cm_hub) / m_blades_hub
-        I_blades_hub = I_blades[:3] + I_hub[:3]
-        F_hub = inputs["F_aero_hub"]
-        M_hub = inputs["M_aero_hub"]
-
-        torq_defl_allow = np.scalar(inputs["shaft_deflection_allowable"][0])
-        torq_angle_allow = np.scalar(inputs["shaft_angle_allowable"][0])
-
-        # ------- node data ----------------
-        n = len(s_lss)
-        inode = np.arange(1, n + 1)
-        ynode = znode = rnode = np.zeros(n)
-        xnode = Cup * s_lss.copy()
-        nodes = frame3dd.NodeData(inode, xnode, ynode, znode, rnode)
-        # Grab indices for later
-        i1 = inode[find_nearest(xnode, Cup * s_mb1)]
-        i2 = inode[find_nearest(xnode, Cup * s_mb2)]
-        iadd = inode[1]
-        # Differences between direct annd geared
-        if self.options["direct_drive"]:
-            itorq = inode[find_nearest(xnode, Cup * s_rotor)]
-            m_torq = m_rotor
-            I_torq = I_rotor
-
-            m_add = m_brake
-            I_add = I_brake
-        else:
-            itorq = inode[0]
-            m_torq = m_gearbox - m_carrier
-            I_torq = I_gearbox - I_carrier
-
-            m_add = m_carrier
-            I_add = I_carrier
-        # ------------------------------------
-
-        # ------ reaction data ------------
-        # Reactions at main bearings
-        rnode = np.r_[i1, i2, itorq]
-        Rx = np.array([RIGID, FREE, FREE])  # Upwind bearing restricts translational
-        Ry = np.array([RIGID, FREE, FREE])  # Upwind bearing restricts translational
-        Rz = np.array([RIGID, FREE, FREE])  # Upwind bearing restricts translational
-        Rxx = np.array([FREE, FREE, RIGID])  # Torque is absorbed by stator, so this is the best way to capture that
-        Ryy = np.array([FREE, RIGID, FREE])  # downwind bearing carry moments
-        Rzz = np.array([FREE, RIGID, FREE])  # downwind bearing carry moments
-        reactions = frame3dd.ReactionData(rnode, Rx, Ry, Rz, Rxx, Ryy, Rzz, rigid=RIGID)
-        # -----------------------------------
-
-        # ------ frame element data ------------
-        # s_lss goes from gearbox/tower to hub, D_lss and t_lss start at hub and go to gearbox
-        lsscyl = tube_prop(s_lss, np.flip(D_lss), np.flip(t_lss))
-        ielement = np.arange(1, n)
-        N1 = np.arange(1, n)
-        N2 = np.arange(2, n + 1)
-        roll = np.zeros(n - 1)
-        myones = np.ones(n - 1)
-        Ax = lsscyl.Area
-        As = lsscyl.Asx
-        S = lsscyl.S
-        C = lsscyl.C
-        J0 = lsscyl.J0
-        Jx = lsscyl.Ixx
-
-        elements = frame3dd.ElementData(
-            ielement, N1, N2, Ax, As, As, J0, Jx, Jx, E * myones, G * myones, roll, rho * myones
-        )
-
-        lss_stiff = G * J0 / np.diff(s_lss)
-        outputs["lss_spring_constant"] = 1.0 / np.sum(1.0 / lss_stiff)
-        # -----------------------------------
-
-        # ------ options ------------
-        shear = geom = True
-        dx = -1
-        options = frame3dd.Options(shear, geom, dx)
-        # -----------------------------------
-
-        # initialize frameDD3 object
-        myframe = frame3dd.Frame(nodes, reactions, elements, options)
-
-        # ------ add hub and generator rotor (direct) or gearbox (geared) extra mass ------------
-        three0 = np.zeros(3).tolist()
-        myframe.changeExtraNodeMass(
-            np.r_[inode[-1], itorq, iadd],
-            [m_blades_hub, m_torq, m_add],
-            [I_blades_hub[0], I_torq[0], I_add[0]],
-            [I_blades_hub[1], I_torq[1], I_add[1]],
-            [I_blades_hub[2], I_torq[2], I_add[2]],
-            three0,
-            three0,
-            three0,
-            [cm_blades_hub, 0.0, 0.0],
-            three0,
-            three0,
-            True,
-        )
-        # ------------------------------------
-
-        # ------- NO dynamic analysis ----------
-        # myframe.enableDynamics(NFREQ, discrete_inputs['Mmethod'], discrete_inputs['lump'], np.scalar(inputs['tol']), np.scalar(inputs['shift']))
-        # ----------------------------
-
-        # ------ static load cases ------------
         n_dlcs = self.options["n_dlcs"]
-        gy = 0.0
-        gx = -gravity * np.sin(tilt)
-        gz = -gravity * np.cos(tilt)
+        s_lss = inputs["s_lss"]
+        n = len(s_lss)
+        xyz = np.zeros((n, 3))
+        xyz[:, 0] = Cup * s_lss
+        i1 = find_nearest(s_lss, inputs["s_mb1"][0])
+        i2 = find_nearest(s_lss, inputs["s_mb2"][0])
+        iadd = 1
+
+        # Differences between direct and geared
+        if self.options["direct_drive"]:
+            itorq = find_nearest(s_lss, inputs["s_rotor"][0])
+            m_torq = inputs["generator_rotor_mass"][0]
+            m_add = inputs["brake_mass"][0]
+        else:
+            itorq = 0
+            m_add = inputs["carrier_mass"][0]
+            m_torq = inputs["gearbox_mass"][0] - m_add
+
+        # s_lss goes from gearbox/tower to hub, lss_diameter and lss_wall_thickness start at hub and go to gearbox
+        tube = tube_prop(s_lss, np.flip(inputs["lss_diameter"]), np.flip(inputs["lss_wall_thickness"]))
+        section = section_array(tube, TUBE, n - 1, *(inputs[k][0] for k in ("lss_E", "lss_G", "lss_rho")))
+
+        m_hub, m_blades = inputs["hub_system_mass"][0], inputs["blades_mass"][0]
+        m_blades_hub = m_blades + m_hub + 1e-10
+        masses = np.zeros((3, 10))
+        masses[:, 0] = np.array([m_blades_hub, m_torq, m_add])
+        masses[0, 1] = Cup * (m_blades * inputs["blades_cm"][0] + m_hub * inputs["hub_system_cm"][0]) / m_blades_hub
+
+        cases = []
         for k in range(n_dlcs):
-            # gravity in the X, Y, Z, directions (global)
-            load = frame3dd.StaticLoadCase(gx, gy, gz)
+            force = np.zeros((n, 6))
+            force[-1, :3], force[-1, 3:] = inputs["F_aero_hub"][:, k], inputs["M_aero_hub"][:, k]
+            cases.append(dict(gravity=tilt_gravity(inputs["tilt"][0])[0], node_force=force))
 
-            # point loads (should be in shaft c.s.)
-            load.changePointLoads(
-                [inode[-1]], [F_hub[0, k]], [F_hub[1, k]], [F_hub[2, k]], [M_hub[0, k]], [M_hub[1, k]], [M_hub[2, k]]
-            )
-            # -----------------------------------
+        # Upwind bearing restricts translation, downwind bearing carries moments, and the stator absorbs the torque
+        model = frame_model(
+            xyz, np.c_[np.arange(n - 1), np.arange(1, n)], section, {i1: [0, 1, 2], i2: [4, 5], itorq: [3]},
+            masses=([n - 1, itorq, iadd], masses), cases=cases, geometric=True,
+        )  # fmt: skip
+        return model, tube, (i1, i2, itorq)
 
-            # Put all together and run
-            myframe.addLoadCase(load)
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
+        n_dlcs = self.options["n_dlcs"]
+        gamma = safety_factor(self.options["modeling_options"])
+        model, tube, (i1, i2, itorq) = self.model(inputs, discrete_inputs["upwind"])
+        states = [model.static(k) for k in range(n_dlcs)]
 
-        # myframe.write('myframe1.3dd') # Debugging
-        displacements, forces, reactions, internalForces, mass3dd, modal = myframe.run()
+        outputs["lss_spring_constant"] = torsion_spring(inputs["s_lss"], tube, inputs["lss_G"][0])
 
-        # Loop over DLCs and append to outputs
-        rotor_gearbox_deflection = np.zeros(n_dlcs)
-        rotor_gearbox_angle = np.zeros(n_dlcs)
-        outputs["F_mb1"] = np.zeros((3, n_dlcs))
-        outputs["F_mb2"] = np.zeros((3, n_dlcs))
-        outputs["F_torq"] = np.zeros((3, n_dlcs))
-        outputs["M_mb1"] = np.zeros((3, n_dlcs))
-        outputs["M_mb2"] = np.zeros((3, n_dlcs))
-        outputs["M_torq"] = np.zeros((3, n_dlcs))
-        outputs["lss_axial_stress"] = np.zeros((n - 1, n_dlcs))
-        outputs["lss_shear_stress"] = np.zeros((n - 1, n_dlcs))
-        outputs["constr_lss_vonmises"] = np.zeros((n - 1, n_dlcs))
-        for k in range(n_dlcs):
-            # Deflections and rotations at torq attachment
-            rotor_gearbox_deflection[k] = np.sqrt(
-                displacements.dx[k, itorq - 1] ** 2
-                + displacements.dy[k, itorq - 1] ** 2
-                + displacements.dz[k, itorq - 1] ** 2
-            )
-            rotor_gearbox_angle[k] = (
-                displacements.dxrot[k, itorq - 1]
-                + displacements.dyrot[k, itorq - 1]
-                + displacements.dzrot[k, itorq - 1]
-            )
+        # Forces and moments in the attachments
+        for name, node in (("mb1", i1), ("mb2", i2), ("torq", itorq)):
+            outputs["F_" + name] = -np.stack([s.reactions[node, :3] for s in states], axis=1)
+            outputs["M_" + name] = -np.stack([s.reactions[node, 3:] for s in states], axis=1)
 
-            # shear and bending, one per element (convert from local to global c.s.)
-            Fx = forces.Nx[k, 1::2]
-            Vy = forces.Vy[k, 1::2]
-            Vz = -forces.Vz[k, 1::2]
-            F = np.sqrt(Vz**2 + Vy**2)
+        # Deflections and rotations at the torque attachment
+        deflection = np.array([np.sqrt(np.sum(s.disp[itorq, :3] ** 2)) for s in states])
+        angle = np.array([np.sum(s.disp[itorq, 3:]) for s in states])
+        outputs["torq_deflection"] = deflection.max()
+        outputs["torq_angle"] = angle.max()
+        outputs["constr_shaft_deflection"] = gamma * deflection.max() / inputs["shaft_deflection_allowable"][0]
+        outputs["constr_shaft_angle"] = gamma * angle.max() / inputs["shaft_angle_allowable"][0]
 
-            Mxx = forces.Txx[k, 1::2]
-            Myy = forces.Myy[k, 1::2]
-            Mzz = -forces.Mzz[k, 1::2]
-            M = np.sqrt(Myy**2 + Mzz**2)
-
-            # Record total forces and moments
-            outputs["F_mb1"][:, k] = -1.0 * np.array([reactions.Fx[k, 0], reactions.Fy[k, 0], reactions.Fz[k, 0]])
-            outputs["F_mb2"][:, k] = -1.0 * np.array([reactions.Fx[k, 1], reactions.Fy[k, 1], reactions.Fz[k, 1]])
-            outputs["F_torq"][:, k] = -1.0 * np.array([reactions.Fx[k, 2], reactions.Fy[k, 2], reactions.Fz[k, 2]])
-            outputs["M_mb1"][:, k] = -1.0 * np.array([reactions.Mxx[k, 0], reactions.Myy[k, 0], reactions.Mzz[k, 0]])
-            outputs["M_mb2"][:, k] = -1.0 * np.array([reactions.Mxx[k, 1], reactions.Myy[k, 1], reactions.Mzz[k, 1]])
-            outputs["M_torq"][:, k] = -1.0 * np.array([reactions.Mxx[k, 2], reactions.Myy[k, 2], reactions.Mzz[k, 2]])
-            outputs["lss_axial_stress"][:, k] = np.abs(Fx) / Ax + M / S
-            outputs["lss_shear_stress"][:, k] = 2.0 * F / As + np.abs(Mxx) / C
-            hoop = np.zeros(F.shape)
-
-            outputs["constr_lss_vonmises"][:, k] = TubevonMisesStressUtilization(
-                outputs["lss_axial_stress"][:, k],
-                hoop,
-                outputs["lss_shear_stress"][:, k],
-                gamma,
-                sigma_y,
-            )
-        outputs["torq_deflection"] = rotor_gearbox_deflection.max()
-        outputs["torq_angle"] = rotor_gearbox_angle.max()
-        outputs["constr_shaft_deflection"] = gamma * outputs["torq_deflection"] / torq_defl_allow
-        outputs["constr_shaft_angle"] = gamma * outputs["torq_angle"] / torq_angle_allow
+        # Stresses, one per element
+        axial, shear, _ = (np.stack(v, axis=1) for v in zip(*(tube_stress(s.end_forces, tube) for s in states)))
+        outputs["lss_axial_stress"], outputs["lss_shear_stress"] = axial, shear
+        outputs["constr_lss_vonmises"] = TubevonMisesStressUtilization(axial, 0.0, shear, gamma, inputs["lss_Xy"][0])
 
         # Load->stress conversion for fatigue
         try: # Numpy v1/2 clash
-            cross_section_xy = 2.0 * np.trapezoid(t_lss, s_lss)
+            cross_section_xy = 2.0 * np.trapezoid(inputs["lss_wall_thickness"], inputs["s_lss"])
         except AttributeError:
-            cross_section_xy = 2.0 * np.trapz(t_lss, s_lss)
+            cross_section_xy = 2.0 * np.trapz(inputs["lss_wall_thickness"], inputs["s_lss"])
         ax_load2stress = np.zeros(6)
-        ax_load2stress[0] = 1.0 / Ax[0]
-        ax_load2stress[1] = 1.0 / cross_section_xy
-        ax_load2stress[2] = 1.0 / cross_section_xy
-        ax_load2stress[4] = 1.0 / S[0]
-        ax_load2stress[5] = 1.0 / S[0]
+        ax_load2stress[0] = 1.0 / tube.Area[0]
+        ax_load2stress[1:3] = 1.0 / cross_section_xy
+        ax_load2stress[4:] = 1.0 / tube.S[0]
         sh_load2stress = np.zeros(6)
-        sh_load2stress[1] = 1.0 / As[0]
-        sh_load2stress[2] = 1.0 / As[0]
-        sh_load2stress[3] = 1.0 / C[0]
+        sh_load2stress[1:3] = 1.0 / tube.Asx[0]
+        sh_load2stress[3] = 1.0 / tube.C[0]
         outputs["lss_axial_load2stress"] = ax_load2stress
         outputs["lss_shear_load2stress"] = sh_load2stress
+
+    def links(self, model, inputs, upwind, dtube):
+        """How the arrays of the model depend on the inputs."""
+        Cup = -1.0 if upwind else 1.0
+        n_dlcs = self.options["n_dlcs"]
+        n = len(inputs["s_lss"])
+        links = Links(model)
+        links.add("xyz", (np.arange(n), 0), "s_lss", np.arange(n), Cup)
+        link_sections(links, np.arange(n - 1), TUBE, dtube, ("lss_E", "lss_G", "lss_rho"))
+
+        m_hub, m_blades = inputs["hub_system_mass"][0], inputs["blades_mass"][0]
+        cm_hub, cm_blades = Cup * inputs["hub_system_cm"][0], Cup * inputs["blades_cm"][0]
+        m = m_blades + m_hub + 1e-10
+        cm = (m_blades * cm_blades + m_hub * cm_hub) / m
+        for name, mi, cmi in (("hub_system", m_hub, cm_hub), ("blades", m_blades, cm_blades)):
+            links.add("point_mass", (0, np.arange(2)), name + "_mass", 0, np.array([1.0, (cmi - cm) / m]))
+            links.add("point_mass", (0, 1), name + "_cm", 0, Cup * mi / m)
+        links.add("point_mass", (1, 0), self.masses[0], 0)
+        links.add("point_mass", (2, 0), self.masses[1], 0)
+        if not self.options["direct_drive"]:  # the mass of the carrier is a part of the gearbox mass
+            links.add("point_mass", (1, 0), "carrier_mass", 0, -1.0)
+
+        for k in range(n_dlcs):
+            case = "case{}.".format(k)
+            links.add(case + "gravity", (np.arange(3),), "tilt", 0, tilt_gravity(inputs["tilt"][0])[1])
+            links.add(case + "node_force", (-1, np.arange(3)), "F_aero_hub", np.arange(3) * n_dlcs + k)
+            links.add(case + "node_force", (-1, np.arange(3, 6)), "M_aero_hub", np.arange(3) * n_dlcs + k)
+        return links
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n_dlcs = self.options["n_dlcs"]
+        gamma = safety_factor(self.options["modeling_options"])
+        upwind = discrete_inputs["upwind"]
+        s, D, t = inputs["s_lss"], inputs["lss_diameter"], inputs["lss_wall_thickness"]
+        sigma_y = inputs["lss_Xy"][0]
+        limits = inputs["shaft_deflection_allowable"][0], inputs["shaft_angle_allowable"][0]
+
+        model, tube, (i1, i2, itorq) = self.model(inputs, upwind)
+        states = [model.static(k) for k in range(n_dlcs)]
+        dtube = tube_derivatives(s, np.flip(D), np.flip(t), ("s_lss", "lss_diameter", "lss_wall_thickness"), flip=True)
+        dframe = FrameDerivatives(self.links(model, inputs, upwind, dtube), inputs, n_dlcs)
+
+        deflection = np.array([np.sqrt(np.sum(v.disp[itorq, :3] ** 2)) for v in states])
+        angle = np.array([np.sum(v.disp[itorq, 3:]) for v in states])
+        for k, static in enumerate(states):
+            axial, shear, _ = tube_stress(static.end_forces, tube)
+            hoop = np.zeros(len(axial))
+            utilization = TubevonMisesStressUtilization(axial, hoop, shear, gamma, sigma_y)
+            partials["constr_lss_vonmises", "lss_Xy"][k::n_dlcs, 0] = -utilization / sigma_y
+            for wrt in self.frame_inputs:
+                du, dr, df = dframe(k, wrt)
+                for name, node in (("mb1", i1), ("mb2", i2), ("torq", itorq)):
+                    partials["F_" + name, wrt][k::n_dlcs] = -dr[node, :3]
+                    partials["M_" + name, wrt][k::n_dlcs] = -dr[node, 3:]
+                daxial, dshear, _ = tube_stress_derivatives(static.end_forces, df, tube, dtube.get(wrt, {}))
+                partials["lss_axial_stress", wrt][k::n_dlcs] = daxial
+                partials["lss_shear_stress", wrt][k::n_dlcs] = dshear
+                partials["constr_lss_vonmises", wrt][k::n_dlcs] = von_mises_derivative(
+                    utilization, axial, hoop, shear, daxial, 0.0, dshear, gamma, sigma_y
+                )
+                if k == np.argmax(deflection):
+                    d = length_derivative(static.disp[itorq, :3], du[itorq, :3])
+                    partials["torq_deflection", wrt], partials["constr_shaft_deflection", wrt] = d, gamma * d / limits[0]
+                if k == np.argmax(angle):
+                    d = np.sum(du[itorq, 3:], axis=0)
+                    partials["torq_angle", wrt], partials["constr_shaft_angle", wrt] = d, gamma * d / limits[1]
+        partials["constr_shaft_deflection", "shaft_deflection_allowable"] = -gamma * deflection.max() / limits[0] ** 2
+        partials["constr_shaft_angle", "shaft_angle_allowable"] = -gamma * angle.max() / limits[1] ** 2
+
+        torsion_spring_partials(partials, "lss", inputs, tube, dtube)
+
+        for wrt, d in dtube.items():
+            ax, sh = np.zeros((6, inputs[wrt].size)), np.zeros((6, inputs[wrt].size))
+            ax[0] = -d["Area"][0] / tube.Area[0] ** 2
+            ax[4:] = -d["Sx"][0] / tube.S[0] ** 2
+            sh[1:3] = -d["Asx"][0] / tube.Asx[0] ** 2
+            sh[3] = -d["C"][0] / tube.C[0] ** 2
+            partials["lss_axial_load2stress", wrt], partials["lss_shear_load2stress", wrt] = ax, sh
+        area = np.sum(t) * (s[-1] - s[0])  # twice the integral of the thickness
+        partials["lss_axial_load2stress", "lss_wall_thickness"][1:3] = -(s[-1] - s[0]) / area**2
+        partials["lss_axial_load2stress", "s_lss"][1:3] = -np.sum(t) / area**2 * (np.eye(len(s))[-1] - np.eye(len(s))[0])
 
 
 class HSS_Frame(ExplicitComponent):
@@ -498,152 +586,109 @@ class HSS_Frame(ExplicitComponent):
         self.add_output("F_generator", val=np.zeros((3, n_dlcs)), units="N")
         self.add_output("M_generator", val=np.zeros((3, n_dlcs)), units="N*m")
 
-    def compute(self, inputs, outputs):
-        # Unpack inputs
-        tilt = np.scalar(np.deg2rad(inputs["tilt"][0]))
+    def setup_partials(self):
+        shaft = ["s_hss", "hss_diameter", "hss_wall_thickness"]
+        self.frame_inputs = shaft + [
+            "tilt", "M_aero_hub", "gear_ratio", "s_generator", "generator_mass", "brake_mass", "hss_E", "hss_G", "hss_rho",
+        ]  # fmt: skip
+        frame_outputs = ["hss_axial_stress", "hss_shear_stress", "constr_hss_vonmises", "F_generator", "M_generator"]
+        self.declare_partials(frame_outputs, self.frame_inputs)
+        self.declare_partials("constr_hss_vonmises", "hss_Xy")
+        self.declare_partials("hss_spring_constant", shaft + ["hss_G"])
 
+    def model(self, inputs):
+        """The model of gradframe and the cross sections."""
         s_hss = inputs["s_hss"]
-        D_hss = inputs["hss_diameter"]
-        t_hss = inputs["hss_wall_thickness"]
-
-        s_generator = np.scalar(inputs["s_generator"][0])
-        m_generator = np.scalar(inputs["generator_mass"][0])
-        I_generator = inputs["generator_I"]
-
-        m_brake = np.scalar(inputs["brake_mass"][0])
-        I_brake = inputs["brake_I"]
-
-        rho = np.scalar(inputs["hss_rho"][0])
-        E = np.scalar(inputs["hss_E"][0])
-        G = np.scalar(inputs["hss_G"][0])
-        sigma_y = np.scalar(inputs["hss_Xy"][0])
-        gamma_f = np.scalar(self.options["modeling_options"]["gamma_f"])
-        gamma_m = np.scalar(self.options["modeling_options"]["gamma_m"])
-        gamma_n = np.scalar(self.options["modeling_options"]["gamma_n"])
-        gamma = gamma_f * gamma_m * gamma_n
-
-        M_hub = inputs["M_aero_hub"]
-        gear_ratio = np.scalar(inputs["gear_ratio"][0])
-
-        # ------- node data ----------------
         n = len(s_hss)
-        inode = np.arange(1, n + 1)
-        ynode = znode = rnode = np.zeros(n)
-        xnode = s_hss.copy()
-        nodes = frame3dd.NodeData(inode, xnode, ynode, znode, rnode)
-        # ------------------------------------
+        xyz = np.zeros((n, 3))
+        xyz[:, 0] = s_hss
 
-        # ------ reaction data ------------
-        # Reaction at generator attachment
-        rnode = [inode[0]]
-        Rx = Ry = Rz = Rxx = Ryy = Rzz = np.array([RIGID])
-        reactions = frame3dd.ReactionData(rnode, Rx, Ry, Rz, Rxx, Ryy, Rzz, rigid=RIGID)
-        # -----------------------------------
+        tube = tube_prop(s_hss, np.flip(inputs["hss_diameter"]), np.flip(inputs["hss_wall_thickness"]))
+        section = section_array(tube, TUBE, n - 1, *(inputs[k][0] for k in ("hss_E", "hss_G", "hss_rho")))
 
-        # ------ frame element data ------------
-        hsscyl = tube_prop(s_hss, np.flip(D_hss), np.flip(t_hss))
-        ielement = np.arange(1, n)
-        N1 = np.arange(1, n)
-        N2 = np.arange(2, n + 1)
-        roll = np.zeros(n - 1)
-        myones = np.ones(n - 1)
-        Ax = hsscyl.Area
-        As = hsscyl.Asx
-        S = hsscyl.S
-        C = hsscyl.C
-        J0 = hsscyl.J0
-        Jx = hsscyl.Ixx
+        # Brake and generator
+        masses = np.zeros((2, 10))
+        masses[:, 0] = np.array([inputs["brake_mass"][0], inputs["generator_mass"][0]])
+        masses[1, 1] = inputs["s_generator"][0] - s_hss[-1]
 
-        elements = frame3dd.ElementData(
-            ielement, N1, N2, Ax, As, As, J0, Jx, Jx, E * myones, G * myones, roll, rho * myones
-        )
+        cases = []
+        for k in range(self.options["n_dlcs"]):
+            force = np.zeros((n, 6))
+            force[-1, 3] = inputs["M_aero_hub"][0, k] / inputs["gear_ratio"][0]
+            cases.append(dict(gravity=tilt_gravity(inputs["tilt"][0])[0], node_force=force))
 
-        hss_stiff = G * J0 / np.diff(s_hss)
-        outputs["hss_spring_constant"] = 1.0 / np.sum(1.0 / hss_stiff)
-        # -----------------------------------
+        # Fixed at the generator attachment
+        model = frame_model(
+            xyz, np.c_[np.arange(n - 1), np.arange(1, n)], section, {0: "all"}, masses=([1, 0], masses),
+            cases=cases, geometric=True,
+        )  # fmt: skip
+        return model, tube
 
-        # ------ options ------------
-        shear = geom = True
-        dx = -1
-        options = frame3dd.Options(shear, geom, dx)
-        # -----------------------------------
-
-        # initialize frameDD3 object
-        myframe = frame3dd.Frame(nodes, reactions, elements, options)
-
-        # ------ add brake hub and generator rotor (direct) or generator (geared) extra mass ------------
-        myframe.changeExtraNodeMass(
-            np.r_[inode[1], inode[0]],
-            [m_brake, m_generator],
-            [I_brake[0], I_generator[0]],
-            [I_brake[1], I_generator[1]],
-            [I_brake[2], I_generator[2]],
-            [0.0, 0.0],
-            [0.0, 0.0],
-            [0.0, 0.0],
-            [0.0, s_generator - s_hss[-1]],
-            [0.0, 0.0],
-            [0.0, 0.0],
-            True,
-        )
-        # ------------------------------------
-
-        # ------ static load cases ------------
+    def compute(self, inputs, outputs):
         n_dlcs = self.options["n_dlcs"]
-        gy = 0.0
-        gx = -gravity * np.sin(tilt)
-        gz = -gravity * np.cos(tilt)
+        gamma = safety_factor(self.options["modeling_options"])
+        model, tube = self.model(inputs)
+        states = [model.static(k) for k in range(n_dlcs)]
+
+        outputs["hss_spring_constant"] = torsion_spring(inputs["s_hss"], tube, inputs["hss_G"][0])
+        outputs["F_generator"] = -np.stack([s.reactions[0, :3] for s in states], axis=1)
+        outputs["M_generator"] = -np.stack([s.reactions[0, 3:] for s in states], axis=1)
+
+        # Stresses, one per element
+        axial, shear, _ = (np.stack(v, axis=1) for v in zip(*(tube_stress(s.end_forces, tube) for s in states)))
+        outputs["hss_axial_stress"], outputs["hss_shear_stress"] = axial, shear
+        outputs["hss_bending_stress"] = np.zeros(axial.shape)
+        outputs["constr_hss_vonmises"] = TubevonMisesStressUtilization(axial, 0.0, shear, gamma, inputs["hss_Xy"][0])
+
+    def links(self, model, inputs, dtube):
+        """How the arrays of the model depend on the inputs."""
+        n_dlcs = self.options["n_dlcs"]
+        n = len(inputs["s_hss"])
+        links = Links(model)
+        links.add("xyz", (np.arange(n), 0), "s_hss", np.arange(n))
+        link_sections(links, np.arange(n - 1), TUBE, dtube, ("hss_E", "hss_G", "hss_rho"))
+        links.add("point_mass", (0, 0), "brake_mass", 0)
+        links.add("point_mass", (1, 0), "generator_mass", 0)
+        links.add("point_mass", (1, 1), "s_generator", 0)
+        links.add("point_mass", (1, 1), "s_hss", n - 1, -1.0)
+        ratio = inputs["gear_ratio"][0]
         for k in range(n_dlcs):
-            # gravity in the X, Y, Z, directions (global)
-            load = frame3dd.StaticLoadCase(gx, gy, gz)
+            case = "case{}.".format(k)
+            links.add(case + "gravity", (np.arange(3),), "tilt", 0, tilt_gravity(inputs["tilt"][0])[1])
+            links.add(case + "node_force", (-1, 3), "M_aero_hub", k, 1.0 / ratio)
+            links.add(case + "node_force", (-1, 3), "gear_ratio", 0, -inputs["M_aero_hub"][0, k] / ratio**2)
+        return links
 
-            # point loads
-            Fx = Fy = Fz = My = Mz = np.zeros(1)
-            Mx = M_hub[0] / gear_ratio
-            load.changePointLoads([inode[-1]], Fx, Fy, Fz, Mx, My, Mz)
-            # -----------------------------------
+    def compute_partials(self, inputs, partials):
+        n_dlcs = self.options["n_dlcs"]
+        gamma = safety_factor(self.options["modeling_options"])
+        sigma_y = inputs["hss_Xy"][0]
 
-            # Put all together and run
-            myframe.addLoadCase(load)
+        model, tube = self.model(inputs)
+        states = [model.static(k) for k in range(n_dlcs)]
+        dtube = tube_derivatives(
+            inputs["s_hss"], np.flip(inputs["hss_diameter"]), np.flip(inputs["hss_wall_thickness"]),
+            ("s_hss", "hss_diameter", "hss_wall_thickness"), flip=True,
+        )  # fmt: skip
+        dframe = FrameDerivatives(self.links(model, inputs, dtube), inputs, n_dlcs)
 
-        # myframe.write('myframe2.3dd') # Debugging
-        displacements, forces, reactions, internalForces, mass3dd, modal = myframe.run()
+        for k, static in enumerate(states):
+            axial, shear, _ = tube_stress(static.end_forces, tube)
+            hoop = np.zeros(len(axial))
+            utilization = TubevonMisesStressUtilization(axial, hoop, shear, gamma, sigma_y)
+            partials["constr_hss_vonmises", "hss_Xy"][k::n_dlcs, 0] = -utilization / sigma_y
+            for wrt in self.frame_inputs:
+                _, dr, df = dframe(k, wrt)
+                partials["F_generator", wrt][k::n_dlcs] = -dr[0, :3]
+                partials["M_generator", wrt][k::n_dlcs] = -dr[0, 3:]
+                daxial, dshear, _ = tube_stress_derivatives(static.end_forces, df, tube, dtube.get(wrt, {}))
+                partials["hss_axial_stress", wrt][k::n_dlcs] = daxial
+                partials["hss_shear_stress", wrt][k::n_dlcs] = dshear
+                partials["constr_hss_vonmises", wrt][k::n_dlcs] = von_mises_derivative(
+                    utilization, axial, hoop, shear, daxial, 0.0, dshear, gamma, sigma_y
+                )
 
-        # Loop over DLCs and append to outputs
-        outputs["F_generator"] = np.zeros((3, n_dlcs))
-        outputs["M_generator"] = np.zeros((3, n_dlcs))
-        outputs["hss_axial_stress"] = np.zeros((n - 1, n_dlcs))
-        outputs["hss_shear_stress"] = np.zeros((n - 1, n_dlcs))
-        outputs["hss_bending_stress"] = np.zeros((n - 1, n_dlcs))
-        outputs["constr_hss_vonmises"] = np.zeros((n - 1, n_dlcs))
-        for k in range(n_dlcs):
-            # shear and bending, one per element (convert from local to global c.s.)
-            Fx = forces.Nx[k, 1::2]
-            Vy = forces.Vy[k, 1::2]
-            Vz = -forces.Vz[k, 1::2]
-            F = np.sqrt(Vz**2 + Vy**2)
-
-            Mxx = forces.Txx[k, 1::2]
-            Myy = forces.Myy[k, 1::2]
-            Mzz = -forces.Mzz[k, 1::2]
-            M = np.sqrt(Myy**2 + Mzz**2)
-
-            # Record total forces and moments
-            outputs["F_generator"][:, k] = -1.0 * np.array([reactions.Fx[k, 0], reactions.Fy[k, 0], reactions.Fz[k, 0]])
-            outputs["M_generator"][:, k] = -1.0 * np.array(
-                [reactions.Mxx[k, 0], reactions.Myy[k, 0], reactions.Mzz[k, 0]]
-            )
-            outputs["hss_axial_stress"][:, k] = np.abs(Fx) / Ax + M / S
-            outputs["hss_shear_stress"][:, k] = 2.0 * F / As + np.abs(Mxx) / C
-            hoop = np.zeros(F.shape)
-
-            outputs["constr_hss_vonmises"][:, k] = TubevonMisesStressUtilization(
-                outputs["hss_axial_stress"][:, k],
-                hoop,
-                outputs["hss_shear_stress"][:, k],
-                gamma,
-                sigma_y,
-            )
+        torsion_spring_partials(partials, "hss", inputs, tube, dtube)
 
 
 class Nose_Stator_Bedplate_Frame(ExplicitComponent):
@@ -819,249 +864,258 @@ class Nose_Stator_Bedplate_Frame(ExplicitComponent):
         self.add_output("constr_stator_deflection", 0.0)
         self.add_output("constr_stator_angle", 0.0)
 
-    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
-        # Unpack inputs
-        upwind = discrete_inputs["upwind"]
-        Cup = -1.0 if upwind else 1.0
-        tiltD = np.scalar(inputs["tilt"][0])
-        tiltR = np.deg2rad(tiltD)
-
-        x_c = inputs["x_bedplate"]
-        z_c = inputs["z_bedplate"]
-        x_inner = inputs["x_bedplate_inner"]
-        z_inner = inputs["z_bedplate_inner"]
-        x_outer = inputs["x_bedplate_outer"]
-        z_outer = inputs["z_bedplate_outer"]
-        D_bed = inputs["D_bedplate"]
-        t_bed = inputs["t_bedplate"]
-
-        s_nose = inputs["s_nose"][1:]  # First point duplicated with bedplate
-        D_nose = inputs["nose_diameter"]
-        t_nose = inputs["nose_wall_thickness"]
-        x_nose = s_nose.copy()
-        x_nose *= Cup
-        x_nose += x_c[-1]
-
-        s_mb1 = np.scalar(inputs["s_mb1"][0])
-        s_mb2 = np.scalar(inputs["s_mb2"][0])
-        m_mb1 = np.scalar(inputs["mb1_mass"][0])
-        m_mb2 = np.scalar(inputs["mb2_mass"][0])
-        I_mb1 = inputs["mb1_I"]
-        I_mb2 = inputs["mb2_I"]
-
-        s_stator = np.scalar(inputs["s_stator"][0])
-        m_stator = np.scalar(inputs["generator_stator_mass"][0])
-        I_stator = inputs["generator_stator_I"]
-
-        rho = np.scalar(inputs["bedplate_rho"][0])
-        E = np.scalar(inputs["bedplate_E"][0])
-        G = np.scalar(inputs["bedplate_G"][0])
-        sigma_y = np.scalar(inputs["bedplate_Xy"][0])
-        gamma_f = np.scalar(self.options["modeling_options"]["gamma_f"])
-        gamma_m = np.scalar(self.options["modeling_options"]["gamma_m"])
-        gamma_n = np.scalar(self.options["modeling_options"]["gamma_n"])
-        gamma = gamma_f * gamma_m * gamma_n
-
-        F_mb1 = inputs["F_mb1"]
-        F_mb2 = inputs["F_mb2"]
-        F_torq = inputs["F_torq"]
-        M_mb1 = inputs["M_mb1"]
-        M_mb2 = inputs["M_mb2"]
-        M_torq = inputs["M_torq"]
-
-        m_other = np.scalar(inputs["other_mass"][0])
-        stator_defl_allow = np.scalar(inputs["stator_deflection_allowable"][0])
-        stator_angle_allow = np.scalar(inputs["stator_angle_allowable"][0])
-
-        # ------- node data ----------------
-        n = len(x_c) + len(x_nose)
-        inode = np.arange(1, n + 1)
-        ynode = rnode = np.zeros(n)
-        xnode = np.r_[x_c, x_nose]
-        znode = np.r_[z_c, z_c[-1] * np.ones(x_nose.shape)]
-        nodes = frame3dd.NodeData(inode, xnode, ynode, znode, rnode)
-        # Grab indices for later
-        inose = len(x_c)
-        istator = inode[find_nearest(xnode, Cup * s_stator + x_c[-1])]
-        i1 = inode[find_nearest(xnode, Cup * s_mb1 + x_c[-1])]
-        i2 = inode[find_nearest(xnode, Cup * s_mb2 + x_c[-1])]
-        # ------------------------------------
-
-        # ------ reaction data ------------
-        # Rigid base
-        rnode = [int(inode[0])]
-        rk = np.array([RIGID])
-        reactions = frame3dd.ReactionData(rnode, rk, rk, rk, rk, rk, rk, rigid=RIGID)
-        # -----------------------------------
-
-        # ------ frame element data ------------
-        bedcyl = tube_prop(x_c, D_bed, t_bed)
-        nosecyl = tube_prop(inputs["s_nose"], np.flip(D_nose), np.flip(t_nose))
-        ielement = np.arange(1, n)
-        N1 = np.arange(1, n)
-        N2 = np.arange(2, n + 1)
-        roll = np.zeros(n - 1)
-        myones = np.ones(n - 1)
-        Ax = np.r_[bedcyl.Area, nosecyl.Area]
-        As = np.r_[bedcyl.Asx, nosecyl.Asx]
-        S = np.r_[bedcyl.S, nosecyl.S]
-        C = np.r_[bedcyl.C, nosecyl.C]
-        J0 = np.r_[bedcyl.J0, nosecyl.J0]
-        Ixx = np.r_[bedcyl.Ixx, nosecyl.Ixx]
-
-        elements = frame3dd.ElementData(
-            ielement, N1, N2, Ax, As, As, J0, Ixx, Ixx, E * myones, G * myones, roll, rho * myones
-        )
-        # -----------------------------------
-
-        # ------ options ------------
-        shear = geom = True
-        dx = -1
-        options = frame3dd.Options(shear, geom, dx)
-        # -----------------------------------
-
-        # initialize frameDD3 object
-        myframe = frame3dd.Frame(nodes, reactions, elements, options)
-
-        # ------ add misc nacelle components at base and stator extra mass ------------
-        myframe.changeExtraNodeMass(
-            np.r_[inode[0], istator, i1, i2],
-            [m_other, m_stator, m_mb1, m_mb2],
-            [0.0, I_stator[0], I_mb1[0], I_mb2[0]],
-            [0.0, I_stator[1], I_mb1[1], I_mb2[1]],
-            [0.0, I_stator[2], I_mb1[2], I_mb2[2]],
-            np.zeros(4),
-            np.zeros(4),
-            np.zeros(4),
-            [0.0, 0.0, 0.0, 0.0],
-            np.zeros(4),
-            np.zeros(4),
-            True,
-        )
-        # ------------------------------------
-
-        # ------- NO dynamic analysis ----------
-        # myframe.enableDynamics(NFREQ, discrete_inputs['Mmethod'], discrete_inputs['lump'], np.scalar(inputs['tol']), np.scalar(inputs['shift']))
-        # ----------------------------
-
-        # ------ static load cases ------------
+    def setup_partials(self):
+        sections = ["D_bedplate", "t_bedplate", "s_nose", "nose_diameter", "nose_wall_thickness"]
+        self.frame_inputs = sections + [
+            "tilt", "x_bedplate", "z_bedplate", "other_mass", "generator_stator_mass", "mb1_mass", "mb2_mass",
+            "F_mb1", "F_mb2", "F_torq", "M_mb1", "M_mb2", "M_torq", "bedplate_E", "bedplate_G", "bedplate_rho",
+        ]  # fmt: skip
+        self.curve_inputs = ["x_bedplate_outer", "z_bedplate_outer"]  # only for the stress in the curved beam
+        frame_outputs = [
+            "mb1_deflection", "mb2_deflection", "stator_deflection", "mb1_angle", "mb2_angle", "stator_angle", "base_F", "base_M",
+            "constr_mb1_defl", "constr_mb2_defl", "constr_stator_deflection", "constr_stator_angle",
+            "bedplate_nose_axial_stress", "bedplate_nose_shear_stress",
+        ]  # fmt: skip
+        self.declare_partials(frame_outputs, self.frame_inputs)
+        self.declare_partials(["bedplate_nose_bending_stress", "constr_bedplate_vonmises"], self.frame_inputs + self.curve_inputs)
+        self.declare_partials("constr_bedplate_vonmises", "bedplate_Xy")
         n_dlcs = self.options["n_dlcs"]
-        gy = 0.0
-        gx = -gravity * np.sin(tiltR)
-        gz = -gravity * np.cos(tiltR)
-        for k in range(n_dlcs):
-            # gravity in the X, Y, Z, directions (global)
-            load = frame3dd.StaticLoadCase(gx, gy, gz)
+        for i in "12":
+            self.declare_partials(
+                "constr_mb{}_defl".format(i), "mb{}_max_defl_ang".format(i), rows=np.arange(n_dlcs), cols=np.zeros(n_dlcs, dtype=int)
+            )
+        self.declare_partials("constr_stator_deflection", "stator_deflection_allowable")
+        self.declare_partials("constr_stator_angle", "stator_angle_allowable")
 
-            # point loads
-            i_pt = np.r_[istator, i2, i1]
-            F_pt = np.c_[F_torq[:, k], F_mb2[:, k], F_mb1[:, k]]
-            M_pt = np.c_[M_torq[:, k], M_mb2[:, k], M_mb1[:, k]]
-            load.changePointLoads(i_pt, F_pt[0, :], F_pt[1, :], F_pt[2, :], M_pt[0, :], M_pt[1, :], M_pt[2, :])
-            # -----------------------------------
+    def model(self, inputs, upwind):
+        """The model of gradframe, the cross sections, and the nodes of stator and bearings."""
+        Cup = -1.0 if upwind else 1.0
+        x_c, z_c = inputs["x_bedplate"], inputs["z_bedplate"]
+        x_nose = Cup * inputs["s_nose"][1:] + x_c[-1]  # First point duplicated with bedplate
+        n = len(x_c) + len(x_nose)
+        xyz = np.zeros((n, 3))
+        xyz[:, 0] = np.r_[x_c, x_nose]
+        xyz[:, 2] = np.r_[z_c, z_c[-1] * np.ones(len(x_nose))]
+        istator, i1, i2 = (find_nearest(xyz[:, 0], Cup * inputs[k][0] + x_c[-1]) for k in ("s_stator", "s_mb1", "s_mb2"))
 
-            # Put all together and run
-            myframe.addLoadCase(load)
+        bed = tube_prop(x_c, inputs["D_bedplate"], inputs["t_bedplate"])
+        nose = tube_prop(inputs["s_nose"], np.flip(inputs["nose_diameter"]), np.flip(inputs["nose_wall_thickness"]))
+        tube = Tube(np.r_[bed.D, nose.D], np.r_[bed.t, nose.t])
+        section = section_array(tube, TUBE, n - 1, *(inputs[k][0] for k in ("bedplate_E", "bedplate_G", "bedplate_rho")))
 
-        # myframe.write('myframe3.3dd') # Debugging
-        displacements, forces, reactions, internalForces, mass3dd, modal = myframe.run()
+        # Misc nacelle components at the base, stator and bearings
+        masses = np.zeros((4, 10))
+        masses[:, 0] = np.array([inputs[k][0] for k in ("other_mass", "generator_stator_mass", "mb1_mass", "mb2_mass")])
 
-        # ------------ Bedplate "curved beam" geometry for post-processing -------------
+        cases = []
+        for k in range(self.options["n_dlcs"]):
+            force = np.zeros((n, 6))
+            for node, name in ((istator, "torq"), (i2, "mb2"), (i1, "mb1")):
+                force[node, :3] += inputs["F_" + name][:, k]
+                force[node, 3:] += inputs["M_" + name][:, k]
+            cases.append(dict(gravity=tilt_gravity(inputs["tilt"][0])[0], node_force=force))
+
+        # Rigid base
+        model = frame_model(
+            xyz, np.c_[np.arange(n - 1), np.arange(1, n)], section, {0: "all"}, masses=([0, istator, i1, i2], masses),
+            cases=cases, geometric=True,
+        )  # fmt: skip
+        return model, tube, (istator, i1, i2)
+
+    @staticmethod
+    def tangent(R_c, r_bed_o):
+        """Nodes where the outside of the tube touches the centre of curvature.
+
+        This is the base if the layout limits the length of the bedplate to half of the tower diameter.  Both radii change
+        together then, and the square root of the difference of their squares stays zero.
+        """
+        return np.abs(R_c**2 - r_bed_o**2) <= 1e-12 * r_bed_o**2
+
+    def curved_beam(self, inputs):
+        """Bending stress for a unit moment at the outside of the nodes of the bedplate, which is a curved beam."""
         # Need to compute neutral axis, so shift points such that bedplate top is at x=0
-        R_c = np.sqrt((x_c - x_c[-1]) ** 2 + z_c**2)
-        Ro = np.sqrt((x_outer - x_c[-1]) ** 2 + z_outer**2)
-        Ri = np.sqrt((x_inner - x_c[-1]) ** 2 + z_inner**2)
-        r_bed_o = 0.5 * D_bed
-        r_bed_i = r_bed_o - t_bed
+        x_c = inputs["x_bedplate"]
+        R_c = np.sqrt((x_c - x_c[-1]) ** 2 + inputs["z_bedplate"] ** 2)
+        Ro = np.sqrt((inputs["x_bedplate_outer"] - x_c[-1]) ** 2 + inputs["z_bedplate_outer"] ** 2)
+        r_bed_o = 0.5 * inputs["D_bedplate"]
+        r_bed_i = r_bed_o - inputs["t_bedplate"]
         A_bed = np.pi * (r_bed_o**2 - r_bed_i**2)
 
         # Radius of the neutral axis
         # http://faculty.fairfield.edu/wdornfeld/ME311/BasicStressEqns-DBWallace.pdf
-        R_n = A_bed / (2 * np.pi * (np.sqrt(R_c**2 - r_bed_i**2) - np.sqrt(R_c**2 - r_bed_o**2)))
+        root_o = np.sqrt(np.where(self.tangent(R_c, r_bed_o), 0.0, R_c**2 - r_bed_o**2))
+        R_n = A_bed / (2 * np.pi * (np.sqrt(R_c**2 - r_bed_i**2) - root_o))
         e_cn = R_c - R_n
-        # ------------------------------------
+        return (Ro - R_n) / (A_bed * e_cn * Ro)
 
-        # Loop over DLCs and append to outputs
-        outputs["mb1_deflection"] = np.zeros(n_dlcs)
-        outputs["mb2_deflection"] = np.zeros(n_dlcs)
-        stator_deflection = np.zeros(n_dlcs)
-        outputs["mb1_angle"] = np.zeros(n_dlcs)
-        outputs["mb2_angle"] = np.zeros(n_dlcs)
-        stator_angle = np.zeros(n_dlcs)
-        outputs["base_F"] = np.zeros((3, n_dlcs))
-        outputs["base_M"] = np.zeros((3, n_dlcs))
-        outputs["bedplate_nose_axial_stress"] = np.zeros((n - 1, n_dlcs))
-        outputs["bedplate_nose_shear_stress"] = np.zeros((n - 1, n_dlcs))
-        outputs["bedplate_nose_bending_stress"] = np.zeros((n - 1, n_dlcs))
-        outputs["constr_bedplate_vonmises"] = np.zeros((n - 1, n_dlcs))
+    def curved_beam_derivatives(self, inputs):
+        """Derivatives of curved_beam, {input: array (nodes, nodes)}."""
+        x_c, z_c = inputs["x_bedplate"], inputs["z_bedplate"]
+        x_o, z_o = inputs["x_bedplate_outer"] - x_c[-1], inputs["z_bedplate_outer"]
+        x = x_c - x_c[-1]
+        R_c, Ro = np.sqrt(x**2 + z_c**2), np.sqrt(x_o**2 + z_o**2)
+        ro = 0.5 * inputs["D_bedplate"]
+        ri = ro - inputs["t_bedplate"]
+        A = np.pi * (ro**2 - ri**2)
+        tangent = self.tangent(R_c, ro)
+        a, b = np.sqrt(R_c**2 - ri**2), np.sqrt(np.where(tangent, 0.0, R_c**2 - ro**2))
+        by_b = np.where(tangent, 0.0, 1.0 / np.where(tangent, 1.0, b))
+        R_n = A / (2 * np.pi * (a - b))
+        e = R_c - R_n
+        g = (Ro - R_n) / (A * e * Ro)
+
+        by_Rn = -1.0 / (Ro * A * e) + g / e
+        by_A = by_Rn * R_n / A - g / A
+        by_roots = -by_Rn * R_n / (a - b)  # with respect to a - b
+        by_Rc = by_roots * R_c * (1.0 / a - by_b) - g / e
+        by_Ro = R_n / (Ro**2 * A * e)
+        by_ro = by_A * 2 * np.pi * ro + by_roots * ro * by_b
+        by_ri = -by_A * 2 * np.pi * ri - by_roots * ri / a
+        out = {
+            "x_bedplate": np.diag(by_Rc * x / R_c),
+            "z_bedplate": np.diag(by_Rc * z_c / R_c),
+            "x_bedplate_outer": np.diag(by_Ro * x_o / Ro),
+            "z_bedplate_outer": np.diag(by_Ro * z_o / Ro),
+            "D_bedplate": np.diag(0.5 * (by_ro + by_ri)),
+            "t_bedplate": np.diag(-by_ri),
+        }
+        out["x_bedplate"][:, -1] -= by_Rc * x / R_c + by_Ro * x_o / Ro
+        return out
+
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
+        n_dlcs = self.options["n_dlcs"]
+        gamma = safety_factor(self.options["modeling_options"])
+        model, tube, (istator, i1, i2) = self.model(inputs, discrete_inputs["upwind"])
+        states = [model.static(k) for k in range(n_dlcs)]
+
+        # Deflections and rotations at bearings- how to sum up rotation angles?
+        deflection = {k: np.array([np.sqrt(np.sum(s.disp[i, :3] ** 2)) for s in states]) for k, i in (("1", i1), ("2", i2), ("s", istator))}
+        angle = {k: np.array([np.sum(s.disp[i, 3:]) for s in states]) for k, i in (("1", i1), ("2", i2), ("s", istator))}
+        for k in "12":
+            outputs["mb{}_deflection".format(k)] = deflection[k]
+            outputs["mb{}_angle".format(k)] = angle[k]
+            outputs["constr_mb{}_defl".format(k)] = np.abs(angle[k] / inputs["mb{}_max_defl_ang".format(k)])
+        outputs["stator_deflection"] = deflection["s"].max()
+        outputs["stator_angle"] = np.abs(angle["s"]).max()
+        outputs["constr_stator_deflection"] = gamma * deflection["s"].max() / inputs["stator_deflection_allowable"][0]
+        outputs["constr_stator_angle"] = gamma * np.abs(angle["s"]).max() / inputs["stator_angle_allowable"][0]
+
+        # Total forces and moments, rotated from tilt axes to yaw/tower axes
+        R = tilt_rotation(inputs["tilt"][0])[0]
+        outputs["base_F"] = np.stack([-R @ s.reactions[0, :3] for s in states], axis=1)
+        outputs["base_M"] = np.stack([-R @ s.reactions[0, 3:] for s in states], axis=1)
+
+        # Stresses, one per element
+        axial, shear, M = (np.stack(v, axis=1) for v in zip(*(tube_stress(s.end_forces, tube) for s in states)))
+        factor = nodal2sectional(self.curved_beam(inputs))[0]
+        bending = np.zeros(axial.shape)
+        bending[: len(factor), :] = M[: len(factor), :] * factor[:, np.newaxis]
+        outputs["bedplate_nose_axial_stress"], outputs["bedplate_nose_shear_stress"] = axial, shear
+        outputs["bedplate_nose_bending_stress"] = bending
+        outputs["constr_bedplate_vonmises"] = TubevonMisesStressUtilization(axial, bending, shear, gamma, inputs["bedplate_Xy"][0])
+
+    def links(self, model, inputs, upwind, nodes, dtube):
+        """How the arrays of the model depend on the inputs."""
+        Cup = -1.0 if upwind else 1.0
+        n_dlcs = self.options["n_dlcs"]
+        istator, i1, i2 = nodes
+        n_bed, n = len(inputs["x_bedplate"]), model.n_nodes
+        bed, nose = np.arange(n_bed), np.arange(n_bed, n)
+        links = Links(model)
+        for i, name in ((0, "x_bedplate"), (2, "z_bedplate")):
+            links.add("xyz", (bed, i), name, bed)
+            links.add("xyz", (nose, i), name, n_bed - 1)
+        links.add("xyz", (nose, 0), "s_nose", np.arange(1, n - n_bed + 1), Cup)
+        link_sections(links, np.arange(n - 1), TUBE, dtube, ("bedplate_E", "bedplate_G", "bedplate_rho"))
+        for i, name in enumerate(("other_mass", "generator_stator_mass", "mb1_mass", "mb2_mass")):
+            links.add("point_mass", (i, 0), name, 0)
         for k in range(n_dlcs):
-            # Deflections and rotations at bearings- how to sum up rotation angles?
-            outputs["mb1_deflection"][k] = np.sqrt(
-                displacements.dx[k, i1 - 1] ** 2 + displacements.dy[k, i1 - 1] ** 2 + displacements.dz[k, i1 - 1] ** 2
-            )
-            outputs["mb2_deflection"][k] = np.sqrt(
-                displacements.dx[k, i2 - 1] ** 2 + displacements.dy[k, i2 - 1] ** 2 + displacements.dz[k, i2 - 1] ** 2
-            )
-            stator_deflection[k] = np.sqrt(
-                displacements.dx[k, istator - 1] ** 2
-                + displacements.dy[k, istator - 1] ** 2
-                + displacements.dz[k, istator - 1] ** 2
-            )
-            outputs["mb1_angle"][k] = (
-                displacements.dxrot[k, i1 - 1] + displacements.dyrot[k, i1 - 1] + displacements.dzrot[k, i1 - 1]
-            )
-            outputs["mb2_angle"][k] = (
-                displacements.dxrot[k, i2 - 1] + displacements.dyrot[k, i2 - 1] + displacements.dzrot[k, i2 - 1]
-            )
-            stator_angle[k] = (
-                displacements.dxrot[k, istator - 1]
-                + displacements.dyrot[k, istator - 1]
-                + displacements.dzrot[k, istator - 1]
-            )
+            case = "case{}.".format(k)
+            links.add(case + "gravity", (np.arange(3),), "tilt", 0, tilt_gravity(inputs["tilt"][0])[1])
+            for node, name in ((istator, "torq"), (i2, "mb2"), (i1, "mb1")):
+                links.add(case + "node_force", (node, np.arange(3)), "F_" + name, np.arange(3) * n_dlcs + k)
+                links.add(case + "node_force", (node, np.arange(3, 6)), "M_" + name, np.arange(3) * n_dlcs + k)
+        return links
 
-            # shear and bending, one per element (convert from local to global c.s.)
-            Fx = forces.Nx[k, 1::2]
-            Vy = forces.Vy[k, 1::2]
-            Vz = -forces.Vz[k, 1::2]
-            F = np.sqrt(Vz**2 + Vy**2)
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n_dlcs = self.options["n_dlcs"]
+        gamma = safety_factor(self.options["modeling_options"])
+        upwind = discrete_inputs["upwind"]
+        sigma_y = inputs["bedplate_Xy"][0]
+        limits = inputs["stator_deflection_allowable"][0], inputs["stator_angle_allowable"][0]
 
-            Mxx = forces.Txx[k, 1::2]
-            Myy = forces.Myy[k, 1::2]
-            Mzz = -forces.Mzz[k, 1::2]
-            M = np.sqrt(Myy**2 + Mzz**2)
+        model, tube, nodes = self.model(inputs, upwind)
+        istator, i1, i2 = nodes
+        states = [model.static(k) for k in range(n_dlcs)]
 
-            # Record total forces and moments
-            F_base_k = DirectionVector(-reactions.Fx[k, :].sum(), -reactions.Fy[k, :].sum(), -reactions.Fz[k, :].sum())
-            M_base_k = DirectionVector(
-                -reactions.Mxx[k, :].sum(), -reactions.Myy[k, :].sum(), -reactions.Mzz[k, :].sum()
-            )
+        # The elements of the bedplate are before those of the nose
+        n_nose = len(inputs["s_nose"]) - 1
+        n_bed = model.n_elem - n_nose
+        dtube = tube_derivatives(
+            inputs["x_bedplate"], inputs["D_bedplate"], inputs["t_bedplate"], ("x_bedplate", "D_bedplate", "t_bedplate")
+        )
+        dtube = {w: {k: np.pad(v, ((0, n_nose), (0, 0))) for k, v in d.items()} for w, d in dtube.items() if w != "x_bedplate"}
+        dnose = tube_derivatives(
+            inputs["s_nose"], np.flip(inputs["nose_diameter"]), np.flip(inputs["nose_wall_thickness"]),
+            ("s_nose", "nose_diameter", "nose_wall_thickness"), flip=True,
+        )  # fmt: skip
+        dtube.update({w: {k: np.pad(v, ((n_bed, 0), (0, 0))) for k, v in d.items()} for w, d in dnose.items()})
+        dframe = FrameDerivatives(self.links(model, inputs, upwind, nodes, dtube), inputs, n_dlcs)
 
-            # Rotate vector from tilt axes to yaw/tower axes
-            outputs["base_F"][:, k] = F_base_k.hubToYaw(-tiltD).toArray()
-            outputs["base_M"][:, k] = M_base_k.hubToYaw(-tiltD).toArray()
+        factor = nodal2sectional(self.curved_beam(inputs))[0]
+        dfactor = {k: nodal2sectional(v)[0] for k, v in self.curved_beam_derivatives(inputs).items()}
+        R, dR = tilt_rotation(inputs["tilt"][0])
+        deflection = np.array([np.sqrt(np.sum(s.disp[istator, :3] ** 2)) for s in states])
+        angle = np.array([np.sum(s.disp[istator, 3:]) for s in states])
 
-            outputs["bedplate_nose_axial_stress"][:, k] = np.abs(Fx) / Ax + M / S
-            outputs["bedplate_nose_shear_stress"][:, k] = 2.0 * F / As + np.abs(Mxx) / C
+        for k, static in enumerate(states):
+            axial, shear, M = tube_stress(static.end_forces, tube)
+            hoop = np.zeros(len(axial))
+            hoop[:n_bed] = M[:n_bed] * factor
+            utilization = TubevonMisesStressUtilization(axial, hoop, shear, gamma, sigma_y)
+            partials["constr_bedplate_vonmises", "bedplate_Xy"][k::n_dlcs, 0] = -utilization / sigma_y
+            for wrt in self.frame_inputs + self.curve_inputs:
+                du, dr, df = dframe(k, wrt)
+                daxial, dshear, dM = tube_stress_derivatives(static.end_forces, df, tube, dtube.get(wrt, {}))
+                dhoop = np.zeros(daxial.shape)
+                dhoop[:n_bed] = dM[:n_bed] * factor[:, np.newaxis]
+                if wrt in dfactor:
+                    dhoop[:n_bed] += M[:n_bed, np.newaxis] * dfactor[wrt]
+                partials["bedplate_nose_bending_stress", wrt][k::n_dlcs] = dhoop
+                partials["constr_bedplate_vonmises", wrt][k::n_dlcs] = von_mises_derivative(
+                    utilization, axial, hoop, shear, daxial, dhoop, dshear, gamma, sigma_y
+                )
+                if wrt in self.curve_inputs:
+                    continue
+                partials["bedplate_nose_axial_stress", wrt][k::n_dlcs] = daxial
+                partials["bedplate_nose_shear_stress", wrt][k::n_dlcs] = dshear
 
-            Bending_stress_outer = M[: (inose - 1)] * nodal2sectional((Ro - R_n) / (A_bed * e_cn * Ro))[0]
-            # Bending_stress_inner = M[:(inose-1)] * nodal2sectional( (R_n-Ri) / (A_bed*e_cn*Ri) )[0]
-            outputs["bedplate_nose_bending_stress"][: (inose - 1), k] = Bending_stress_outer
+                dF, dM = -R @ dr[0, :3], -R @ dr[0, 3:]
+                if wrt == "tilt":
+                    dF[:, 0] -= dR @ static.reactions[0, :3]
+                    dM[:, 0] -= dR @ static.reactions[0, 3:]
+                partials["base_F", wrt][k::n_dlcs], partials["base_M", wrt][k::n_dlcs] = dF, dM
 
-            outputs["constr_bedplate_vonmises"][:, k] = TubevonMisesStressUtilization(
-                outputs["bedplate_nose_axial_stress"][:, k],
-                outputs["bedplate_nose_bending_stress"][:, k],
-                outputs["bedplate_nose_shear_stress"][:, k],
-                gamma,
-                sigma_y,
-            )
+                for name, i in (("mb1", i1), ("mb2", i2)):
+                    limit = inputs[name + "_max_defl_ang"][0]
+                    d = np.sum(du[i, 3:], axis=0)
+                    partials[name + "_deflection", wrt][k] = length_derivative(static.disp[i, :3], du[i, :3])
+                    partials[name + "_angle", wrt][k] = d
+                    partials["constr_" + name + "_defl", wrt][k] = np.sign(np.sum(static.disp[i, 3:]) / limit) * d / limit
+                if k == np.argmax(deflection):
+                    d = length_derivative(static.disp[istator, :3], du[istator, :3])
+                    partials["stator_deflection", wrt], partials["constr_stator_deflection", wrt] = d, gamma * d / limits[0]
+                if k == np.argmax(np.abs(angle)):
+                    d = np.sign(angle[k]) * np.sum(du[istator, 3:], axis=0)
+                    partials["stator_angle", wrt], partials["constr_stator_angle", wrt] = d, gamma * d / limits[1]
 
-        # Evaluate bearing limits
-        outputs["constr_mb1_defl"] = np.abs(outputs["mb1_angle"] / inputs["mb1_max_defl_ang"])
-        outputs["constr_mb2_defl"] = np.abs(outputs["mb2_angle"] / inputs["mb2_max_defl_ang"])
-        outputs["stator_deflection"] = stator_deflection.max()
-        outputs["stator_angle"] = np.abs(stator_angle).max()
-        outputs["constr_stator_deflection"] = gamma * outputs["stator_deflection"] / stator_defl_allow
-        outputs["constr_stator_angle"] = gamma * outputs["stator_angle"] / stator_angle_allow
+        for name, i in (("mb1", i1), ("mb2", i2)):
+            limit = inputs[name + "_max_defl_ang"][0]
+            partials["constr_" + name + "_defl", name + "_max_defl_ang"] = [
+                -np.abs(np.sum(s.disp[i, 3:]) / limit) / limit for s in states
+            ]
+        partials["constr_stator_deflection", "stator_deflection_allowable"] = -gamma * deflection.max() / limits[0] ** 2
+        partials["constr_stator_angle", "stator_angle_allowable"] = -gamma * np.abs(angle).max() / limits[1] ** 2
 
 
 class Bedplate_IBeam_Frame(ExplicitComponent):
@@ -1150,6 +1204,8 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
 
     """
 
+    sizes = ("bedplate_flange_width", "bedplate_flange_thickness", "bedplate_web_height", "bedplate_web_thickness")
+
     def initialize(self):
         self.options.declare("n_dlcs")
         self.options.declare("modeling_options")
@@ -1209,244 +1265,205 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
         self.add_output("constr_stator_deflection", 0.0)
         self.add_output("constr_stator_angle", 0.0)
 
-    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
-        # Unpack inputs
-        upwind = discrete_inputs["upwind"]
+    def setup_partials(self):
+        self.frame_inputs = list(self.sizes) + [
+            "tilt", "D_top", "s_drive", "mb1_mass", "mb2_mass", "other_mass", "F_mb1", "F_mb2", "F_torq", "F_generator",
+            "M_mb1", "M_mb2", "M_torq", "M_generator", "bedplate_E", "bedplate_G", "bedplate_rho",
+        ]  # fmt: skip
+        frame_outputs = [
+            "mb1_deflection", "mb2_deflection", "stator_deflection", "mb1_angle", "mb2_angle", "stator_angle", "base_F", "base_M",
+            "constr_mb1_defl", "constr_mb2_defl", "constr_stator_deflection", "constr_stator_angle",
+            "bedplate_axial_stress", "bedplate_shear_stress", "constr_bedplate_vonmises",
+        ]  # fmt: skip
+        self.declare_partials(frame_outputs, self.frame_inputs)
+        self.declare_partials("constr_bedplate_vonmises", "bedplate_Xy")
+        n_dlcs = self.options["n_dlcs"]
+        for i in "12":
+            self.declare_partials(
+                "constr_mb{}_defl".format(i), "mb{}_max_defl_ang".format(i), rows=np.arange(n_dlcs), cols=np.zeros(n_dlcs, dtype=int)
+            )
+        self.declare_partials("constr_stator_deflection", "stator_deflection_allowable")
+        self.declare_partials("constr_stator_angle", "stator_angle_allowable")
+
+    @staticmethod
+    def loads(inputs):
+        """Nodes of the loads, and the names of their forces and moments."""
+        at = {"mb2": "s_mb2", "mb1": "s_mb1", "torq": "s_gearbox", "generator": "s_generator"}
+        return [(find_nearest(inputs["s_drive"], inputs[s][0]), name) for name, s in at.items()]
+
+    def model(self, inputs, upwind):
+        """The model of gradframe, the cross section of the beams, and the supported nodes."""
         Cup = -1.0 if upwind else 1.0
-        D_top = np.scalar(inputs["D_top"][0])
-        tiltD = np.scalar(inputs["tilt"][0])
-        tiltR = np.deg2rad(tiltD)
+        R = tilt_rotation(inputs["tilt"][0])[0]
         s_drive = inputs["s_drive"]
-
-        s_gear = np.scalar(inputs["s_gearbox"][0])
-        s_gen = np.scalar(inputs["s_generator"][0])
-
-        s_mb1 = np.scalar(inputs["s_mb1"][0])
-        s_mb2 = np.scalar(inputs["s_mb2"][0])
-        m_mb1 = np.scalar(inputs["mb1_mass"][0])
-        m_mb2 = np.scalar(inputs["mb2_mass"][0])
-        I_mb1 = inputs["mb1_I"]
-        I_mb2 = inputs["mb2_I"]
-
-        bed_w_flange = np.scalar(inputs["bedplate_flange_width"][0])
-        bed_t_flange = np.scalar(inputs["bedplate_flange_thickness"][0])
-        bed_h_web = np.scalar(inputs["bedplate_web_height"][0])
-        bed_t_web = np.scalar(inputs["bedplate_web_thickness"][0])
-
-        rho = np.scalar(inputs["bedplate_rho"][0])
-        E = np.scalar(inputs["bedplate_E"][0])
-        G = np.scalar(inputs["bedplate_G"][0])
-        sigma_y = np.scalar(inputs["bedplate_Xy"][0])
-        gamma_f = np.scalar(self.options["modeling_options"]["gamma_f"])
-        gamma_m = np.scalar(self.options["modeling_options"]["gamma_m"])
-        gamma_n = np.scalar(self.options["modeling_options"]["gamma_n"])
-        gamma = gamma_f * gamma_m * gamma_n
-
-        F_mb1 = inputs["F_mb1"]
-        F_mb2 = inputs["F_mb2"]
-        F_gear = inputs["F_torq"]
-        F_gen = inputs["F_generator"]
-        M_mb1 = inputs["M_mb1"]
-        M_mb2 = inputs["M_mb2"]
-        M_gear = inputs["M_torq"]
-        M_gen = inputs["M_generator"]
-
-        m_other = np.scalar(inputs["other_mass"][0])
-        stator_defl_allow = np.scalar(inputs["stator_deflection_allowable"][0])
-        stator_angle_allow = np.scalar(inputs["stator_angle_allowable"][0])
-
-        # ------- node data ----------------
         n = len(s_drive)
-        inode = np.arange(1, 3 * n + 1)
-        ynode = 0.25 * D_top * np.r_[np.zeros(n), np.ones(n), -np.ones(n)]
-        xnode = s_drive * np.cos(tiltR)
-        xnode = Cup * np.r_[xnode, xnode, xnode]
-        znode = rnode = np.zeros(3 * n)
-        nodes = frame3dd.NodeData(inode, xnode, ynode, znode, rnode)
-        # Grab indices for later
-        igenerator = inode[find_nearest(s_drive, s_gen)]
-        igearbox = inode[find_nearest(s_drive, s_gear)]
-        itower = inode[find_nearest(s_drive, 0.0)]
-        i1 = inode[find_nearest(s_drive, s_mb1)]
-        i2 = inode[find_nearest(s_drive, s_mb2)]
-        # ------------------------------------
+        node = np.arange(n)
 
-        # ------ reaction data ------------
-        # Rigid base
-        rnode = np.int_(np.r_[itower + n, itower + 2 * n])
-        rk = np.array([RIGID, RIGID])
-        reactions = frame3dd.ReactionData(rnode, rk, rk, rk, rk, rk, rk, rigid=RIGID)
-        # -----------------------------------
-
-        # ------ frame element data ------------
         # 2 parallel I-beams, with inner line of points to receive loads & distribute
         # No connections on ghost nodes, just connections to I-beams at same xval
         # Elements connect the lines, then connect the I-beams to the center nodes
-        myI = IBeam(bed_w_flange, bed_t_flange, bed_h_web, bed_t_web)
+        xyz = np.zeros((3 * n, 3))
+        xyz[:, 0] = np.tile(Cup * s_drive * np.cos(np.deg2rad(inputs["tilt"][0])), 3)
+        xyz[:, 1] = 0.25 * inputs["D_top"][0] * np.repeat([0.0, 1.0, -1.0], n)
+        beams = np.r_[np.c_[node[:-1], node[1:]] + n, np.c_[node[:-1], node[1:]] + 2 * n]
+        plates = np.r_[np.c_[node + n, node], np.c_[node + 2 * n, node]]
 
-        N1i = np.arange(1, n)
-        N2i = np.arange(2, n + 1)
-        Ni = np.arange(1, n + 1)
-        N1 = np.r_[N1i + n, N1i + 2 * n, Ni + n, Ni + 2 * n]
-        N2 = np.r_[N2i + n, N2i + 2 * n, Ni, Ni]
-        ielement = np.arange(1, N1.size + 1)
-        roll = np.zeros(N1.size)
-        myones = np.ones(N1i.size)
-        plate1s = np.ones(Ni.size)
-
-        A_plate = As_plate = S_plate = C_plate = I_plate = 1e3 * plate1s
-        rho_plate = 1e-6 * plate1s
-        E_plate = G_plate = 1e12 * plate1s  # with the large section, 1e4 times stiffer than the beams; more only adds rounding errors
-
-        Ax = np.r_[myI.Area * myones, myI.Area * myones, A_plate, A_plate]
-        Asy = np.r_[myI.Asx * myones, myI.Asx * myones, As_plate, As_plate]
-        Asz = np.r_[myI.Asy * myones, myI.Asy * myones, As_plate, As_plate]
-        Sy = np.r_[myI.Sx * myones, myI.Sx * myones, S_plate, S_plate]
-        Sz = np.r_[myI.Sy * myones, myI.Sy * myones, S_plate, S_plate]
-        C = np.r_[myI.C * myones, myI.C * myones, C_plate, C_plate]
-        J0 = np.r_[myI.J0 * myones, myI.J0 * myones, I_plate, I_plate]
-        Jy = np.r_[myI.Ixx * myones, myI.Ixx * myones, I_plate, I_plate]
-        Jz = np.r_[myI.Iyy * myones, myI.Iyy * myones, I_plate, I_plate]
-        myE = np.r_[E * myones, E * myones, E_plate, E_plate]
-        myG = np.r_[G * myones, G * myones, G_plate, G_plate]
-        myrho = np.r_[rho * myones, rho * myones, rho_plate, rho_plate]
-
-        elements = frame3dd.ElementData(ielement, N1, N2, Ax, Asy, Asz, J0, Jy, Jz, myE, myG, roll, myrho)
-        # -----------------------------------
-
-        # ------ options ------------
-        shear = geom = True
-        dx = -1
-        options = frame3dd.Options(shear, geom, dx)
-        # -----------------------------------
-
-        # initialize frameDD3 object
-        myframe = frame3dd.Frame(nodes, reactions, elements, options)
-
-        # ------ add misc nacelle components at base and stator extra mass ------------
-        myframe.changeExtraNodeMass(
-            np.r_[itower, i1, i2],
-            [m_other, m_mb1, m_mb2],
-            [0.0, I_mb1[0], I_mb2[0]],
-            [0.0, I_mb1[1], I_mb2[1]],
-            [0.0, I_mb1[2], I_mb2[2]],
-            np.zeros(3),
-            np.zeros(3),
-            np.zeros(3),
-            np.zeros(3),
-            np.zeros(3),
-            np.zeros(3),
-            True,
+        beam = IBeam(*(inputs[k][0] for k in self.sizes))
+        section = np.zeros((len(beams) + len(plates), len(SECTION)))
+        section[: len(beams)] = section_array(
+            beam, IBEAM, len(beams), *(inputs[k][0] for k in ("bedplate_E", "bedplate_G", "bedplate_rho"))
         )
-        # ------------------------------------
+        # With the large section 1e4 times stiffer than the beams; more only adds rounding errors
+        section[len(beams) :] = np.r_[1e3 * np.ones(6), 1e12, 1e12, 1e-6]
 
-        # ------- NO dynamic analysis ----------
-        # myframe.enableDynamics(NFREQ, discrete_inputs['Mmethod'], discrete_inputs['lump'], np.scalar(inputs['tol']), np.scalar(inputs['shift']))
-        # ----------------------------
+        itower, i1, i2 = (find_nearest(s_drive, s) for s in (0.0, inputs["s_mb1"][0], inputs["s_mb2"][0]))
+        masses = np.zeros((3, 10))
+        masses[:, 0] = np.array([inputs[k][0] for k in ("other_mass", "mb1_mass", "mb2_mass")])
 
-        # ------ static load cases ------------
+        cases = []
+        for k in range(self.options["n_dlcs"]):
+            force = np.zeros((3 * n, 6))
+            for i, name in self.loads(inputs):
+                force[i, :3] += R @ inputs["F_" + name][:, k]
+                force[i, 3:] += R @ inputs["M_" + name][:, k]
+            cases.append(dict(gravity=np.array([0.0, 0.0, -gravity]), node_force=force))
+
+        base = [itower + n, itower + 2 * n]
+        model = frame_model(
+            xyz, np.r_[beams, plates], section, dict.fromkeys(base, "all"), masses=([itower, i1, i2], masses),
+            cases=cases, geometric=True,
+        )  # fmt: skip
+        return model, beam, base
+
+    @staticmethod
+    def stress(forces, beam):
+        """Axial and shear stress at the second ends of I-beams from the end forces of gradframe."""
+        N, Vy, Vz, T, My, Mz = np.abs(forces[:, 6:]).T
+        return N / beam.Area + My / beam.Sx + Mz / beam.Sy, 2.0 * (Vy / beam.Asx + Vz / beam.Asy) + T / beam.C
+
+    @staticmethod
+    def stress_derivatives(forces, dforces, beam, dbeam):
+        """Derivatives of stress; dbeam has those of the properties for one input, or is empty."""
+        f = np.abs(forces[:, 6:])
+        df = np.sign(forces[:, 6:, np.newaxis]) * dforces[:, 6:]
+        out = []
+        for terms in (((0, 1.0, "Area"), (4, 1.0, "Sx"), (5, 1.0, "Sy")), ((1, 2.0, "Asx"), (2, 2.0, "Asy"), (3, 1.0, "C"))):
+            d = 0.0
+            for i, factor, name in terms:
+                p = getattr(beam, name)
+                d = d + factor * (df[:, i] / p - f[:, i : i + 1] / p**2 * dbeam.get(name, 0.0))
+            out.append(d)
+        return out
+
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         n_dlcs = self.options["n_dlcs"]
-        gx = gy = 0.0
-        gz = -gravity
+        gamma = safety_factor(self.options["modeling_options"])
+        n = len(inputs["s_drive"])
+        model, beam, base = self.model(inputs, discrete_inputs["upwind"])
+        states = [model.static(k) for k in range(n_dlcs)]
+
+        # Deflections and rotations at bearings- how to sum up rotation angles?
+        for k in "12":
+            i = find_nearest(inputs["s_drive"], inputs["s_mb" + k][0])
+            angle = np.array([np.sum(s.disp[i, 3:]) for s in states])
+            outputs["mb{}_deflection".format(k)] = np.array([np.sqrt(np.sum(s.disp[i, :3] ** 2)) for s in states])
+            outputs["mb{}_angle".format(k)] = angle
+            outputs["constr_mb{}_defl".format(k)] = angle / inputs["mb{}_max_defl_ang".format(k)]
+
+        # Largest at the ends of the beams
+        deflection = np.array([np.sqrt(np.sum(s.disp[i, :3] ** 2)) for s in states for i in (n, -1)]).max()
+        angle = np.array([np.sum(s.disp[i, 3:]) for s in states for i in (n, -1)]).max()
+        outputs["stator_deflection"], outputs["stator_angle"] = deflection, angle
+        outputs["constr_stator_deflection"] = gamma * deflection / inputs["stator_deflection_allowable"][0]
+        outputs["constr_stator_angle"] = gamma * angle / inputs["stator_angle_allowable"][0]
+
+        # Total forces and moments at base
+        outputs["base_F"] = -np.stack([np.sum(s.reactions[base, :3], axis=0) for s in states], axis=1)
+        outputs["base_M"] = -np.stack([np.sum(s.reactions[base, 3:], axis=0) for s in states], axis=1)
+
+        # Stresses, one per element of the beams
+        axial, shear = (np.stack(v, axis=1) for v in zip(*(self.stress(s.end_forces[: 2 * n - 2], beam) for s in states)))
+        outputs["bedplate_axial_stress"], outputs["bedplate_shear_stress"] = axial, shear
+        outputs["bedplate_bending_stress"] = np.zeros(axial.shape)
+        outputs["constr_bedplate_vonmises"] = TubevonMisesStressUtilization(axial, 0.0, shear, gamma, inputs["bedplate_Xy"][0])
+
+    def links(self, model, inputs, upwind, dbeam):
+        """How the arrays of the model depend on the inputs."""
+        Cup = -1.0 if upwind else 1.0
+        n_dlcs = self.options["n_dlcs"]
+        s_drive = inputs["s_drive"]
+        n = len(s_drive)
+        tilt = np.deg2rad(inputs["tilt"][0])
+        R, dR = tilt_rotation(inputs["tilt"][0])
+        nodes, three = np.arange(3 * n), np.arange(3)[:, np.newaxis]
+        links = Links(model)
+        links.add("xyz", (nodes, 0), "s_drive", np.tile(np.arange(n), 3), Cup * np.cos(tilt))
+        links.add("xyz", (nodes, 0), "tilt", 0, np.tile(-Cup * s_drive * np.deg2rad(np.sin(tilt)), 3))
+        links.add("xyz", (nodes, 1), "D_top", 0, 0.25 * np.repeat([0.0, 1.0, -1.0], n))
+        dbeam = {w: {k: np.full((2 * n - 2, 1), v) for k, v in d.items()} for w, d in dbeam.items()}
+        link_sections(links, np.arange(2 * n - 2), IBEAM, dbeam, ("bedplate_E", "bedplate_G", "bedplate_rho"))
+        for i, name in enumerate(("other_mass", "mb1_mass", "mb2_mass")):
+            links.add("point_mass", (i, 0), name, 0)
         for k in range(n_dlcs):
-            # gravity in the X, Y, Z, directions (global)
-            load = frame3dd.StaticLoadCase(gx, gy, gz)
+            force = "case{}.node_force".format(k)
+            for i, name in self.loads(inputs):
+                for load, first in (("F_" + name, 0), ("M_" + name, 3)):
+                    links.add(force, (i, first + three), load, np.arange(3) * n_dlcs + k, R)
+                    links.add(force, (i, first + three[:, 0]), "tilt", 0, dR @ inputs[load][:, k])
+        return links
 
-            # point loads
-            F_ext = np.c_[F_mb2[:, k], F_mb1[:, k], F_gear[:, k], F_gen[:, k]]
-            M_ext = np.c_[M_mb2[:, k], M_mb1[:, k], M_gear[:, k], M_gen[:, k]]
-            F_rot = DirectionVector(F_ext[0, :], F_ext[1, :], F_ext[2, :]).hubToYaw(-tiltD).toArray()
-            M_rot = DirectionVector(M_ext[0, :], M_ext[1, :], M_ext[2, :]).hubToYaw(-tiltD).toArray()
-            load.changePointLoads(
-                np.r_[i2, i1, igearbox, igenerator],
-                F_rot[:, 0],
-                F_rot[:, 1],
-                F_rot[:, 2],
-                M_rot[:, 0],
-                M_rot[:, 1],
-                M_rot[:, 2],
-            )
-            # -----------------------------------
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n_dlcs = self.options["n_dlcs"]
+        gamma = safety_factor(self.options["modeling_options"])
+        upwind = discrete_inputs["upwind"]
+        n = len(inputs["s_drive"])
+        sigma_y = inputs["bedplate_Xy"][0]
+        limits = inputs["stator_deflection_allowable"][0], inputs["stator_angle_allowable"][0]
 
-            # Put all together and run
-            myframe.addLoadCase(load)
+        model, beam, base = self.model(inputs, upwind)
+        states = [model.static(k) for k in range(n_dlcs)]
+        d = section_derivatives(IBeam, *(inputs[k][0] for k in self.sizes))
+        dbeam = {wrt: {name: v[i] for name, v in d.items()} for i, wrt in enumerate(self.sizes)}
+        dframe = FrameDerivatives(self.links(model, inputs, upwind, dbeam), inputs, n_dlcs)
 
-        # myframe.write('myframe4.3dd') # Debugging
-        displacements, forces, reactions, internalForces, mass3dd, modal = myframe.run()
+        bearings = [("mb" + k, find_nearest(inputs["s_drive"], inputs["s_mb" + k][0])) for k in "12"]
+        ends = [(k, i) for k in range(n_dlcs) for i in (n, -1)]
+        deflection = np.array([np.sqrt(np.sum(states[k].disp[i, :3] ** 2)) for k, i in ends])
+        angle = np.array([np.sum(states[k].disp[i, 3:]) for k, i in ends])
 
-        # Loop over DLCs and append to outputs
-        outputs["mb1_deflection"] = np.zeros(n_dlcs)
-        outputs["mb2_deflection"] = np.zeros(n_dlcs)
-        outputs["mb1_angle"] = np.zeros(n_dlcs)
-        outputs["mb2_angle"] = np.zeros(n_dlcs)
-        outputs["base_F"] = np.zeros((3, n_dlcs))
-        outputs["base_M"] = np.zeros((3, n_dlcs))
-        outputs["bedplate_axial_stress"] = np.zeros((2 * n - 2, n_dlcs))
-        outputs["bedplate_shear_stress"] = np.zeros((2 * n - 2, n_dlcs))
-        outputs["bedplate_bending_stress"] = np.zeros((2 * n - 2, n_dlcs))
-        outputs["constr_bedplate_vonmises"] = np.zeros((2 * n - 2, n_dlcs))
-        for k in range(n_dlcs):
-            # Deflections and rotations at bearings- how to sum up rotation angles?
-            outputs["mb1_deflection"][k] = np.sqrt(
-                displacements.dx[k, i1 - 1] ** 2 + displacements.dy[k, i1 - 1] ** 2 + displacements.dz[k, i1 - 1] ** 2
-            )
-            outputs["mb2_deflection"][k] = np.sqrt(
-                displacements.dx[k, i2 - 1] ** 2 + displacements.dy[k, i2 - 1] ** 2 + displacements.dz[k, i2 - 1] ** 2
-            )
-            bedplate_deflection = np.maximum(
-                np.sqrt(displacements.dx[k, n] ** 2 + displacements.dy[k, n] ** 2 + displacements.dz[k, n] ** 2),
-                np.sqrt(displacements.dx[k, -1] ** 2 + displacements.dy[k, -1] ** 2 + displacements.dz[k, -1] ** 2),
-            )
-            outputs["mb1_angle"][k] = (
-                displacements.dxrot[k, i1 - 1] + displacements.dyrot[k, i1 - 1] + displacements.dzrot[k, i1 - 1]
-            )
-            outputs["mb2_angle"][k] = (
-                displacements.dxrot[k, i2 - 1] + displacements.dyrot[k, i2 - 1] + displacements.dzrot[k, i2 - 1]
-            )
-            bedplate_angle = np.maximum(
-                displacements.dxrot[k, n] + displacements.dyrot[k, n] + displacements.dzrot[k, n],
-                displacements.dxrot[k, -1] + displacements.dyrot[k, -1] + displacements.dzrot[k, -1],
-            )
+        for k, static in enumerate(states):
+            forces = static.end_forces[: 2 * n - 2]
+            axial, shear = self.stress(forces, beam)
+            hoop = np.zeros(len(axial))
+            utilization = TubevonMisesStressUtilization(axial, hoop, shear, gamma, sigma_y)
+            partials["constr_bedplate_vonmises", "bedplate_Xy"][k::n_dlcs, 0] = -utilization / sigma_y
+            for name, i in bearings:
+                limit = inputs[name + "_max_defl_ang"][0]
+                partials["constr_" + name + "_defl", name + "_max_defl_ang"][k] = -np.sum(static.disp[i, 3:]) / limit**2
+            for wrt in self.frame_inputs:
+                du, dr, df = dframe(k, wrt)
+                daxial, dshear = self.stress_derivatives(forces, df[: 2 * n - 2], beam, dbeam.get(wrt, {}))
+                partials["bedplate_axial_stress", wrt][k::n_dlcs] = daxial
+                partials["bedplate_shear_stress", wrt][k::n_dlcs] = dshear
+                partials["constr_bedplate_vonmises", wrt][k::n_dlcs] = von_mises_derivative(
+                    utilization, axial, hoop, shear, daxial, 0.0, dshear, gamma, sigma_y
+                )
+                dr = np.sum(dr[base], axis=0)
+                partials["base_F", wrt][k::n_dlcs], partials["base_M", wrt][k::n_dlcs] = -dr[:3], -dr[3:]
 
-            # shear and bending, one per element (convert from local to global c.s.)
-            Fx = forces.Nx[k, 1::2]
-            Vy = forces.Vy[k, 1::2]
-            Vz = -forces.Vz[k, 1::2]
-            # F  =  np.sqrt(Vz**2 + Vy**2)
+                for name, i in bearings:
+                    d = np.sum(du[i, 3:], axis=0)
+                    partials[name + "_deflection", wrt][k] = length_derivative(static.disp[i, :3], du[i, :3])
+                    partials[name + "_angle", wrt][k] = d
+                    partials["constr_" + name + "_defl", wrt][k] = d / inputs[name + "_max_defl_ang"][0]
+                case, i = ends[np.argmax(deflection)]
+                if k == case:
+                    d = length_derivative(static.disp[i, :3], du[i, :3])
+                    partials["stator_deflection", wrt], partials["constr_stator_deflection", wrt] = d, gamma * d / limits[0]
+                case, i = ends[np.argmax(angle)]
+                if k == case:
+                    d = np.sum(du[i, 3:], axis=0)
+                    partials["stator_angle", wrt], partials["constr_stator_angle", wrt] = d, gamma * d / limits[1]
 
-            Mxx = forces.Txx[k, 1::2]
-            Myy = forces.Myy[k, 1::2]
-            Mzz = -forces.Mzz[k, 1::2]
-            # M   =  np.sqrt(Myy**2 + Mzz**2)
-
-            # Record total forces and moments at base
-            outputs["base_F"][:, k] = np.r_[
-                -reactions.Fx[k, :].sum(), -reactions.Fy[k, :].sum(), -reactions.Fz[k, :].sum()
-            ]
-            outputs["base_M"][:, k] = np.r_[
-                -reactions.Mxx[k, :].sum(), -reactions.Myy[k, :].sum(), -reactions.Mzz[k, :].sum()
-            ]
-
-            outputs["bedplate_axial_stress"][:, k] = (np.abs(Fx) / Ax + np.abs(Myy) / Sy + np.abs(Mzz) / Sz)[
-                : (2 * n - 2)
-            ]
-            outputs["bedplate_shear_stress"][:, k] = (2.0 * (np.abs(Vy) / Asy + np.abs(Vz) / Asz) + np.abs(Mxx) / C)[
-                : (2 * n - 2)
-            ]
-            hoop = np.zeros(2 * n - 2)
-
-            outputs["constr_bedplate_vonmises"][:, k] = TubevonMisesStressUtilization(
-                outputs["bedplate_axial_stress"][:, k],
-                hoop,
-                outputs["bedplate_shear_stress"][:, k],
-                gamma,
-                sigma_y,
-            )
-
-        # Evaluate bearing limits
-        outputs["constr_mb1_defl"] = outputs["mb1_angle"] / inputs["mb1_max_defl_ang"]
-        outputs["constr_mb2_defl"] = outputs["mb2_angle"] / inputs["mb2_max_defl_ang"]
-        outputs["stator_deflection"] = bedplate_deflection.max()
-        outputs["stator_angle"] = bedplate_angle.max()
-        outputs["constr_stator_deflection"] = gamma * outputs["stator_deflection"] / stator_defl_allow
-        outputs["constr_stator_angle"] = gamma * outputs["stator_angle"] / stator_angle_allow
+        partials["constr_stator_deflection", "stator_deflection_allowable"] = -gamma * deflection.max() / limits[0] ** 2
+        partials["constr_stator_angle", "stator_angle_allowable"] = -gamma * angle.max() / limits[1] ** 2

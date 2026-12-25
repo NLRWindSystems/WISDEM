@@ -14,7 +14,7 @@ import wisdem.commonse.utilization_constraints as util_con
 from wisdem.commonse import eps, gravity
 from wisdem.commonse.wind_wave_drag import CylinderEnvironment
 from wisdem.commonse.akima import Akima
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import STEP, ExplicitComponent
 
 NULL = -9999
 MEMMAX = 200
@@ -155,6 +155,21 @@ def I_cyl(r_i, r_o, h, m):
     Ixx = Iyy = (m / 12.0) * (3.0 * (r_i**2.0 + r_o**2.0) + h**2.0)
     J0 = 0.5 * m * (r_i**2.0 + r_o**2.0)
     return np.c_[Ixx, Iyy, J0, np.zeros((n, 3))]
+
+
+def section_partials(section, x, properties):
+    """Properties of cross sections, and a list with their derivatives with respect to each of the arrays x."""
+
+    def evaluate(x):
+        geometry = section(*x)
+        return {k: getattr(geometry, k) for k in properties}
+
+    derivatives = []
+    with np.complex_step():
+        for k in range(len(x)):
+            y = evaluate([v + 1j * STEP * (i == k) for i, v in enumerate(x)])
+            derivatives.append({name: np.imag(v) / STEP for name, v in y.items()})
+    return evaluate(x), derivatives
 
 
 class DiscretizationYAML(ExplicitComponent):
@@ -375,13 +390,13 @@ class DiscretizationYAML(ExplicitComponent):
         s_param = inputs["s_in"].flatten()
         s0 = make_float(inputs["s_const1"])  # If we need a constant section at beginning
         s1 = make_float(inputs["s_const2"])  # If we need a constant section at end
-        if s0 > 0:
+        if np.real(s0) > 0:
             icheck = np.where(s_param > s0 + 1e-3)[0][0]
             s_param = np.r_[0.0, np.linspace(s0, s_param[icheck], icheck), s_param[(icheck + 1) :]]
-        if s1 > 0:
+        if np.real(s1) > 0:
             icheck = np.where(s_param < s1 - 1e-3)[0][-1]
             s_param = np.r_[
-                s_param[: (icheck + 1)], np.flipud(np.linspace(s1, s_param[icheck], n_height - icheck - 1)), 1.0
+                s_param[:icheck], np.flipud(np.linspace(s1, s_param[icheck], n_height - icheck - 1)), 1.0
             ]
 
         outputs["s"] = s_param
@@ -411,7 +426,7 @@ class DiscretizationYAML(ExplicitComponent):
         E = np.mean(inputs["E_mat"], axis=1)
         G = np.mean(inputs["G_mat"], axis=1)
         sigy = inputs["sigma_y_mat"]
-        sigu = inputs["sigma_ult_mat"].min(axis=1)
+        sigu = self.weakest(inputs["sigma_ult_mat"])
         m = inputs["wohler_exp_mat"]
         A = inputs["wohler_A_mat"]
         rho = inputs["rho_mat"]
@@ -469,12 +484,12 @@ class DiscretizationYAML(ExplicitComponent):
         vol_frac = twall / twall.sum(axis=0)[np.newaxis, :]
 
         # Average of upper and lower bounds
-        E_param = 0.5 * np.sum(vol_frac * E_param, axis=0) + 0.5 / np.sum(vol_frac / E_param, axis=0)
-        G_param = 0.5 * np.sum(vol_frac * G_param, axis=0) + 0.5 / np.sum(vol_frac / G_param, axis=0)
-        sigy_param = 0.5 * np.sum(vol_frac * sigy_param, axis=0) + 0.5 / np.sum(vol_frac / sigy_param, axis=0)
-        sigu_param = 0.5 * np.sum(vol_frac * sigu_param, axis=0) + 0.5 / np.sum(vol_frac / sigu_param, axis=0)
-        m_param = 0.5 * np.sum(vol_frac * m_param, axis=0) + 0.5 / np.sum(vol_frac / m_param, axis=0)
-        A_param = 0.5 * np.sum(vol_frac * A_param, axis=0) + 0.5 / np.sum(vol_frac / A_param, axis=0)
+        E_param = self._mixture(E_param, vol_frac)
+        G_param = self._mixture(G_param, vol_frac)
+        sigy_param = self._mixture(sigy_param, vol_frac)
+        sigu_param = self._mixture(sigu_param, vol_frac)
+        m_param = self._mixture(m_param, vol_frac)
+        A_param = self._mixture(A_param, vol_frac)
 
         # Store values
         outputs["E"] = E_param
@@ -487,7 +502,7 @@ class DiscretizationYAML(ExplicitComponent):
         outputs["unit_cost"] = cost_param
 
         # Unpack for Elastodyn
-        z_param = min(xyz0[2], xyz1[2]) + (h_col * s_param)
+        z_param = np.minimum(xyz0[2], xyz1[2]) + (h_col * s_param)
         z = 0.5 * (z_param[:-1] + z_param[1:])
         if shape == "circular":
             D, _ = util.nodal2sectional(outputs["outer_diameter"])
@@ -557,6 +572,248 @@ class DiscretizationYAML(ExplicitComponent):
 
         outputs["ballast_density"] = rho_ballast
         outputs["ballast_unit_cost"] = cost_ballast
+
+    @staticmethod
+    def weakest(sigma):
+        """Smallest strength of the three directions of each material."""
+        return -np.array([util.largest(-v) for v in sigma])
+
+    def setup_partials(self):
+        opt, idx = self.options["options"], self.options["idx"]
+        n_height = opt["n_height"][idx]
+        nodes, sections = np.arange(n_height), np.arange(n_height - 1)
+        circular = self.options["shape"] == "circular"
+        diameters = ["outer_diameter"] if circular else ["side_length_a", "side_length_b"]
+        lengths = [k + "_in" for k in diameters]
+        joints = ["joint1", "joint2"]
+        grid = ["s_in", "s_const1", "s_const2"]
+
+        self.declare_partials(["s", "sec_loc"], grid)
+        self.declare_partials("height", joints)
+        self.declare_partials(["section_height", "z_param"], grid + joints)
+        for k in diameters:
+            self.declare_partials(k, k + "_in", rows=nodes, cols=nodes, val=1.0)
+        self.declare_partials("wall_thickness", "layer_thickness")
+        self.declare_partials("outfitting_factor", "outfitting_factor_in", val=1.0)
+
+        for of, wrt in self.MIXTURES.items():
+            self.declare_partials(of, ["layer_thickness", wrt])
+        self.declare_partials("E", "E_user")
+        self.declare_partials("unit_cost", ["layer_thickness", "unit_cost_mat", "rho_mat"])
+        for of, (factor, _) in self.DISTRIBUTED.items():
+            self.declare_partials(of, ["layer_thickness"] + lengths)
+            self.declare_partials(of, {"rho": ["rho_mat", "outfitting_factor_in"], "E": ["E_mat", "E_user"], "G": "G_mat"}[factor])
+        self.declare_partials("axial_load2stress", ["layer_thickness"] + lengths + grid + joints)
+        self.declare_partials("shear_load2stress", ["layer_thickness"] + lengths)
+        if opt["n_ballasts"][idx] > 0:
+            self.declare_partials("ballast_density", ["rho_mat", "rho_water"])
+            self.declare_partials("ballast_unit_cost", "unit_cost_mat")
+
+    # Outputs that are a mixture of the properties of the layers, and the properties of the materials
+    MIXTURES = {
+        "E": "E_mat",
+        "G": "G_mat",
+        "sigma_y": "sigma_y_mat",
+        "sigma_ult": "sigma_ult_mat",
+        "wohler_exp": "wohler_exp_mat",
+        "wohler_A": "wohler_A_mat",
+        "rho": "rho_mat",
+    }
+    # Outputs that are the product of a material property and a property of the cross section
+    DISTRIBUTED = {
+        "mass_den": ("rho", "Area"),
+        "foreaft_iner": ("rho", "Ixx"),
+        "sideside_iner": ("rho", "Iyy"),
+        "foreaft_stff": ("E", "Ixx"),
+        "sideside_stff": ("E", "Iyy"),
+        "tor_stff": ("G", "J0"),
+        "axial_stff": ("E", "Area"),
+    }
+
+    def _grid_partials(self, inputs):
+        """The output s and its Jacobian with respect to s_in, s_const1 and s_const2 (last two columns), as in compute."""
+        n = inputs["s_in"].size
+        s, J = inputs["s_in"], np.eye(n, n + 2)
+        s0, s1 = inputs["s_const1"][0], inputs["s_const2"][0]
+        e0, e1 = np.eye(n + 2)[-2:]
+        if s0 > 0:
+            i = np.where(s > s0 + 1e-3)[0][0]
+            J = np.r_[np.zeros((1, n + 2)), np.linspace(e0, J[i], i), J[(i + 1) :]]
+            s = np.r_[0.0, np.linspace(s0, s[i], i), s[(i + 1) :]]
+        if s1 > 0:
+            i = np.where(s < s1 - 1e-3)[0][-1]
+            J = np.r_[J[:i], np.linspace(e1, J[i], n - i - 1)[::-1], np.zeros((1, n + 2))]
+            s = np.r_[s[:i], np.linspace(s1, s[i], n - i - 1)[::-1], 1.0]
+        return s, J
+
+    @staticmethod
+    def _mixture(x, f):
+        """Mean of the upper and lower bound of a mixture with the volume fractions f.  The lower bound is zero if a layer is."""
+        zero = x == 0.0
+        lower = np.where(np.any(zero, axis=0), 0.0, 1.0 / np.sum(f / np.where(zero, 1.0, x), axis=0))
+        return 0.5 * (np.sum(f * x, axis=0) + lower)
+
+    def _mixture_partials(self, x, twall):
+        """Mean of the upper and lower bound of a mixture, and its derivatives with respect to x and the thickness of the layers."""
+        total = twall.sum(axis=0)
+        f = twall / total
+        zero = x == 0.0
+        upper = np.sum(f * x, axis=0)
+        ratio = 1.0 / np.where(zero, 1.0, x)  # of the lower bound and x
+        if np.any(zero):
+            ratio, inverse = np.where(zero, 1.0, 0.0), 0.0
+            ratio = ratio / np.maximum(np.sum(f * ratio, axis=0), 1e-300)
+            lower = np.zeros(total.size)
+        else:
+            inverse = ratio
+            lower = 1.0 / np.sum(f * ratio, axis=0)
+            ratio = lower * ratio
+        dx = 0.5 * f * (1.0 + ratio**2)
+        dt = 0.5 * (x - upper - lower * (lower * inverse - 1.0)) / total
+        return 0.5 * (upper + lower), dx, dt
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        opt, idx = self.options["options"], self.options["idx"]
+        n_height, n_layers = opt["n_height"][idx], opt["n_layers"][idx]
+        n, n_mat = n_height - 1, self.options["n_mat"]
+        circular = self.options["shape"] == "circular"
+        sections = np.arange(n)
+
+        # Grid and position
+        dxyz = inputs["joint2"] - inputs["joint1"]
+        h = np.sqrt(np.sum(dxyz**2))
+        s, ds = self._grid_partials(inputs)
+        dh = {"joint1": -dxyz / h, "joint2": dxyz / h}
+        z0, z1 = inputs["joint1"][2], inputs["joint2"][2]
+        dbase = {"joint1": 0.5 if z0 == z1 else float(z0 < z1), "joint2": 0.5 if z0 == z1 else float(z1 < z0)}
+        grid = {"s_in": slice(0, n_height), "s_const1": slice(n_height, n_height + 1), "s_const2": slice(n_height + 1, None)}
+        mid, dmid = 0.5 * (s[:-1] + s[1:]), 0.5 * (ds[:-1] + ds[1:])
+        span = mid[-1] - mid[0]
+        for wrt, columns in grid.items():
+            partials["s", wrt] = ds[:, columns]
+            partials["section_height", wrt] = h * np.diff(ds[:, columns], axis=0)
+            partials["z_param", wrt] = h * ds[:, columns]
+            if n > 1:
+                loc = (mid - mid[0]) / span
+                dloc = (dmid - dmid[0] - np.outer(loc, dmid[-1] - dmid[0])) / span
+                partials["sec_loc", wrt] = dloc[:, columns]
+        for wrt, v in dh.items():
+            partials["height", wrt] = v
+            partials["section_height", wrt] = np.outer(np.diff(s), v)
+            partials["z_param", wrt] = np.outer(s, v) + dbase[wrt] * np.array([0.0, 0.0, 1.0])
+
+        # Thickness of the layers in the sections, from the values at the nodes
+        twall = 0.5 * (inputs["layer_thickness"][:, :-1] + inputs["layer_thickness"][:, 1:])
+        wall = twall.sum(axis=0)
+
+        def by_layer(dt):
+            """Derivatives with respect to layer_thickness from those with respect to the layers in the sections, (n_layers, n)."""
+            J = np.zeros((n, n_layers, n_height))
+            J[sections, :, sections] = J[sections, :, sections + 1] = 0.5 * np.broadcast_to(dt, (n_layers, n)).T
+            return J.reshape(n, -1)
+
+        partials["wall_thickness", "layer_thickness"] = dwall = by_layer(1.0)
+
+        # Material properties.  Layers are rows of dx, and columns of J are materials
+        names = discrete_inputs["material_names"]
+        imat = [names.index(k) for k in discrete_inputs["layer_materials"]]
+
+        def by_material(dx):
+            J = np.zeros((n, n_mat))
+            for k, i in enumerate(imat):
+                J[:, i] += dx[k]
+            return J
+
+        E_user = inputs["E_user"][0]
+        sigma = inputs["sigma_ult_mat"]
+        weakest = sigma <= sigma.min(axis=1, keepdims=True) * (1.0 + 1e-14)
+        weakest = weakest / weakest.sum(axis=1, keepdims=True)  # equal strengths share the derivative
+        thirds = np.full((n_mat, 3), 1.0 / 3.0)
+        values = {k: inputs[wrt] for k, wrt in self.MIXTURES.items()}
+        values.update(E=inputs["E_mat"].mean(axis=1), G=inputs["G_mat"].mean(axis=1), sigma_ult=self.weakest(sigma))
+        directions = {"E": thirds, "G": thirds, "sigma_ult": weakest}
+
+        y, dmaterial, dthickness = {}, {}, {}
+        for of, wrt in self.MIXTURES.items():
+            x = values[of][imat][:, np.newaxis] * np.ones(n)
+            if of == "rho":  # mean weighted by thickness
+                y[of], dx = np.sum(x * twall, axis=0) / wall, twall / wall
+                dt = (x - y[of]) / wall
+            else:
+                if of == "E" and E_user > 1.0:
+                    x = np.full((n_layers, n), E_user)
+                y[of], dx, dt = self._mixture_partials(x, twall)
+            J = by_material(dx)
+            if of == "E":
+                partials["E", "E_user"] = dE_user = np.full((n, 1), float(E_user > 1.0))
+                J = J * (E_user <= 1.0)
+            if of in directions:
+                J = (J[:, :, np.newaxis] * directions[of]).reshape(n, -1)
+            partials[of, wrt] = dmaterial[of] = J
+            partials[of, "layer_thickness"] = dthickness[of] = by_layer(dt)
+
+        rho, cost = (inputs[k][imat][:, np.newaxis] for k in ("rho_mat", "unit_cost_mat"))
+        mass = np.sum(rho * twall, axis=0)
+        mean_cost = np.sum(rho * cost * twall, axis=0) / mass
+        partials["unit_cost", "unit_cost_mat"] = by_material(rho * twall / mass)
+        partials["unit_cost", "rho_mat"] = by_material((cost - mean_cost) * twall / mass)
+        partials["unit_cost", "layer_thickness"] = by_layer(rho * (cost - mean_cost) / mass)
+
+        # Cross sections
+        lengths = ["outer_diameter_in"] if circular else ["side_length_a_in", "side_length_b_in"]
+        x = [0.5 * (inputs[k][:-1] + inputs[k][1:]) for k in lengths] + [wall]
+        properties = ("Area", "Ixx", "Iyy", "J0", "Sx", "Sy", "Asx", "Asy", "C")
+        section, dsection = section_partials(cs.Tube if circular else cs.Rectangle, x, properties)
+        dnodes = np.zeros((n, n_height))
+        dnodes[sections, sections] = dnodes[sections, sections + 1] = 0.5
+        dX = {}
+        for name in properties:
+            for k, wrt in enumerate(lengths):
+                dX[name, wrt] = dsection[k][name][:, np.newaxis] * dnodes
+            dX[name, "layer_thickness"] = dsection[-1][name][:, np.newaxis] * dwall
+
+        outfit = inputs["outfitting_factor_in"][0]
+        for of, (factor, name) in self.DISTRIBUTED.items():
+            scale = outfit if factor == "rho" else 1.0
+            f, X = scale * y[factor][:, np.newaxis], section[name][:, np.newaxis]
+            for wrt in lengths:
+                partials[of, wrt] = f * dX[name, wrt]
+            partials[of, "layer_thickness"] = f * dX[name, "layer_thickness"] + scale * X * dthickness[factor]
+            partials[of, self.MIXTURES[factor]] = scale * X * dmaterial[factor]
+            if factor == "rho":
+                partials[of, "outfitting_factor_in"] = y["rho"] * section[name]
+            elif factor == "E":
+                partials[of, "E_user"] = X * dE_user
+
+        # Conversion of loads to stresses
+        for of, columns in (("axial_load2stress", {2: "Area", 3: "Sx", 4: "Sy"}), ("shear_load2stress", {0: "Asx", 1: "Asy", 5: "C"})):
+            for wrt in lengths + ["layer_thickness"]:
+                J = np.zeros((n, 6, inputs[wrt].size))
+                for k, name in columns.items():
+                    J[:, k] = -dX[name, wrt] / section[name][:, np.newaxis] ** 2
+                partials[of, wrt] = J.reshape(6 * n, -1)
+
+        # The first two columns have the area of the wall in a side view
+        if n > 1:
+            side, step, dstep = wall[:-1] + wall[1:], np.diff(mid), np.diff(dmid, axis=0)
+            dside = dwall[:-1] + dwall[1:]
+        else:
+            side, step, dstep, dside = 2.0 * wall, np.diff(s), np.diff(ds, axis=0), 2.0 * dwall
+        area = h * side @ step
+        darea = {wrt: h * side @ dstep[:, columns] for wrt, columns in grid.items()}
+        darea.update({wrt: side @ step * v for wrt, v in dh.items()})
+        darea["layer_thickness"] = h * step @ dside
+        for wrt, v in darea.items():
+            J = np.zeros((n, 6, v.size)) if wrt != "layer_thickness" else partials["axial_load2stress", wrt].reshape(n, 6, -1).copy()
+            J[:, :2] = -v / area**2
+            partials["axial_load2stress", wrt] = J.reshape(6 * n, -1)
+
+        for k, name in enumerate(discrete_inputs["ballast_materials"][: opt["n_ballasts"][idx]]):
+            water = name.find("water") >= 0 or name == ""
+            row = np.zeros(n_mat) if water else np.eye(n_mat)[names.index(name)]
+            partials["ballast_density", "rho_mat"][k, :] = row
+            partials["ballast_density", "rho_water"][k, :] = float(water)
+            partials["ballast_unit_cost", "unit_cost_mat"][k, :] = row
 
 
 class MemberDiscretization(ExplicitComponent):
@@ -722,6 +979,78 @@ class MemberDiscretization(ExplicitComponent):
         outputs["nodes_xyz"] = xyz = np.outer(s_full, dxyz) + xyz0[np.newaxis, :]
         outputs["z_global"] = xyz[:, -1]
 
+    def setup_partials(self):
+        n_height = self.options["n_height"]
+        n_refine = int(np.round(self.options["n_refine"]))
+        n_full = get_nfull(n_height, nref=n_refine)
+        nodes = np.arange(n_full)
+
+        # Nodes are at fixed fractions of the intervals of s, so that values in between do not change with s
+        lower = np.minimum(nodes // n_refine, n_height - 2)
+        upper = nodes / n_refine - lower
+        self.lower, self.fraction = lower, np.r_[1.0 - upper, upper]
+        between = dict(rows=np.r_[nodes, nodes], cols=np.r_[lower, lower + 1])
+        self.declare_partials("s_full", "s", val=self.fraction, **between)
+        self.declare_partials("z_full", "s", **between)
+        self.declare_partials("z_full", "height")
+        shapes = self.options["member_shape_variables"]
+        for dv in shapes:
+            self.declare_partials(dv + "_full", dv, val=self.fraction, **between)
+        if "outer_diameter" in shapes:
+            self.declare_partials("nodes_r", "outer_diameter", val=0.5 * self.fraction, **between)
+        else:
+            self.declare_partials("nodes_r", ["side_length_a", "side_length_b"], **between)
+
+        section = dict(rows=nodes[:-1], cols=nodes[:-1] // n_refine)
+        self.declare_partials("t_full", "wall_thickness", val=1.0, **section)
+        self.declare_partials("outfitting_full", "outfitting_factor", val=1.0, **section)
+        for k in ("rho", "E", "G", "sigma_y", "unit_cost"):
+            self.declare_partials(k + "_full", k, val=1.0, **section)
+        self.declare_partials("nu_full", ["E", "G"], **section)
+
+        self.declare_partials("nodes_xyz", "s", rows=(3 * between["rows"][:, np.newaxis] + np.arange(3)).ravel(), cols=np.repeat(between["cols"], 3))
+        self.declare_partials("z_global", "s", **between)
+        self.declare_partials("nodes_xyz", ["joint1", "joint2"], rows=np.arange(3 * n_full), cols=np.tile(np.arange(3), n_full))
+        self.declare_partials("z_global", ["joint1", "joint2"], rows=nodes, cols=np.full(n_full, 2))
+
+    def compute_partials(self, inputs, partials):
+        fraction, lower = self.fraction, self.lower
+        n_refine = int(np.round(self.options["n_refine"]))
+        n_full = lower.size
+
+        def full(x):
+            return fraction[:n_full] * x[lower] + fraction[n_full:] * x[lower + 1]
+
+        s_full = full(inputs["s"])
+        partials["z_full", "s"] = fraction * inputs["height"]
+        partials["z_full", "height"] = s_full
+        if "outer_diameter" not in self.options["member_shape_variables"]:
+            a, b = full(inputs["side_length_a"]), full(inputs["side_length_b"])
+            a_side = np.where(np.isclose(a, b, rtol=1e-14, atol=0.0), 0.5, np.where(a > b, 1.0, 0.0))
+            partials["nodes_r", "side_length_a"] = 0.5 * np.tile(a_side, 2) * fraction
+            partials["nodes_r", "side_length_b"] = 0.5 * np.tile(1.0 - a_side, 2) * fraction
+
+        section = np.arange(n_full - 1) // n_refine
+        E, G = inputs["E"][section], inputs["G"][section]
+        partials["nu_full", "E"] = 0.5 / G
+        partials["nu_full", "G"] = -0.5 * E / G**2
+
+        dxyz = inputs["joint2"] - inputs["joint1"]
+        partials["nodes_xyz", "s"] = np.outer(fraction, dxyz).ravel()
+        partials["z_global", "s"] = fraction * dxyz[2]
+        for wrt, v in (("joint1", 1.0 - s_full), ("joint2", s_full)):
+            partials["nodes_xyz", wrt] = np.repeat(v, 3)
+            partials["z_global", wrt] = v
+
+
+def can_fabrication(Rb, Rt, H):
+    """Length of the plasma cuts and difficulty of rolling the plates for conical cans with the radii Rb and Rt and the height H."""
+    taper = np.minimum(Rb / Rt, Rt / Rb)
+    cutLengths = 2.0 * np.sqrt((Rt - Rb) ** 2.0 + H**2.0)  # Factor of 2 for both sides
+    # Difficulty factor based on tapering with logistic function
+    theta_F = 4.0 - 3.0 / (1 + np.exp(-5.0 * (taper - 0.75)))
+    return cutLengths, theta_F
+
 
 class ShellMassCost(ExplicitComponent):
     """
@@ -886,7 +1215,7 @@ class ShellMassCost(ExplicitComponent):
         # Total mass of cylinder
         V_shell = frustum.frustumShellVol(Rb, Rt, t_full, H)
         mass = coeff * rho * V_shell
-        coeff_user = 1.0 if mass_user == 0.0 else mass_user/mass.sum()
+        coeff_user = 1.0 if np.real(mass_user) == 0.0 else mass_user/mass.sum()
         mass *= coeff_user
         outputs["shell_mass"] = mass.sum()
 
@@ -910,7 +1239,6 @@ class ShellMassCost(ExplicitComponent):
 
         # Compute costs based on "Optimum Design of Steel Structures" by Farkas and Jarmai
         R_ave = 0.5 * (Rb + Rt)
-        taper = np.minimum(Rb / Rt, Rt / Rb)
         nsec = t_full.size
         mshell = rho * V_shell
         mshell_tot = np.sum(rho * V_shell)
@@ -922,10 +1250,9 @@ class ShellMassCost(ExplicitComponent):
         e_fo = 26.9  # Electricity usage kWh/kg for stainless steel
 
         # Cost Step 1) Cutting flat plates for taper using plasma cutter
-        cutLengths = 2.0 * np.sqrt((Rt - Rb) ** 2.0 + H**2.0)  # Factor of 2 for both sides
         # Cost Step 2) Rolling plates
-        # Cost Step 3) Welding rolled plates into shells (set difficulty factor based on tapering with logistic function)
-        theta_F = 4.0 - 3.0 / (1 + np.exp(-5.0 * (taper - 0.75)))
+        # Cost Step 3) Welding rolled plates into shells
+        cutLengths, theta_F = can_fabrication(Rb, Rt, H)
         # Cost Step 4) Circumferential welds to join cans together
         theta_A = 2.0
 
@@ -961,6 +1288,163 @@ class ShellMassCost(ExplicitComponent):
         K_c = 0.118 * tempSum / (1.0 - 0.118)
 
         outputs["shell_cost"] = tempSum + K_c
+
+    # Outputs of each section and the names of the properties of the cross section or the inputs that they are equal to
+    SECTION = {"section_A": "Area", **{"section_" + k: k for k in ("Asx", "Asy", "Ixx", "Iyy", "J0")}}
+    MATERIAL = {"section_E": "E_full", "section_G": "G_full", "section_sigma_y": "sigma_y_full"}
+
+    def setup_partials(self):
+        n = self.options["n_full"] - 1
+        section = np.arange(n)
+        diagonal = dict(rows=section, cols=section)
+        nodes = dict(rows=np.r_[section, section], cols=np.r_[section, section + 1])
+        self.declare_partials(["section_D"] + list(self.SECTION), "outer_diameter_full", **nodes)
+        self.declare_partials(["section_t"] + list(self.SECTION), "t_full", **diagonal)
+        self.declare_partials("section_rho", ["rho_full", "outfitting_full"], **diagonal)
+        for of, wrt in self.MATERIAL.items():
+            self.declare_partials(of, wrt, **diagonal)
+
+        geometry = ["s_full", "s_ghost1", "s_ghost2", "outer_diameter_full", "t_full", "z_full", "rho_full"]
+        self.declare_partials(["shell_mass", "shell_z_cg", "shell_cost"], geometry + ["outfitting_full"])
+        self.declare_partials("labor_hours", geometry)
+        self.declare_partials("shell_cost", ["unit_cost_full", "labor_cost_rate", "painting_cost_rate"])
+        self.declare_partials("shell_mass", "shell_mass_user")
+        for wrt in geometry + ["outfitting_full", "shell_mass_user"]:  # the products of inertia are zero
+            size = self._var_rel2meta[wrt]["size"]
+            self.declare_partials("shell_I_base", wrt, rows=np.repeat(np.arange(3), size), cols=np.tile(np.arange(size), 3))
+
+    @staticmethod
+    def _by_section(Rb, Rt, t, H):
+        """Properties of each section, and its labor time except for the part that depends on the total mass."""
+        cutLengths, theta_F = can_fabrication(Rb, Rt, H)
+        R_ave = 0.5 * (Rb + Rt)
+        seam = 2 * np.pi * Rb * (np.arange(Rb.size) > 0)  # weld to the section below
+        cut, theta_F, R, seam, thick = (v[:, np.newaxis] for v in (cutLengths, theta_F, R_ave, seam, t))
+        nothing = np.zeros(thick.shape)
+        return {
+            "V": frustum.frustumShellVol(Rb, Rt, t, H),
+            "cg": frustum.frustumShellCG(Rb, Rt, t, H),
+            "Izz": frustum.frustumShellIzz(Rb, Rt, t, H),
+            "Ixx": frustum.frustumShellIxx(Rb, Rt, t, H),
+            "area": 2 * np.pi * R_ave * H,
+            "labor": manufacture.steel_cutting_plasma_time(cut, thick, axis=1)
+            + manufacture.steel_rolling_time(theta_F, R, thick, axis=1)
+            + manufacture.steel_butt_welding_time(0.0, 1, nothing, cut, thick, axis=1)
+            + manufacture.steel_butt_welding_time(0.0, 1, nothing, seam, thick, axis=1),
+        }
+
+    def compute_partials(self, inputs, partials):
+        s_full, d, z = inputs["s_full"], inputs["outer_diameter_full"], inputs["z_full"]
+        s_ghost1, s_ghost2 = inputs["s_ghost1"][0], inputs["s_ghost2"][0]
+        n = d.size - 1
+
+        # Cross sections.  Ghost sections have fixed properties, and a multiple of the stiffness of the material
+        x = [0.5 * (d[:-1] + d[1:]), inputs["t_full"]]
+        _, (dD, dt) = section_partials(cs.Tube, x, self.SECTION.values())
+        real = ~((s_full[1:] < s_ghost1) & (s_ghost1 > 0.0) | (s_full[:-1] > s_ghost2) & (s_ghost2 < 1.0))
+        partials["section_D", "outer_diameter_full"] = 0.5 * np.tile(real, 2)
+        partials["section_t", "t_full"] = real
+        for of, name in self.SECTION.items():
+            partials[of, "outer_diameter_full"] = 0.5 * np.tile(real * dD[name], 2)
+            partials[of, "t_full"] = real * dt[name]
+        partials["section_rho", "rho_full"] = real * inputs["outfitting_full"]
+        partials["section_rho", "outfitting_full"] = real * inputs["rho_full"]
+        for of, wrt in self.MATERIAL.items():
+            partials[of, wrt] = np.where(real, 1.0, 1e2)
+
+        # Grid with the ends of the ghost sections, as in compute
+        s_grid, source = np.unique(np.r_[s_ghost1, s_full, s_ghost2], return_index=True)
+        s_section = 0.5 * (s_grid[:-1] + s_grid[1:])
+        W, D = util.interp_weights(s_grid, s_full)
+        R, zz = W @ (0.5 * d), W @ z
+        geometry = [R[:-1], R[1:], None, np.diff(zz)]
+        pick = np.clip(np.searchsorted(s_full, s_section, side="right") - 1, 0, n - 1)  # section of each interval
+        solid = (s_section >= s_ghost1) & (s_section <= s_ghost2)
+        t, coeff, k_m = (inputs[k][pick] for k in ("t_full", "outfitting_full", "unit_cost_full"))
+        rho = inputs["rho_full"][pick] * solid
+        geometry[2] = t
+
+        y = self._by_section(*geometry)
+        dy = []
+        with np.complex_step():
+            for i in range(4):
+                v = self._by_section(*[g + 1j * STEP * (i == k) for k, g in enumerate(geometry)])
+                dy.append({k: v[k].imag / STEP for k in v})
+
+        k_f, k_p = inputs["labor_cost_rate"][0], inputs["painting_cost_rate"][0]
+        k_e, e_f, e_fo, waste, theta_A, theta_p = 0.064, 15.9, 26.9, 1.21, 2.0, 2.0
+        share = 1.0 + 0.118 / (1.0 - 0.118)
+        nsec = t.size
+        mass, mshell = coeff * rho * y["V"], rho * y["V"]
+        total, total_shell = mass.sum(), mshell.sum()
+        cm = zz[:-1] + y["cg"]
+        z_cg = cm @ mass / total
+        arm = cm - zz[0]
+        Ixx, Izz = np.sum(coeff * rho * y["Ixx"] + mass * arm**2), np.sum(coeff * rho * y["Izz"])
+        user = inputs["shell_mass_user"][0]
+        scale = 1.0 if user == 0.0 else user / total
+        per_mass = k_m * (waste + 1.5 * (coeff - 1.0)) + k_e * (e_f + e_fo * (coeff - 1.0))
+        weld = theta_A * np.sqrt(nsec / total_shell)
+
+        def gradient(dm=0.0, dcm=0.0, dIxx=0.0, dIzz=0.0, dmshell=0.0, dlabor=0.0, dcost=0.0):
+            """Rows with derivatives of mass, z_cg, Ixx, Izz, labor time and cost for changes in each section."""
+            dscale = 0.0 if user == 0.0 else -scale / total * dm
+            dlabor = dlabor + weld * dmshell
+            rows = (
+                dm if user == 0.0 else 0.0,
+                ((cm - z_cg) * dm + mass * dcm) / total,
+                scale * (dIxx + arm**2 * dm + 2.0 * mass * arm * dcm) + dscale * Ixx,
+                scale * dIzz + dscale * Izz,
+                dlabor,
+                share * (per_mass * dmshell + dcost + k_f * dlabor),
+            )
+            return np.array([v * np.ones(nsec) for v in rows])
+
+        geo = [
+            gradient(
+                dm=coeff * rho * v["V"], dcm=v["cg"], dIxx=coeff * rho * v["Ixx"], dIzz=coeff * rho * v["Izz"],
+                dmshell=rho * v["V"], dlabor=v["labor"], dcost=2.0 * theta_p * k_p * v["area"],
+            )  # fmt: skip
+            for v in dy
+        ]
+        by_section = {
+            "t_full": geo[2],
+            "rho_full": solid * gradient(dm=coeff * y["V"], dIxx=coeff * y["Ixx"], dIzz=coeff * y["Izz"], dmshell=y["V"]),
+            "outfitting_full": gradient(dm=mshell, dIxx=rho * y["Ixx"], dIzz=rho * y["Izz"], dcost=(1.5 * k_m + k_e * e_fo) * mshell),
+            "unit_cost_full": gradient(dcost=(waste + 1.5 * (coeff - 1.0)) * mshell),
+        }
+        J = {}
+        for wrt, v in by_section.items():
+            J[wrt] = np.zeros((6, n))
+            np.add.at(J[wrt].T, pick, v.T)
+
+        # Radius and height at the points of the grid
+        dR, dz = np.zeros((6, s_grid.size)), np.zeros((6, s_grid.size))
+        dR[:, :-1], dz[:, :-1] = geo[0], gradient(dcm=1.0) - geo[3]
+        dR[:, 1:] += geo[1]
+        dz[:, 1:] += geo[3]
+        dz[2, 0] -= 2.0 * scale * mass @ arm
+        J["outer_diameter_full"] = 0.5 * dR @ W
+        J["z_full"] = dz @ W
+        ds = dR * (D @ (0.5 * d)) + dz * (D @ z)
+        by_source = np.zeros((6, n + 3))
+        by_source[:, source] = ds
+        J["s_full"] = by_source[:, 1:-1] - ds @ W
+        J["s_ghost1"], J["s_ghost2"] = by_source[:, :1], by_source[:, -1:]
+
+        for wrt, v in J.items():
+            partials["shell_cost", wrt] = v[5]
+            if wrt == "unit_cost_full":
+                continue
+            partials["shell_mass", wrt], partials["shell_z_cg", wrt] = v[0], v[1]
+            partials["shell_I_base", wrt] = v[[2, 2, 3]].ravel()
+            if wrt != "outfitting_full":
+                partials["labor_hours", wrt] = v[4] / 60.0
+        labor = y["labor"].sum() + 2.0 * theta_A * np.sqrt(nsec * total_shell)
+        partials["shell_cost", "labor_cost_rate"] = share * labor
+        partials["shell_cost", "painting_cost_rate"] = share * 2.0 * theta_p * y["area"].sum()
+        partials["shell_mass", "shell_mass_user"] = 0.0 if user == 0.0 else 1.0
+        partials["shell_I_base", "shell_mass_user"] = 0.0 if user == 0.0 else np.r_[Ixx, Ixx, Izz] / total
 
 
 class MemberComplex(ExplicitComponent):
@@ -1251,7 +1735,37 @@ class MemberComplex(ExplicitComponent):
         self.add_output("section_TorsC", NULL * np.ones(MEMMAX), units="m**3")
         self.add_output("section_sigma_y", NULL * np.ones(MEMMAX), units="Pa")
 
+    def setup_partials(self):
+        size = self._var_rel2meta
+        inputs, outputs = ([k for k in self._var_rel_names[io] if size[k]["size"] > 0] for io in ("input", "output"))
+        material = {"E_full": "section_E", "G_full": "section_G", "sigma_y_full": "section_sigma_y"}
+        cost = [k for k in outputs if k.endswith("_cost")]
+        mass = [k for k in outputs if k.endswith(("_mass", "_I_base"))] + ["I_total"]
+        special = {k: [v] for k, v in material.items()}
+        for k in ("E_full", "sigma_y_full"):
+            special[k] += ["constr_flange_compactness", "constr_web_compactness"]
+        for k in ("unit_cost_full", "labor_cost_rate", "painting_cost_rate", "ballast_unit_cost"):
+            special[k] = cost
+        for k in ("joint1", "joint2"):
+            special[k] = ["center_of_mass", "nodes_xyz_all"]
+        special["total_mass_user"] = mass
+
+        # The other inputs change the geometry or the mass.  The number and the order of the nodes depend on their values
+        others = [k for k in outputs if k not in material.values()]
+        for wrt in inputs:
+            self.declare_partials(special.get(wrt, others), wrt, method="cs")
+
+    def node(self, s):
+        """The key of the node at s if there is one.  The imaginary part of the complex step does not make another node."""
+        if np.iscomplexobj(s):
+            idx = self.sections.bisect_left(np.complex128(complex(np.real(s), -np.inf)))
+            if idx < len(self.sections) and np.real(self.sections.keys()[idx]) == np.real(s):
+                return self.sections.keys()[idx]
+        return s
+
     def add_node(self, s_new):
+        s_new = self.node(s_new)
+
         # Quit if node already exists
         if s_new in self.sections:
             # print('Node already exists,',s_new)
@@ -1266,6 +1780,7 @@ class MemberComplex(ExplicitComponent):
         self.sections[s_new] = copy.copy(self.sections[keys_orig[idx]])
 
     def insert_section(self, s0, s1, cross_section0):
+        s0, s1 = self.node(s0), self.node(s1)
         idx0 = self.sections.bisect_left(s0)
         idx1 = self.sections.bisect_left(s1)
         keys_orig = self.sections.keys()
@@ -1325,7 +1840,7 @@ class MemberComplex(ExplicitComponent):
         th_stiffener = make_float(inputs["axial_stiffener_spacing"])
 
         # Number of axial stiffeners
-        n_stiff = 0 if th_stiffener == 0.0 else 2 * np.pi / th_stiffener
+        n_stiff = 0 if np.real(th_stiffener) == 0.0 else 2 * np.pi / th_stiffener
 
         # Outer and inner radius of web by section
         if self.shape == "circular":
@@ -1359,21 +1874,21 @@ class MemberComplex(ExplicitComponent):
 
         # Add sections for structural analysis
         if self.shape == "circular":
+            tube = {name: getattr(cs.Tube(d_sec, t_full), name) for name in ("Area", "Ixx", "J0", "Asx", "TorsConst")}
             for k in range(len(s_full) - 1):
-                itube = cs.Tube(d_sec[k], t_full[k])
                 iprop = CircCrossSection(
                     D=d_sec[k],
                     t= t_full[k] + t_eff[k],
-                    A= itube.Area + A_stiff,
-                    Ixx= itube.Ixx + Ix_stiff[k],
-                    Iyy= itube.Iyy + Ix_stiff[k],
-                    J0= itube.J0 + Iz_stiff[k],
-                    Asx=itube.Asx,
-                    Asy=itube.Asy,
+                    A= tube["Area"][k] + A_stiff,
+                    Ixx= tube["Ixx"][k] + Ix_stiff[k],
+                    Iyy= tube["Ixx"][k] + Ix_stiff[k],
+                    J0= tube["J0"][k] + Iz_stiff[k],
+                    Asx=tube["Asx"][k],
+                    Asy=tube["Asx"][k],
                     rho= coeff[k] * rho[k],
                     E=Emat[k],
                     G=Gmat[k],
-                    TorsC=itube.TorsConst,
+                    TorsC=tube["TorsConst"][k],
                     sigy=sigymat[k],
                 )
                 self.add_section(s_full[k], s_full[k + 1], iprop)
@@ -1400,17 +1915,17 @@ class MemberComplex(ExplicitComponent):
                 self.add_section(s_full[k], s_full[k + 1], iprop)
 
         # Adjust for ghost sections
-        if s_ghost1 > 0.0:
+        if np.real(s_ghost1) > 0.0:
             self.add_node(s_ghost1)
             for s in self.sections:
-                if s >= s_ghost1:
+                if np.real(s) >= np.real(s_ghost1):
                     break
                 self.sections[s].make_ghost()
 
-        if s_ghost2 < 1.0:
+        if np.real(s_ghost2) < 1.0:
             self.add_node(s_ghost2)
             for s in self.sections:
-                if s < s_ghost2 or s == 1.0:
+                if np.real(s) < np.real(s_ghost2) or np.real(s) == 1.0:
                     continue
                 self.sections[s].make_ghost()
 
@@ -1743,7 +2258,7 @@ class MemberComplex(ExplicitComponent):
         w_flange = make_float(inputs["ring_stiffener_flange_width"])
         L_stiffener = make_float(inputs["ring_stiffener_spacing"])
 
-        n_stiff = 0 if L_stiffener == 0.0 else int(np.floor(1 / L_stiffener))
+        n_stiff = 0 if np.real(L_stiffener) == 0.0 else int(np.floor(1 / L_stiffener))
         if n_stiff == 0 or w_flange == 0.0:
             return
 
@@ -1788,7 +2303,7 @@ class MemberComplex(ExplicitComponent):
         outputs["stiffener_radius_ratio"] = NULL * np.ones(MEMMAX)
         outputs["stiffener_radius_ratio"][:n_stiff] = (h_web + t_flange + twall_stiff) / R_od_stiff
         # "compactness" check on stiffener geometry (must be >= 1)
-        fact = np.sqrt(E / sigma_y).min()
+        fact = -util.largest(-np.sqrt(E / sigma_y))
         outputs["constr_flange_compactness"] = 0.375 * (t_flange / (0.5 * w_flange)) * fact
         outputs["constr_web_compactness"] = 1.0 * (t_web / h_web) * fact
 
@@ -1800,22 +2315,22 @@ class MemberComplex(ExplicitComponent):
         R_fi = R_fo - t_flange
 
         # Make stiffener sections
+        ishell = cs.Tube(2 * R_od_stiff, twall_stiff)
+        iweb = cs.Tube(2 * R_wo, h_web)
+        iflange = cs.Tube(2 * R_fo, t_flange)
+        ring = {name: getattr(ishell, name) + getattr(iflange, name) + getattr(iweb, name) * web_frac for name in ("Area", "Ixx", "J0", "Asx")}
+        # Find effective thickness for OpenFAST
+        t_eff = R_od_stiff - np.sqrt(R_od_stiff**2 - ring["Area"] / np.pi)
         for k in range(n_stiff):
-            ishell = cs.Tube(2 * R_od_stiff[k], twall_stiff[k])
-            iweb = cs.Tube(2 * R_wo[k], h_web)
-            iflange = cs.Tube(2 * R_fo[k], t_flange)
-            Ak = ishell.Area + iflange.Area + iweb.Area * web_frac
-            # Find effective thickness for OpenFAST
-            t_eff = R_od_stiff[k] - np.sqrt(R_od_stiff[k] ** 2 - Ak / np.pi)
             iprop = CircCrossSection(
                 D=2 * R_od_stiff[k],
-                t=t_eff,
-                A=Ak,
-                Ixx=ishell.Ixx + iflange.Ixx + iweb.Ixx * web_frac,
-                Iyy=ishell.Iyy + iflange.Iyy + iweb.Iyy * web_frac,
-                J0=ishell.J0 + iflange.J0 + iweb.J0 * web_frac,
-                Asx=ishell.Asx + iflange.Asx + iweb.Asx * web_frac,
-                Asy=ishell.Asy + iflange.Asy + iweb.Asy * web_frac,
+                t=t_eff[k],
+                A=ring["Area"][k],
+                Ixx=ring["Ixx"][k],
+                Iyy=ring["Ixx"][k],
+                J0=ring["J0"][k],
+                Asx=ring["Asx"][k],
+                Asy=ring["Asx"][k],
                 rho=coeff_stiff[k] * rho_stiff[k],
                 E=E_stiff[k],
                 G=G_stiff[k],
@@ -1925,11 +2440,11 @@ class MemberComplex(ExplicitComponent):
 
             # Augment density for these sections (should already be bulkheads at boundaries)
             for s in self.sections:
-                if s >= s_ballast[k, 0] and s < s_ballast[k, 1]:
+                if np.real(s) >= np.real(s_ballast[k, 0]) and np.real(s) < np.real(s_ballast[k, 1]):
                     self.sections[s].rho += m_ballast[k] / self.sections[s].A / H
 
             # If permanent ballast, compute mass properties, but have to find where ballast extends to in cavity
-            if V_ballast[k] > 0.0:
+            if np.real(V_ballast[k]) > 0.0:
                 s_end[k] = np.interp(V_ballast[k], np.cumsum(np.r_[0, V_pts]), sinterp)
                 z_end = np.interp(V_ballast[k], np.cumsum(np.r_[0, V_pts]), zpts)
                 zpts = np.linspace(zpts[0], z_end, npts)
@@ -2010,11 +2525,11 @@ class MemberComplex(ExplicitComponent):
 
             # Augment density for these sections (should already be bulkheads at boundaries)
             for s in self.sections:
-                if s >= s_ballast[k, 0] and s < s_ballast[k, 1]:
+                if np.real(s) >= np.real(s_ballast[k, 0]) and np.real(s) < np.real(s_ballast[k, 1]):
                     self.sections[s].rho += m_ballast[k] / self.sections[s].A / H
 
             # If permanent ballast, compute mass properties, but have to find where ballast extends to in cavity
-            if V_ballast[k] > 0.0:
+            if np.real(V_ballast[k]) > 0.0:
                 s_end[k] = np.interp(V_ballast[k], np.cumsum(np.r_[0, V_pts]), sinterp)
                 z_end = np.interp(V_ballast[k], np.cumsum(np.r_[0, V_pts]), zpts)
                 zpts = np.linspace(zpts[0], z_end, npts)
@@ -2095,7 +2610,7 @@ class MemberComplex(ExplicitComponent):
 
         # User override options
         mass_user = make_float(inputs["total_mass_user"])
-        coeff_user = 1.0 if mass_user == 0.0 else mass_user/m_total
+        coeff_user = 1.0 if np.real(mass_user) == 0.0 else mass_user/m_total
         m_total *= coeff_user
         I_total *= coeff_user
         m_ballast *= coeff_user
@@ -2179,27 +2694,56 @@ class MemberComplex(ExplicitComponent):
             b_grid = np.interp(s_grid, s_full, side_length_b_full)
             outputs["nodes_r_all"][:n_nodes] = 0.5 * np.maximum(a_grid, b_grid) # This theorectically is used as rigid radii in frame3DD, approx using max(a,b)
 
-        for k, s in enumerate(s_grid):
-            if s == s_grid[-1]:
-                continue
-            self.sections[s].make_float()
-            if self.shape == "circular":
-                outputs["section_D"][k] = self.sections[s].D
-            elif self.shape == "rectangular":
-                outputs["section_a"][k] = self.sections[s].a
-                outputs["section_b"][k] = self.sections[s].b
-            outputs["section_t"][k] = self.sections[s].t
-            outputs["section_A"][k] = self.sections[s].A
-            outputs["section_Asx"][k] = self.sections[s].Asx
-            outputs["section_Asy"][k] = self.sections[s].Asy
-            outputs["section_rho"][k] = self.sections[s].rho
-            outputs["section_Ixx"][k] = self.sections[s].Ixx
-            outputs["section_Iyy"][k] = self.sections[s].Iyy
-            outputs["section_J0"][k] = self.sections[s].J0
-            outputs["section_E"][k] = self.sections[s].E
-            outputs["section_G"][k] = self.sections[s].G
-            outputs["section_TorsC"][k] = self.sections[s].TorsC
-            outputs["section_sigma_y"][k] = self.sections[s].sigy
+        sections = [self.sections[s] for s in s_grid[:-1]]
+        for section in sections:
+            section.make_float()
+        names = {"section_" + k: k for k in ("t", "A", "Asx", "Asy", "rho", "Ixx", "Iyy", "J0", "E", "G", "TorsC")}
+        names["section_sigma_y"] = "sigy"
+        names.update({"section_D": "D"} if self.shape == "circular" else {"section_a": "a", "section_b": "b"})
+        for name, attribute in names.items():
+            outputs[name][: n_nodes - 1] = np.array([getattr(section, attribute) for section in sections])
+
+
+def declare_hydro_partials(comp, lengths):
+    """Partials of the outputs that MemberHydro and RectangularMemberHydro share, for the names of the inputs with side lengths."""
+    n = comp.options["n_full"]
+    nodes = np.arange(n)
+    comp.declare_partials("z_dim", "s_full", rows=nodes, cols=nodes)
+    comp.declare_partials("z_dim", ["joint1", "joint2"], rows=nodes, cols=np.full(n, 2))
+
+    submerged = ["displacement", "buoyancy_force", "center_of_buoyancy", "Awater", "Iwaterx", "Iwatery", "added_mass"]
+    comp.declare_partials(submerged, ["s_full", "z_full", "s_ghost1", "s_ghost2"] + lengths)
+    comp.declare_partials(["buoyancy_force", "added_mass"], "rho_water")
+    comp.declare_partials(["center_of_buoyancy", "waterline_centroid"], ["joint1", "joint2"])
+    comp.declare_partials("waterline_centroid", "s_full")
+    # Only the height of the nodes matters, and only close to the water surface
+    for of in submerged + ["waterline_centroid"]:
+        size = comp._var_rel2meta[of]["size"]
+        comp.declare_partials(of, "nodes_xyz", rows=np.repeat(np.arange(size), n), cols=np.tile(3 * nodes + 2, size))
+
+
+def hydro_partials(comp, inputs, partials, lengths):
+    """Partials declared by declare_hydro_partials: complex steps for the submerged part, and none for members in the air."""
+    s, dz = inputs["s_full"], inputs["joint2"][2] - inputs["joint1"][2]
+    partials["z_dim", "s_full"] = dz
+    partials["z_dim", "joint1"], partials["z_dim", "joint2"] = 1.0 - s, s
+
+    z = inputs["nodes_xyz"][:, 2]
+    wet = z.min() < 0.0
+    crossing = np.where((z[:-1] < 0.0) != (z[1:] < 0.0))[0]
+    for wrt in ["s_full", "z_full", "s_ghost1", "s_ghost2", "rho_water", "joint1", "joint2", "nodes_xyz"] + lengths:
+        of = [k for k in comp._var_rel_names["output"] if (k, wrt) in partials and k not in ("z_dim", "d_eff")]
+        size = inputs[wrt].size
+        J = {k: np.zeros((comp._var_rel2meta[k]["size"], size)) for k in of}
+        entries = range(size) if wrt != "nodes_xyz" else 3 * np.unique(np.r_[crossing, crossing + 1]) + 2
+        for i in entries if wet else []:
+            e = np.zeros(size)
+            e[i] = 1.0
+            dy = comp.directional_derivative(inputs, {wrt: e.reshape(inputs[wrt].shape)})
+            for k in of:
+                J[k][:, i] = dy[k].ravel()
+        for k in of:
+            partials[k, wrt] = J[k] if wrt != "nodes_xyz" else J[k][:, 2::3].ravel()
 
 
 class MemberHydro(ExplicitComponent):
@@ -2288,6 +2832,7 @@ class MemberHydro(ExplicitComponent):
         xyz1 = inputs["joint2"]
         dxyz = xyz1 - xyz0
         xyz = inputs["nodes_xyz"]
+        z_node = np.real(xyz[:, 2])
 
         if np.real(dxyz[2]) < 0:
             raise Exception(f'FloatingSE assumes members go from bottom to top, but joint1 (z = {xyz0[2]}) is above joint2 (z = {xyz1[2]}).')
@@ -2299,14 +2844,14 @@ class MemberHydro(ExplicitComponent):
 
         # Compute volume of each section and mass of displaced water by section
         # Find the radius at the waterline so that we can compute the submerged volume as a sum of frustum sections
-        if xyz[:, 2].min() < 0.0 and xyz[:, 2].max() > 0.0:
+        if z_node.min() < 0.0 and z_node.max() > 0.0:
             # np.interp assumes that xyz[:, 2] is increasing, hence the exception above
             s_waterline = np.interp(0.0, xyz[:, 2], s_full)
-            ind = np.where(xyz[:, 2] < 0.0)[0]
+            ind = np.where(z_node < 0.0)[0]
             s_under = np.r_[s_full[ind], s_waterline]
             waterline = True
             outputs["waterline_centroid"] = (xyz0 + s_waterline * dxyz)[:2]
-        elif xyz[:, 2].max() < 0.0:
+        elif z_node.max() < 0.0:
             s_under = s_full
             waterline = False
             r_waterline = 0.0
@@ -2315,9 +2860,9 @@ class MemberHydro(ExplicitComponent):
             return
 
         # Make sure we account for overlaps
-        if s_under[0] < s_ghost1:
+        if np.real(s_under[0]) < np.real(s_ghost1):
             s_under = np.unique(np.r_[s_ghost1, np.maximum(s_ghost1, s_under)])
-        if s_under[-1] > s_ghost2:
+        if np.real(s_under[-1]) > np.real(s_ghost2):
             s_under = np.unique(np.r_[np.minimum(s_ghost2, s_under), s_ghost2])
 
         # Get geometry of valid sections
@@ -2357,7 +2902,7 @@ class MemberHydro(ExplicitComponent):
         m_a[:2] = rho_water * V_under_tot  # A11 surge, A22 sway
 
         # Lxy = np.sqrt((xyz[:, 0].max() - xyz[:, 0].min()) ** 2 + (xyz[:, 1].max() - xyz[:, 1].min()) ** 2)
-        D = 2 * r_under.max()
+        D = 2 * util.largest(r_under)
         # Lxy = np.maximum(Lxy, D)
         m_a[2] = (1.0 / 6.0) * rho_water * D**3.0  # A33 heave * Lxy *
         try:
@@ -2371,6 +2916,25 @@ class MemberHydro(ExplicitComponent):
             )  # A44 roll, A55 pitch
         m_a[5] = 0.0  # A66 yaw
         outputs["added_mass"] = m_a
+
+    def setup_partials(self):
+        declare_hydro_partials(self, ["outer_diameter_full"])
+        nodes = np.arange(self.options["n_full"])
+        self.declare_partials("d_eff", "outer_diameter_full", rows=nodes, cols=nodes)
+        self.declare_partials("d_eff", ["joint1", "joint2"])
+
+    def compute_partials(self, inputs, partials):
+        hydro_partials(self, inputs, partials, ["outer_diameter_full"])
+
+        d, dxyz = inputs["outer_diameter_full"], inputs["joint2"] - inputs["joint1"]
+        height = 1e-8 + dxyz[2]
+        slope = dxyz[0] / height
+        tilt = np.arctan(slope)
+        partials["d_eff", "outer_diameter_full"] = 1.0 / np.cos(tilt)
+        dtilt = np.array([1.0, 0.0, -slope]) / height / (1.0 + slope**2)
+        J = np.outer(d, np.sin(tilt) / np.cos(tilt) ** 2 * dtilt)
+        partials["d_eff", "joint2"], partials["d_eff", "joint1"] = J, -J
+
 
 class RectangularMemberHydro(ExplicitComponent):
     """
@@ -2463,6 +3027,7 @@ class RectangularMemberHydro(ExplicitComponent):
         xyz1 = inputs["joint2"]
         dxyz = xyz1 - xyz0
         xyz = inputs["nodes_xyz"]
+        z_node = np.real(xyz[:, 2])
 
         # Dimensions away from vertical
         tilt = np.arctan(dxyz[0] / (1e-8 + dxyz[2]))
@@ -2471,13 +3036,13 @@ class RectangularMemberHydro(ExplicitComponent):
 
         # Compute volume of each section and mass of displaced water by section
         # Find the radius at the waterline so that we can compute the submerged volume as a sum of frustum sections
-        if xyz[:, 2].min() < 0.0 and xyz[:, 2].max() > 0.0:
+        if z_node.min() < 0.0 and z_node.max() > 0.0:
             s_waterline = np.interp(0.0, xyz[:, 2], s_full)
-            ind = np.where(xyz[:, 2] < 0.0)[0]
+            ind = np.where(z_node < 0.0)[0]
             s_under = np.r_[s_full[ind], s_waterline]
             waterline = True
             outputs["waterline_centroid"] = (xyz0 + s_waterline * dxyz)[:2]
-        elif xyz[:, 2].max() < 0.0:
+        elif z_node.max() < 0.0:
             s_under = s_full
             waterline = False
             a_waterline = 0.0
@@ -2487,9 +3052,9 @@ class RectangularMemberHydro(ExplicitComponent):
             return
 
         # Make sure we account for overlaps
-        if s_under[0] < s_ghost1:
+        if np.real(s_under[0]) < np.real(s_ghost1):
             s_under = np.unique(np.r_[s_ghost1, np.maximum(s_ghost1, s_under)])
-        if s_under[-1] > s_ghost2:
+        if np.real(s_under[-1]) > np.real(s_ghost2):
             s_under = np.unique(np.r_[np.minimum(s_ghost2, s_under), s_ghost2])
 
         # Get geometry of valid sections
@@ -2567,6 +3132,13 @@ class RectangularMemberHydro(ExplicitComponent):
             m_a[5] = np.trapz(1.0/8.0*rho_water*np.pi*(a_under**2-b_under**2)**2,z_under) # A66 yaw
         outputs["added_mass"] = m_a
 
+    def setup_partials(self):
+        declare_hydro_partials(self, ["side_length_a_full", "side_length_b_full"])
+
+    def compute_partials(self, inputs, partials):
+        hydro_partials(self, inputs, partials, ["side_length_a_full", "side_length_b_full"])
+
+
 class Global2MemberLoads(ExplicitComponent):
     """
     Converts the loading from the global c.s. to the member (element) c.s.
@@ -2635,7 +3207,7 @@ class Global2MemberLoads(ExplicitComponent):
         xyz1 = inputs["joint2"]
         dxyz = xyz1 - xyz0
         if memmax:
-            nnode = np.where(inputs["s_all"] == NULL)[0][0]
+            nnode = np.where(np.real(inputs["s_all"]) == NULL)[0][0]
             s_grid = inputs["s_all"][:nnode]
 
             # Put global loads on denser grid
@@ -2675,6 +3247,47 @@ class Global2MemberLoads(ExplicitComponent):
 
         qdyn[:nnode] = qdyn_g
         outputs["qdyn"] = qdyn
+
+    def setup_partials(self):
+        nodes = np.arange(self.options["n_full"])
+        forces, loads = ["Px", "Py", "Pz"], ["Px_global", "Py_global", "Pz_global"]
+        self.declare_partials(forces, ["joint1", "joint2"])
+        if self.options["memmax"]:
+            self.declare_partials(forces, loads + ["s_full"])
+            self.declare_partials("qdyn", ["qdyn_global", "s_full"])
+            self.declare_partials(forces + ["qdyn"], "s_all", rows=np.arange(MEMMAX), cols=np.arange(MEMMAX))
+        else:
+            self.declare_partials(forces, loads, rows=nodes, cols=nodes)
+            self.declare_partials("qdyn", "qdyn_global", rows=nodes, cols=nodes, val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        memmax = self.options["memmax"]
+        P = np.c_[inputs["Px_global"], inputs["Py_global"], inputs["Pz_global"]]
+        dxyz = inputs["joint2"] - inputs["joint1"]
+        unit_x = np.array([1.0, 0.0, 0.0])
+        R = util.rotate_align_vectors(dxyz, unit_x)
+        with np.complex_step():
+            dR = [util.rotate_align_vectors(dxyz + 1j * STEP * e, unit_x).imag / STEP for e in np.eye(3)]
+
+        # W puts the loads on the nodes of the member.  Its rows after the last node are zero
+        if memmax:
+            s_all, s_full = inputs["s_all"], inputs["s_full"]
+            nnode = np.where(s_all == NULL)[0][0]
+            W, D = np.zeros((MEMMAX, s_full.size)), np.zeros((MEMMAX, s_full.size))
+            W[:nnode], D[:nnode] = util.interp_weights(s_all[:nnode], s_full)
+            P_nodes, slopes = W @ P, D @ np.c_[P @ R.T, inputs["qdyn_global"]]
+            partials["qdyn", "qdyn_global"] = W
+            for k, of in enumerate(("Px", "Py", "Pz", "qdyn")):
+                partials[of, "s_all"] = slopes[:, k]
+                partials[of, "s_full"] = -slopes[:, [k]] * W
+        else:
+            P_nodes = P
+
+        for k, of in enumerate(("Px", "Py", "Pz")):
+            for j, wrt in enumerate(("Px_global", "Py_global", "Pz_global")):
+                partials[of, wrt] = R[k, j] * W if memmax else R[k, j]
+            partials[of, "joint2"] = J = np.stack([P_nodes @ v[k] for v in dR], axis=1)
+            partials[of, "joint1"] = -J
 
 
 class LoadMux(ExplicitComponent):
@@ -2741,6 +3354,14 @@ class LoadMux(ExplicitComponent):
         outputs["Py"] = Py.reshape((n_dlc, -1)).T
         outputs["Pz"] = Pz.reshape((n_dlc, -1)).T
         outputs["qdyn"] = qdyn.reshape((n_dlc, -1)).T
+
+    def setup_partials(self):
+        n_dlc = self.options["n_dlc"]
+        nodes = np.arange(MEMMAX if self.options["memmax"] else self.options["n_full"])
+        for k in range(n_dlc):
+            lc = "" if n_dlc == 1 else str(k + 1)
+            for load in ("Px", "Py", "Pz", "qdyn"):
+                self.declare_partials(load, f"lc{lc}:{load}", rows=nodes * n_dlc + k, cols=nodes, val=1.0)
 
 
 class CylinderPostFrame(ExplicitComponent):
@@ -2855,6 +3476,19 @@ class CylinderPostFrame(ExplicitComponent):
         self.add_output("constr_global_buckling", np.zeros((n_full - 1, n_dlc)))
 
     def compute(self, inputs, outputs):
+        for name, v in self.checks(inputs).items():
+            outputs[name] = v
+
+    def checks(self, inputs, column=None):
+        """All outputs, as a dictionary.
+
+        In the DNV method the sections depend on each other through a few values of the whole column: its length, the
+        mean stresses and the buckling limit.  For derivatives compute_partials gives them in column, a list with a
+        dictionary for each load case.  Then each section only depends on its own inputs, and there are two more results:
+        the "bending" stress, and the "margin" of each section at its buckling limit, which has to stay zero.
+        """
+        outputs = {}
+
         # Unpack some variables
         n_dlc = self.options["n_dlc"]
         sigma_y = np.tile(inputs["sigma_y_full"], (n_dlc, 1)).T
@@ -2913,7 +3547,7 @@ class CylinderPostFrame(ExplicitComponent):
 
         shell_buckling = np.zeros(axial_stress.shape)
         global_buckling = np.zeros(axial_stress.shape)
-        if self.options["modeling_options"]["buckling_method"].lower().find("euro") >= 0:
+        if self.eurocode:
             # Use Euro-code method
             L_buckling = L_buckling * np.ones(axial_stress.shape)
             hoop_euro = util_euro.hoopStressEurocode(d_sec, t, L_buckling, hoop_stress)
@@ -2952,15 +3586,170 @@ class CylinderPostFrame(ExplicitComponent):
                 I=Ixx[:,0],
             )
 
-            for k in range(n_dlc):
-                results = check.run_buckling_checks(
-                    Fz[:, k], M[:, k], hoop_stress[:, k], shear_stress[:, k]
-                )
-                shell_buckling[:, k] = results["Shell"]
-                global_buckling[:, k] = results["Global"]
+            if column is None:
+                for k in range(n_dlc):
+                    results = check.run_buckling_checks(
+                        Fz[:, k], M[:, k], hoop_stress[:, k], shear_stress[:, k]
+                    )
+                    shell_buckling[:, k] = results["Shell"]
+                    global_buckling[:, k] = results["Global"]
+            else:
+                outputs["bending"], outputs["margin"] = np.zeros(Fz.shape), np.zeros(Fz.shape)
+                for k, c in enumerate(column):
+                    check.length = c["length"]
+                    sigma_a, sigma_m = check.axial_stresses(Fz[:, k], M[:, k])
+                    shell_buckling[:, k] = check.utilization_shell(sigma_a, sigma_m, hoop_stress[:, k], shear_stress[:, k])
+                    global_buckling[:, k] = check.utilization_global(sigma_a, sigma_m, c["fak"])
+                    outputs["bending"][:, k] = sigma_m
+                    outputs["margin"][:, k] = check.utilization_shell(c["limit"], *c["means"]) - 1.0
 
         outputs["constr_shell_buckling"] = shell_buckling
         outputs["constr_global_buckling"] = global_buckling
+        return outputs
+
+    @property
+    def eurocode(self):
+        return self.options["modeling_options"]["buckling_method"].lower().find("euro") >= 0
+
+    def setup_partials(self):
+        n_dlc, n = self.options["n_dlc"], self.options["n_full"] - 1
+        axial = ["cylinder_Fz", "cylinder_Mxx", "cylinder_Myy", "section_A", "section_Iyy", "outer_diameter_full"]
+        shear = ["cylinder_Vx", "cylinder_Vy", "cylinder_Mzz", "section_Asx", "section_J0", "outer_diameter_full"]
+        hoop = ["qdyn", "outer_diameter_full", "t_full"]
+        stresses = axial + shear + hoop
+        self.depends = {"axial_stress": axial, "shear_stress": shear, "hoop_stress": hoop, "constr_stress": stresses + ["sigma_y_full"]}
+        column = ["cylinder_Fz", "cylinder_Mxx", "cylinder_Myy", "outer_diameter_full", "t_full", "E_full", "sigma_y_full"]
+        if self.eurocode:
+            self.depends["hoop_stress_euro"] = hoop
+            self.depends["constr_shell_buckling"] = stresses + ["E_full", "sigma_y_full"]
+            self.depends["constr_global_buckling"] = column
+            self.declare_partials("constr_global_buckling", "bending_height")
+        else:
+            shell = [k for k in shear + hoop if k not in column] + column + ["section_Ixx", "z_full", "G_full"]
+            self.depends["constr_shell_buckling"] = shell
+            self.depends["constr_global_buckling"] = shell + ["section_A"]
+
+        # Rows are sections and load cases.  Columns are sections or nodes, and load cases for the loads
+        section, case = (v.ravel() for v in np.mgrid[:n, :n_dlc])
+        rows = np.arange(n * n_dlc)
+        i, j, k = (v.ravel() for v in np.mgrid[:n, :n, :n_dlc])
+        for of, inputs in self.depends.items():
+            coupled = of == "constr_global_buckling" and not self.eurocode
+            for wrt in dict.fromkeys(inputs):
+                load = wrt == "qdyn" or wrt.startswith("cylinder")
+                if coupled and not load:
+                    self.declare_partials(of, wrt)
+                elif coupled and wrt == "qdyn":
+                    i2, j2, k2 = (v.ravel() for v in np.mgrid[:n, : n + 1, :n_dlc])
+                    self.declare_partials(of, wrt, rows=i2 * n_dlc + k2, cols=j2 * n_dlc + k2)
+                elif coupled:
+                    self.declare_partials(of, wrt, rows=i * n_dlc + k, cols=j * n_dlc + k)
+                elif wrt in self.NODAL:
+                    lower, step = (rows, n_dlc) if load else (section, 1)
+                    self.declare_partials(of, wrt, rows=np.r_[rows, rows], cols=np.r_[lower, lower + step])
+                else:
+                    self.declare_partials(of, wrt, rows=rows, cols=rows if load else section)
+
+    NODAL = ("z_full", "outer_diameter_full", "qdyn")
+
+    def _column(self, inputs):
+        """The values that couple the sections in the DNV method, for each load case, and derivatives of them."""
+        n_dlc, n = self.options["n_dlc"], self.options["n_full"] - 1
+        y = self.checks(inputs)
+        check = util_dnvgl.CylinderBuckling(
+            np.diff(inputs["z_full"]),
+            inputs["outer_diameter_full"],
+            inputs["t_full"],
+            E=inputs["E_full"],
+            G=inputs["G_full"],
+            sigma_y=inputs["sigma_y_full"],
+            gamma=self.options["modeling_options"]["gamma_f"] * self.options["modeling_options"]["gamma_b"],
+            A=inputs["section_A"],
+            I=inputs["section_Ixx"],
+        )
+        length = check.length
+        M = np.sqrt(inputs["cylinder_Mxx"] ** 2 + inputs["cylinder_Myy"] ** 2)
+        column = []
+        for k in range(n_dlc):
+            sigma_a, sigma_m = check.axial_stresses(inputs["cylinder_Fz"][:, k], M[:, k])
+            means = [np.mean(v) for v in (sigma_m, y["hoop_stress"][:, k], y["shear_stress"][:, k])]
+            limit = check.axial_limit(*means)
+            fak = check.mean_limit(limit)
+            with np.complex_step():
+                margins = []
+                for i in range(4):
+                    x = [v + 1j * STEP * (i == q) for q, v in enumerate([limit] + means)]
+                    margins.append(np.imag(check.utilization_shell(*x)) / STEP)
+                by_fak = np.imag(check.utilization_global(sigma_a, sigma_m, fak + 1j * STEP)) / STEP
+                check.length = length + 1j * STEP
+                by_length = np.imag(check.utilization_global(sigma_a, sigma_m, fak)) / STEP
+                check.length = length
+
+            # fak is the mean size of the limits, unless its lower bound is active.  Limits of zero are fixed
+            bounded = np.abs(limit).mean() < 0.01 * np.mean(inputs["sigma_y_full"])
+            free = (limit != 0.0) & (np.abs(check.utilization_shell(limit, *means) - 1.0) < 1e-6) & (not bounded)
+            by_margin = np.zeros(n)
+            by_margin[free] = -np.sign(limit[free]) / n / margins[0][free]
+            column.append(
+                dict(
+                    length=length, means=means, limit=limit, fak=fak, by_fak=by_fak, by_length=by_length, by_margin=by_margin,
+                    by_means=[by_margin @ v / n for v in margins[1:]], by_yield=0.01 / n if bounded else 0.0,
+                )
+            )  # fmt: skip
+        return column
+
+    def compute_partials(self, inputs, partials):
+        """One complex step per input, or two for values at nodes, changes all sections at once, because each section only
+        depends on its own values.  The coupling of the sections by the DNV method is added as a product of vectors."""
+        n_dlc, n = self.options["n_dlc"], self.options["n_full"] - 1
+        column = None if self.eurocode else self._column(inputs)
+        x = {k: inputs[k].astype(complex) for k in inputs}
+
+        def change(wrt, direction):
+            with np.complex_step():
+                y = self.checks({**x, wrt: inputs[wrt] + 1j * STEP * direction}, column)
+            return {k: np.imag(v) / STEP for k, v in y.items()}
+
+        def coupled(wrt, dy, dh):
+            """Derivatives of the global utilization in all sections, load cases last, for changes in one section."""
+            J = np.zeros((n, n, n_dlc))
+            J[np.arange(n), np.arange(n)] = dy["constr_global_buckling"]
+            for k, c in enumerate(column):
+                dfak = c["by_margin"] * dy["margin"][:, k]
+                for v, name in zip(c["by_means"], ("bending", "hoop_stress", "shear_stress")):
+                    dfak = dfak + v * dy[name][:, k]
+                if wrt == "sigma_y_full":
+                    dfak = dfak + c["by_yield"]
+                J[:, :, k] += np.outer(c["by_fak"], dfak) + np.outer(c["by_length"], dh * np.ones(n))
+            return J
+
+        for wrt in dict.fromkeys(k for v in self.depends.values() for k in v):
+            of = [k for k, v in self.depends.items() if wrt in v]
+            if wrt in self.NODAL:
+                # Even and odd nodes in turn, so that only one end of each section changes
+                even = np.arange(n + 1) % 2 == 0
+                shape = (-1,) + (1,) * (inputs[wrt].ndim - 1)
+                dy = [change(wrt, v.reshape(shape)) for v in (even, ~even)]
+                first = even[:-1, np.newaxis]
+                lower = {k: np.where(first, dy[0][k], dy[1][k]) for k in dy[0]}
+                upper = {k: np.where(first, dy[1][k], dy[0][k]) for k in dy[0]}
+            else:
+                lower, upper = change(wrt, 1.0), None
+
+            for k in of:
+                if k == "constr_global_buckling" and column is not None:
+                    dh = 1.0 if wrt == "z_full" else 0.0
+                    J = coupled(wrt, lower, -dh)
+                    if upper is not None:
+                        J = np.concatenate((J, np.zeros((n, 1, n_dlc))), axis=1)
+                        J[:, 1:] += coupled(wrt, upper, dh)
+                    load = wrt == "qdyn" or wrt.startswith("cylinder")
+                    partials[k, wrt] = J.ravel() if load else J.transpose(0, 2, 1).reshape(n * n_dlc, -1)
+                else:
+                    partials[k, wrt] = lower[k].ravel() if upper is None else np.r_[lower[k].ravel(), upper[k].ravel()]
+
+        if self.eurocode:
+            partials["constr_global_buckling", "bending_height"] = change("bending_height", 1.0)["constr_global_buckling"].ravel()
 
 
 class MemberBase(om.Group):

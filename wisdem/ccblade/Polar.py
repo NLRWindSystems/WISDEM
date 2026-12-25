@@ -1575,6 +1575,13 @@ def cl_linear_slope(alpha, cl, window=None, method="max", nInterp=721, inputInRa
 # --------------------------------------------------------------------------------}
 # --- Generic curve handling functions
 # --------------------------------------------------------------------------------{
+def _slope_through_zero(x, y):
+    """Least squares fit of y = slope x."""
+    if np.iscomplexobj(x) or np.iscomplexobj(y):  # lstsq takes complex conjugates, which is wrong for the complex step method
+        return np.sum(x * y) / np.sum(x * x)
+    return np.linalg.lstsq(x.reshape((-1, 1)), y.reshape((-1, 1)), rcond=None)[0][0][0]
+
+
 def _find_slope(x, y, xi=None, x0=None, window=None, method="max", opts=None, nInterp=721):
     """Find the slope of a curve at x=xi based on a given method.
     INPUTS:
@@ -1672,10 +1679,7 @@ def _find_slope(x, y, xi=None, x0=None, window=None, method="max", opts=None, nI
 
     elif method == "leastsquare":
         if x0 is not None:
-            try:
-                a = np.linalg.lstsq((x - x0).reshape((-1, 1)), y.reshape((-1, 1)), rcond=None)[0][0][0]
-            except:
-                a = np.linalg.lstsq((x - x0).reshape((-1, 1)), y.reshape((-1, 1)))[0][0][0]
+            a = _slope_through_zero(x - x0, y)
         else:
             p = np.polyfit(x, y, 1)
             a = p[0]
@@ -1717,8 +1721,8 @@ def _find_linear_region(x, y, nMin, x0=None):
         for j in range(iStart, n):
             iEnd = j + nMin
             if x0 is not None:
-                sl = np.linalg.lstsq(x[iStart:iEnd], y[iStart:iEnd], rcond=None)[0][0]
-                slp[iStart, j] = sl[0]
+                sl = _slope_through_zero(x[iStart:iEnd], y[iStart:iEnd])
+                slp[iStart, j] = sl
                 off[iStart, j] = x0
                 y_lin = x[iStart:iEnd] * sl
             else:

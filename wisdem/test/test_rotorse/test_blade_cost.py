@@ -1,11 +1,13 @@
 import os
 import unittest
 
+import numpy as np
 import openmdao.api as om
 
-from wisdem.rotorse.blade_cost import StandaloneBladeCost, initialize_omdao_prob
+from wisdem.rotorse.blade_cost import BladeCost, BladeSplit, StandaloneBladeCost, TotalBladeCosts, initialize_omdao_prob
 from wisdem.glue_code.gc_LoadInputs import WindTurbineOntologyPython
 from wisdem.glue_code.gc_PoseOptimization import PoseOptimization
+from wisdem.test.test_rotorse.test_rotor_structure import assert_partials
 
 wisdem_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
 example_dir02 = os.path.join(wisdem_dir, "examples", "02_reference_turbines")  # get path example 02_reference_turbines
@@ -52,6 +54,32 @@ class TestBC(unittest.TestCase):
         self.assertAlmostEqual(wt_opt["rc.cost_capital"][0], 8206.50453359744, places=accuracy)
         self.assertAlmostEqual(wt_opt["rc.blade_fixed_cost"][0], 44038.72286235109, places=accuracy)
         self.assertAlmostEqual(wt_opt["rc.total_blade_cost"][0], 175370.59988824045, places=accuracy)
+
+    def test_partials(self):
+        # Monolithic blade, and blade with a joint, where the cost is found for the inner and outer part
+        for folder, blade, modeling in (
+            (example_dir02, "IEA-3p4-130-RWT.yaml", "modeling_options_iea3p4.yaml"),
+            (example_dir03, "BAR_USC.yaml", "modeling_options.yaml"),
+        ):
+            wt = WindTurbineOntologyPython(os.path.join(folder, blade), os.path.join(folder, modeling), fname_opt_options)
+            wt_init, options, opt_options = wt.get_input_data()
+            for k in ("RotorSE", "DriveSE", "TowerSE"):
+                options["WISDEM"][k]["flag"] = False
+            options["flags"].update(blade=True, drivetrain=False, tower=False)
+            options["user_elastic"]["blade"] = False
+            prob = om.Problem(reports=False, model=StandaloneBladeCost(modeling_options=options, opt_options=opt_options))
+            prob.setup()
+            prob = PoseOptimization(wt_init, options, opt_options).set_initial(prob, wt_init)
+            prob = initialize_omdao_prob(prob, options, wt_init, opt_options)
+            prob.run_model()
+            for comp in prob.model.system_iter(typ=(BladeCost, BladeSplit, TotalBladeCosts)):
+                with self.subTest(blade=blade, component=comp.name):
+                    names = [k for k in ("mod_options", "opt_options", "modeling_options", "n_span", "root") if k in comp.options]
+                    inputs = {k: np.array(comp._inputs[k]) for k in comp._inputs}
+                    # The size of the teams is found such that the cycle time in the mold has a given value.  Its derivatives are
+                    # zero, except for the accuracy of the solver.
+                    comp = type(comp)(**{k: comp.options[k] for k in names}), dict(comp._discrete_inputs)
+                    assert_partials(comp[0], inputs, comp[1], floor=1e-4)
 
     def testBladeCostIEA10(self):
         fname_modeling_options = os.path.join(example_dir02, "modeling_options_iea10.yaml")

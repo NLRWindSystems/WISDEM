@@ -2,10 +2,12 @@ import unittest
 
 import numpy as np
 import numpy.testing as npt
+import openmdao.api as om
 
 import wisdem.drivetrainse.layout as lay
 import wisdem.drivetrainse.drive_structure as ds
 from wisdem.commonse import gravity
+from wisdem.test.test_drivetrainse.test_hub import check_partials
 
 npts = 12
 
@@ -811,6 +813,59 @@ class TestDirectStructure(unittest.TestCase):
         npt.assert_almost_equal(self.outputs["hss_axial_stress"], 0.0, decimal=4)
         npt.assert_almost_equal(self.outputs["hss_bending_stress"], 0.0, decimal=4)
         npt.assert_almost_equal(self.outputs["hss_shear_stress"].flatten(), sigma * np.ones(2), decimal=4)
+
+    def drivetrain(self, direct, n_dlcs, **changes):
+        """Problem with the layout and all frames of a drivetrain, for random loads."""
+        opt = dict(modeling_options=self.opt, n_dlcs=n_dlcs)
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("layout", lay.DirectLayout() if direct else lay.GearedLayout(), promotes=["*"])
+        p.model.add_subsystem("lss", ds.Hub_Rotor_LSS_Frame(direct_drive=direct, **opt), promotes=["*"])
+        if direct:
+            p.model.add_subsystem("nose", ds.Nose_Stator_Bedplate_Frame(**opt), promotes=["*"])
+        else:
+            p.model.add_subsystem("hss", ds.HSS_Frame(**opt), promotes=["*"])
+            p.model.add_subsystem("bed", ds.Bedplate_IBeam_Frame(**opt), promotes=["*"])
+        p.setup(force_alloc_complex=True)
+        rng = np.random.default_rng(1)
+        values = dict(
+            self.inputs, tilt=5.0, gear_ratio=50.0, overhang=11.5, F_aero_hub=1e6 * rng.uniform(-1, 1, (3, n_dlcs)),
+            M_aero_hub=5e6 * rng.uniform(-1, 1, (3, n_dlcs)), lss_diameter=[3.3, 3.0], lss_wall_thickness=[0.45, 0.4],
+            hss_diameter=[1.6, 1.5], hss_wall_thickness=[0.25, 0.2], nose_diameter=[2.2, 2.4], nose_wall_thickness=[0.1, 0.15],
+            bedplate_wall_thickness=[0.06, 0.05, 0.07, 0.06],
+        )  # fmt: skip
+        for k in ("generator_I", "generator_rotor_I", "generator_stator_I"):
+            values[k] = values[k][:3]
+        values.update(changes)
+        inputs, outputs = set(), set()
+        for comp in p.model.system_iter():
+            inputs.update(comp._var_rel_names["input"], comp._discrete_inputs)
+            outputs.update(comp._var_rel_names["output"])
+        for k in set(values) & (inputs - outputs):
+            p.set_val(k, values[k])
+        p.run_model()
+        return p
+
+    def testPartials(self):
+        cases = ({}, {"upwind": False}, {"overhang": 7.0})  # the last one has the shortest possible bedplate
+        for direct in (True, False):
+            for n_dlcs in (1, 2):
+                for changes in cases:
+                    p = self.drivetrain(direct, n_dlcs, **changes)
+                    for name in ("lss", "nose") if direct else ("lss", "hss", "bed"):
+                        # The stiff plates between the I-beams leave rounding errors in derivatives that are nearly zero
+                        check_partials(self, p.model._get_subsystem(name), noise=1e-7 if name == "bed" else 1e-9)
+
+    def testLoadCases(self):
+        """Several load cases give the results of each of them alone, and the largest deflections of all."""
+        F, M = 1e6 * np.array([[1.0, 0.2], [0.1, -0.3], [-0.5, 0.1]]), 1e6 * np.array([[5.0, 1.0], [1.0, 2.0], [-2.0, 1.0]])
+        for direct in (True, False):
+            both = self.drivetrain(direct, 2, F_aero_hub=F, M_aero_hub=M)
+            single = [self.drivetrain(direct, 1, F_aero_hub=F[:, k : k + 1], M_aero_hub=M[:, k : k + 1]) for k in range(2)]
+            names = ["F_mb1", "M_mb2", "M_torq", "constr_lss_vonmises", "base_F", "base_M", "constr_bedplate_vonmises"]
+            for name in names + ([] if direct else ["M_generator", "constr_hss_vonmises"]):
+                npt.assert_allclose(both[name], np.hstack([p[name] for p in single]), rtol=1e-7, atol=1e-3, err_msg=name)
+            for name in ("torq_deflection", "torq_angle", "stator_deflection", "stator_angle"):
+                npt.assert_allclose(both[name], np.maximum(*(p[name] for p in single)), rtol=1e-7, err_msg=name)
 
 
 if __name__ == "__main__":

@@ -908,6 +908,21 @@ class InverseDesign(ExplicitComponent):
         rms_total = np.sqrt(total)
         outputs["objective"] = rms_total
 
+    def setup_partials(self):
+        self.declare_partials("objective", "*")
+
+    def compute_partials(self, inputs, partials):
+        slopes, total = {}, 0.0
+        for name, item in self.options["opt_options"]["inverse_design"].items():
+            ref_value = np.asarray(item["ref_value"])
+            weight = 1.0 / (np.abs(ref_value) + 1.0)
+            short_name = name.replace(".", "_")
+            error = (inputs[short_name] - ref_value) * weight
+            slopes[short_name] = error * weight
+            total += np.sum(error**2)
+        for name, slope in slopes.items():  # the root has no derivative at a perfect match
+            partials["objective", name] = slope / np.sqrt(total) if total > 0.0 else 0.0
+
 
 class WindPark(om.Group):
     # Openmdao group to run the cost analysis of a wind park

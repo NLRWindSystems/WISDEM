@@ -5,8 +5,10 @@ import numpy.testing as npt
 import openmdao.api as om
 
 import wisdem.floatingse.floating_frame as frame
+from wisdem.commonse import gravity
 from wisdem.commonse.cross_sections import Rectangle, Tube
 import wisdem.floatingse.floating_system as sys
+from wisdem.test.test_floatingse.partials import problem, set_inputs, assert_partials
 from wisdem.commonse.cylinder_member import NULL, MEMMAX
 
 
@@ -219,7 +221,39 @@ class TestFrame(unittest.TestCase):
             discrete_inputs[k] = discrete_outputs[k]
         myobj = frame.FrameAnalysis(options=opt)
         myobj.compute(inputs, outputs)
-        self.assertTrue(True)
+        n = np.sum(inputs["platform_elem_A"] != NULL)
+        self.assertTrue(np.all(np.isfinite(outputs["platform_Fz"][:n])) and np.all(outputs["platform_Fz"][n:] == NULL))
+
+        # Partials, with two load cases and with fairleads at one node or more, also after a change of the numbers
+        opt["WISDEM"]["n_dlc"] = 2
+        opt["WISDEM"]["FloatingSE"]["frame3dd"]["geom"] = False
+        two = {k: np.c_[v, np.where(v == NULL, v, 1.3 * v + 0.1)] for k, v in inputs.items() if np.shape(v)[1:] == (1,)}
+        inputs.update(two)
+        # Without loads along the elements, the weight and the forces at the nodes end up in the supports
+        zero = {k: np.where(v == NULL, v, 0.0) for k, v in inputs.items() if k.startswith("platform_elem_P")}
+        p = problem(frame.FrameAnalysis(options=opt), {**inputs, **zero})
+        weight = np.sum((inputs["platform_elem_rho"] * inputs["platform_elem_A"] * inputs["platform_elem_L"])[:n])
+        weight += inputs["transition_piece_mass"][0] + inputs["variable_ballast_mass"][0]
+        force = inputs["platform_Fnode"][:4].sum(axis=0) + inputs["mooring_neutral_load"].sum(axis=0)
+        force = force[:, np.newaxis] + inputs["turbine_F"] - np.array([[0.0], [0.0], [gravity * weight]])
+        npt.assert_allclose(p["platform_base_F"], force, rtol=1e-9)
+
+        loads = problem(frame.PlatformLoads(options=opt), inputs)
+        assert_partials(loads)
+        for k in range(1, 3):
+            inputs["mooring_fairlead_joints"] = np.array([[0.0, 0.0, 0.0], [0.5, 1.0, 0.0], [1.0, 0.0, 0.0]])[[0, 0, k]]
+            p = problem(frame.FrameAnalysis(options=opt), inputs)
+            assert_partials(p)
+        nodes, first = inputs["platform_nodes"].copy(), inputs["platform_elem_n1"].copy()
+        order = [2, 0, 3, 1]
+        nodes[:4] = nodes[order]
+        renumber = lambda e: np.r_[np.argsort(order)[e[:n].astype(int)], e[n:]]
+        change = {"platform_nodes": nodes, "platform_elem_n1": renumber(first), "platform_elem_n2": renumber(inputs["platform_elem_n2"])}
+        forces = p["platform_Fz"].copy()
+        change["platform_Fnode"] = np.r_[inputs["platform_Fnode"][order], inputs["platform_Fnode"][4:]]
+        set_inputs(p, change)
+        assert_partials(p)
+        npt.assert_allclose(p["platform_Fz"], forces, rtol=1e-7)
 
 
 class TestTowerModal(unittest.TestCase):
@@ -265,6 +299,18 @@ class TestTowerModal(unittest.TestCase):
         npt.assert_array_less(heavy[:2], plain[:2])
         npt.assert_allclose(heavy[:2], plain[:2], rtol=0.05)
 
+    def testPartials(self):
+        for geom in (False, True):
+            prob, _ = self.modes(10.0, geom=geom)
+            m = prob["platform_mass"][0]
+            prob["tower_Iyy"] *= 1.1  # no repeated frequencies
+            prob["rna_mass"], prob["rna_cg"] = 0.05 * m, [-3.0, 0.4, 2.0]
+            prob["rna_I"] = m * np.array([5.0, 5.0, 5.0, 0.1, 0.2, 0.1])
+            prob["platform_added_mass"] = m * np.array([0.5, 0.4, 0.8, 2e3, 3e3, 1e3])
+            prob["platform_total_center_of_mass"] = [0.5, -0.3, -5.0]
+            prob["mooring_stiffness"] = np.eye(6)
+            prob.model.comp = prob.model.tower
+            assert_partials(prob, rtol=1e-5, atol=1e-5)
 
 
 class TestFloatingPost(unittest.TestCase):
@@ -272,7 +318,7 @@ class TestFloatingPost(unittest.TestCase):
 
     names = ("D", "a", "b", "t", "L", "A", "Asx", "Asy", "Ixx", "Iyy", "J0", "TorsC", "E", "G", "sigma_y")
 
-    def outputs(self, keep=slice(None), scale=1.0):
+    def outputs(self, keep=slice(None), scale=1.0, partials=False):
         E, G, fy = 2e11, 7.9e10, 3.5e8
         rows = []
         for d, L in ((0.01, 3.0), (6.0, 10.0), (6.0, 10.0), (4.0, 20.0)):
@@ -285,7 +331,7 @@ class TestFloatingPost(unittest.TestCase):
         n = len(rows)
         comp = frame.FloatingPost(options=dict(gamma_f=1.2, gamma_m=1.1, gamma_n=1.0, gamma_b=1.0), n_dlc=2)
         p = om.Problem(reports=False)
-        p.model.add_subsystem("post", comp, promotes=["*"])
+        p.model.add_subsystem("comp", comp, promotes=["*"])
         p.setup()
         for k, v in zip(self.names, rows.T):
             p["platform_elem_" + k][:n] = v
@@ -294,6 +340,8 @@ class TestFloatingPost(unittest.TestCase):
         for k, f in (("Fz", 1.0), ("Vx", 0.2), ("Vy", 0.1), ("Mxx", 1.0), ("Myy", 3.0), ("Mzz", 0.5)):
             p["platform_" + k][:n] = f * loads
         p.run_model()
+        if partials:
+            assert_partials(p)
         return [p["constr_platform_" + k][:n] for k in ("stress", "shell_buckling", "global_buckling")], rows, loads
 
     def testLoadsOfEachElement(self):
@@ -304,6 +352,10 @@ class TestFloatingPost(unittest.TestCase):
         for keep in (slice(1, 3), slice(3, 4), slice(4, 5)):
             for full, alone in zip((stress, shell, buckling), self.outputs(keep)[0]):
                 npt.assert_allclose(full[keep], alone, rtol=1e-12)
+
+    def testPartials(self):
+        for scale in (0.1, 1.0, 10.0, -1.0):  # also with loads that are too large, and with tension
+            self.outputs(scale=scale, partials=True)
 
     def testStress(self):
         (stress, _, _), rows, loads = self.outputs()

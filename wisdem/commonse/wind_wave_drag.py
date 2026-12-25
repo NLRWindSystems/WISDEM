@@ -5,7 +5,7 @@ import openmdao.api as om
 
 from wisdem.commonse.akima import Akima
 from wisdem.commonse.csystem import DirectionVector
-from wisdem.commonse.utilities import cosd, sind  # , linspace_with_deriv, interp_with_deriv, hstack, vstack
+from wisdem.commonse.utilities import cosd, sind, interp_weights  # , linspace_with_deriv, interp_with_deriv, hstack, vstack
 from wisdem.commonse.environment import LogWind, PowerWind, LinearWaves
 from wisdem.commonse.component import ExplicitComponent
 
@@ -59,15 +59,15 @@ cd_pt = [
 # This assumes that the CD only depends on the aspect ratio
 # No consideration on the KC number and Reynolds (assuming it's not sensitive to Re bc of sharp corners)
 AR_pt = [
-    2.0,
+    0.5,
     1,
-    0.5
+    2.0
 ]
 
 cd_AR_pt = [
-    2.2,
+    1.4,
     2.0,
-    1.4
+    2.2
 ]
 
 drag_spline = Akima(np.log10(Re_pt), cd_pt, delta_x=0.0)  # exact akima because control points do not change
@@ -120,6 +120,39 @@ def rectangular_cylinderDrag(AR):
     cd[idx], dcd_dAR[idx], _, _ = drag_AR_spline.interp(AR[idx])
 
     return cd, dcd_dAR
+
+
+def _drag_partials(U, d, rho, mu, q, dq_dU, dq_drho, cd_usr):
+    """Drag per length q * cd * d of a circular cylinder ("force") and its derivatives, for the dynamic pressure q."""
+    if np.any(cd_usr < 0.0):
+        Re = rho * U * d / mu
+        cd, slope = cylinderDrag(Re)
+        dcd_usr = 0.0
+    else:
+        Re, cd, slope, dcd_usr = np.zeros(len(d)), cd_usr, 0.0, 1.0
+    return {
+        "force": q * cd * d,
+        "U": dq_dU * cd * d + q * d * slope * rho * d / mu,
+        "d": q * cd + q * slope * Re,
+        "rho": dq_drho * cd * d + q * d * slope * U * d / mu,
+        "mu": -q * d * slope * Re / mu,
+        "cd_usr": q * d * dcd_usr,
+    }
+
+
+def _direction_partials(partials, load, angle, beta, F, dF):
+    """Store the partials of the components Px and Py of the force F at the angle beta."""
+    for of, factor, dfactor in (("Px", cosd(beta), -sind(beta)), ("Py", sind(beta), cosd(beta))):
+        partials[load + of, angle] = np.radians(dfactor) * F
+        for name, v in dF.items():
+            partials[load + of, name] = factor * v
+
+
+def _rectangle_drag(AR, cd_usr):
+    """Drag coefficient of a rectangle and its derivatives with respect to the aspect ratio and the input of the user."""
+    if np.any(cd_usr < 0.0):
+        return *rectangular_cylinderDrag(AR), 0.0
+    return cd_usr, 0.0, 1.0
 
 
 # -----------------
@@ -227,6 +260,41 @@ class AeroHydroLoads(ExplicitComponent):
         outputs["Pz"] = Pz
         outputs["qdyn"] = qdyn
 
+    def setup_partials(self):
+        nodes = np.arange(self.options["nPoints"])
+        self.declare_partials("*", "z", rows=nodes, cols=nodes)
+        self.declare_partials(["Px", "Py"], "yaw")
+        for load in ("windLoads_", "waveLoads_"):
+            self.declare_partials(["Px", "Py"], [load + "Px", load + "Py", load + "beta"])
+            self.declare_partials("Pz", load + "Pz")
+            self.declare_partials("qdyn", load + "qdyn")
+            self.declare_partials("*", load + "z")
+
+    def compute_partials(self, inputs, partials):
+        dyaw = {"Px": 0.0, "Py": 0.0}
+        dz = {"Px": 0.0, "Py": 0.0, "Pz": 0.0, "qdyn": 0.0}
+        for load in ("windLoads_", "waveLoads_"):
+            W, D = interp_weights(inputs["z"], inputs[load + "z"])
+            angle = np.radians(inputs[load + "beta"][0] + inputs["yaw"][0])
+            c, s = np.cos(angle), np.sin(angle)
+            x, y = inputs[load + "Px"], inputs[load + "Py"]
+            local = {"Px": x * c + y * s, "Py": y * c - x * s, "Pz": inputs[load + "Pz"], "qdyn": inputs[load + "qdyn"]}
+
+            partials["Px", load + "Px"] = partials["Py", load + "Py"] = c * W
+            partials["Px", load + "Py"], partials["Py", load + "Px"] = s * W, -s * W
+            partials["Pz", load + "Pz"] = partials["qdyn", load + "qdyn"] = W
+            for of, dlocal in (("Px", local["Py"]), ("Py", -local["Px"])):
+                partials[of, load + "beta"] = dbeta = np.radians(W @ dlocal)
+                dyaw[of] = dyaw[of] + dbeta
+            for of, v in local.items():
+                slope = D @ v
+                partials[of, load + "z"] = -slope[:, np.newaxis] * W
+                dz[of] = dz[of] + slope
+        for of, v in dyaw.items():
+            partials[of, "yaw"] = v
+        for of, v in dz.items():
+            partials[of, "z"] = v
+
 
 # -----------------
 
@@ -326,6 +394,28 @@ class CylinderWindDrag(ExplicitComponent):
         outputs["windLoads_qdyn"] = q
         outputs["windLoads_z"] = inputs["z"]
         outputs["windLoads_beta"] = beta
+
+    def setup_partials(self):
+        nodes = np.arange(self.options["nPoints"])
+        identity = dict(rows=nodes, cols=nodes)
+        self.declare_partials(["windLoads_Px", "windLoads_Py"], ["U", "d", "cd_usr"], **identity)
+        self.declare_partials(["windLoads_Px", "windLoads_Py"], ["rho_air", "mu_air", "beta_wind"])
+        self.declare_partials("windLoads_qdyn", "U", **identity)
+        self.declare_partials("windLoads_qdyn", "rho_air")
+        self.declare_partials("windLoads_z", "z", val=1.0, **identity)
+        self.declare_partials("windLoads_beta", "beta_wind", val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        rho, mu, beta = (inputs[k][0] for k in ("rho_air", "mu_air", "beta_wind"))
+        U, d = inputs["U"], inputs["d"]
+        q = 0.5 * rho * U**2
+        partials["windLoads_qdyn", "U"] = rho * U
+        partials["windLoads_qdyn", "rho_air"] = 0.5 * U**2
+
+        dF = _drag_partials(U, d, rho, mu, q, rho * U, 0.5 * U**2, inputs["cd_usr"])
+        F = dF.pop("force")
+        dF = {"U": dF["U"], "d": dF["d"], "cd_usr": dF["cd_usr"], "rho_air": dF["rho"], "mu_air": dF["mu"]}
+        _direction_partials(partials, "windLoads_", "beta_wind", beta, F, dF)
 
 
 class RectangularCylinderWindDrag(ExplicitComponent):
@@ -437,6 +527,39 @@ class RectangularCylinderWindDrag(ExplicitComponent):
         outputs["windLoads_qdyn"] = q
         outputs["windLoads_z"] = inputs["z"]
         outputs["windLoads_beta"] = beta
+
+    def setup_partials(self):
+        nodes = np.arange(self.options["nPoints"])
+        identity = dict(rows=nodes, cols=nodes)
+        self.declare_partials("windLoads_Px", ["U", "a", "b", "cd_usr"], **identity)
+        self.declare_partials("windLoads_Py", ["U", "a", "b", "cdy_usr"], **identity)
+        self.declare_partials(["windLoads_Px", "windLoads_Py"], ["rho_air", "beta_wind"])
+        self.declare_partials("windLoads_qdyn", "U", **identity)
+        self.declare_partials("windLoads_qdyn", "rho_air")
+        self.declare_partials("windLoads_z", "z", val=1.0, **identity)
+        self.declare_partials("windLoads_beta", "beta_wind", val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        rho, beta = inputs["rho_air"][0], inputs["beta_wind"][0]
+        U, a, b = inputs["U"], inputs["a"], inputs["b"]
+        c, s = cosd(beta), sind(beta)
+        q, dq_dU, dq_drho = 0.5 * rho * U**2, rho * U, 0.5 * U**2
+        partials["windLoads_qdyn", "U"] = dq_dU
+        partials["windLoads_qdyn", "rho_air"] = dq_drho
+
+        # Both components are pressure * drag coefficient(depth / width) * width
+        for of, usr, width, depth, factor, dfactor in (
+            ("windLoads_Px", "cd_usr", "b", "a", c**2, -2.0 * c * s),
+            ("windLoads_Py", "cdy_usr", "a", "b", s**2, 2.0 * c * s),
+        ):
+            cd, dcd, dcd_usr = _rectangle_drag(inputs[width] / inputs[depth], inputs[usr])
+            w, h = inputs[width], inputs[depth]
+            partials[of, "U"] = factor * dq_dU * cd * w
+            partials[of, "rho_air"] = factor * dq_drho * cd * w
+            partials[of, "beta_wind"] = np.radians(dfactor) * q * cd * w
+            partials[of, width] = factor * q * (cd + dcd * w / h)
+            partials[of, depth] = -factor * q * dcd * (w / h) ** 2
+            partials[of, usr] = factor * q * w * dcd_usr
 
 # -----------------
 
@@ -591,6 +714,40 @@ class CylinderWaveDrag(ExplicitComponent):
         outputs["waveLoads_z"] = inputs["z"]
         outputs["waveLoads_beta"] = beta
 
+    def setup_partials(self):
+        nodes = np.arange(self.options["nPoints"])
+        identity = dict(rows=nodes, cols=nodes)
+        self.declare_partials(["waveLoads_Px", "waveLoads_Py"], ["U", "A", "d", "ca_usr", "cd_usr"], **identity)
+        self.declare_partials(["waveLoads_Px", "waveLoads_Py"], ["rho_water", "mu_water", "beta_wave"])
+        self.declare_partials(["waveLoads_qdyn", "waveLoads_pt"], "U", **identity)
+        self.declare_partials(["waveLoads_qdyn", "waveLoads_pt"], "rho_water")
+        self.declare_partials("waveLoads_pt", "p", val=1.0, **identity)
+        self.declare_partials("waveLoads_z", "z", val=1.0, **identity)
+        self.declare_partials("waveLoads_beta", "beta_wave", val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        rho, mu, beta = (inputs[k][0] for k in ("rho_water", "mu_water", "beta_wave"))
+        U, A, d = inputs["U"], inputs["A"], inputs["d"]
+        q, dq_dU, dq_drho = 0.5 * rho * U * np.abs(U), rho * np.abs(U), 0.5 * U * np.abs(U)
+        for of in ("waveLoads_qdyn", "waveLoads_pt"):
+            partials[of, "U"] = dq_dU
+            partials[of, "rho_water"] = dq_drho
+
+        drag = _drag_partials(U, d, rho, mu, q, dq_dU, dq_drho, inputs["cd_usr"])
+        auto = np.any(inputs["ca_usr"] < 0.0)
+        ca = 1.0 if auto else inputs["ca_usr"]
+        area = np.pi / 4.0 * d**2
+        dF = {
+            "U": drag["U"],
+            "A": rho * ca * area,
+            "d": drag["d"] + 2.0 * rho * ca * area / d * A,
+            "ca_usr": 0.0 if auto else rho * area * A,
+            "cd_usr": drag["cd_usr"],
+            "rho_water": drag["rho"] + ca * area * A,
+            "mu_water": drag["mu"],
+        }
+        _direction_partials(partials, "waveLoads_", "beta_wave", beta, drag["force"] + rho * ca * area * A, dF)
+
 
 class RectangularCylinderWaveDrag(ExplicitComponent):
     """
@@ -737,6 +894,45 @@ class RectangularCylinderWaveDrag(ExplicitComponent):
         outputs["waveLoads_pt"] = q + inputs["p"]
         outputs["waveLoads_z"] = inputs["z"]
         outputs["waveLoads_beta"] = beta
+
+    def setup_partials(self):
+        nodes = np.arange(self.options["nPoints"])
+        identity = dict(rows=nodes, cols=nodes)
+        self.declare_partials("waveLoads_Px", ["U", "A", "a", "b", "ca_usr", "cd_usr"], **identity)
+        self.declare_partials("waveLoads_Py", ["U", "A", "a", "b", "cay_usr", "cdy_usr"], **identity)
+        self.declare_partials(["waveLoads_Px", "waveLoads_Py"], ["rho_water", "beta_wave"])
+        self.declare_partials(["waveLoads_qdyn", "waveLoads_pt"], "U", **identity)
+        self.declare_partials(["waveLoads_qdyn", "waveLoads_pt"], "rho_water")
+        self.declare_partials("waveLoads_pt", "p", val=1.0, **identity)
+        self.declare_partials("waveLoads_z", "z", val=1.0, **identity)
+        self.declare_partials("waveLoads_beta", "beta_wave", val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        rho, beta = inputs["rho_water"][0], inputs["beta_wave"][0]
+        U, A, a, b = (inputs[k] for k in ("U", "A", "a", "b"))
+        c, s = cosd(beta), sind(beta)
+        q, dq_dU, dq_drho = 0.5 * rho * U * np.abs(U), rho * np.abs(U), 0.5 * U * np.abs(U)
+        for of in ("waveLoads_qdyn", "waveLoads_pt"):
+            partials[of, "U"] = dq_dU
+            partials[of, "rho_water"] = dq_drho
+
+        # The drag of both components is per length b
+        for of, cd_usr, ca_usr, AR, dAR_da, dAR_db, factor, dfactor in (
+            ("waveLoads_Px", "cd_usr", "ca_usr", b / a, -b / a**2, 1.0 / a, c, -s),
+            ("waveLoads_Py", "cdy_usr", "cay_usr", a / b, 1.0 / b, -a / b**2, s, c),
+        ):
+            cd, dcd, dcd_usr = _rectangle_drag(AR, inputs[cd_usr])
+            auto = np.any(inputs[ca_usr] < 0.0)
+            ca = 2.0 if auto else inputs[ca_usr]
+            square = factor * np.abs(factor)
+            partials[of, "U"] = square * dq_dU * cd * b
+            partials[of, "A"] = factor * rho * ca * a * b
+            partials[of, "a"] = square * q * b * dcd * dAR_da + factor * rho * ca * b * A
+            partials[of, "b"] = square * q * (cd + b * dcd * dAR_db) + factor * rho * ca * a * A
+            partials[of, "rho_water"] = square * dq_drho * cd * b + factor * ca * a * b * A
+            partials[of, "beta_wave"] = np.radians(dfactor) * (2.0 * np.abs(factor) * q * cd * b + rho * ca * a * b * A)
+            partials[of, cd_usr] = square * q * b * dcd_usr
+            partials[of, ca_usr] = 0.0 if auto else factor * rho * a * b * A
 
 # ___________________________________________#
 

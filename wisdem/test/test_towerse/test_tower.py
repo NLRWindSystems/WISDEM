@@ -10,7 +10,6 @@ from wisdem.commonse import gravity as g
 
 npts = 100
 myones = np.ones((npts,))
-RIGID = tow.RIGID
 
 
 class TestPreDiscretization(unittest.TestCase):
@@ -97,7 +96,6 @@ class TestTowerSE(unittest.TestCase):
         self.modeling_options["WISDEM"]["TowerSE"]["frame3dd"] = {}
         self.modeling_options["WISDEM"]["TowerSE"]["frame3dd"]["shear"] = True
         self.modeling_options["WISDEM"]["TowerSE"]["frame3dd"]["geom"] = True
-        self.modeling_options["WISDEM"]["TowerSE"]["frame3dd"]["modal_method"] = 1
         self.modeling_options["WISDEM"]["TowerSE"]["frame3dd"]["tol"] = 1e-9
 
     def testProblemLand(self):
@@ -149,21 +147,39 @@ class TestTowerSE(unittest.TestCase):
         npt.assert_almost_equal(prob["tower_center_of_mass"], 40.0)
         npt.assert_almost_equal(prob["tower_mass"], mass_dens * 80.0)
 
-        npt.assert_equal(prob.model.perf.tower.frame.rnode, np.array([1], dtype=np.int_))
-        npt.assert_equal(prob.model.perf.tower.frame.rKx, np.array([RIGID]))
-        npt.assert_equal(prob.model.perf.tower.frame.rKy, np.array([RIGID]))
-        npt.assert_equal(prob.model.perf.tower.frame.rKz, np.array([RIGID]))
-        npt.assert_equal(prob.model.perf.tower.frame.rKtx, np.array([RIGID]))
-        npt.assert_equal(prob.model.perf.tower.frame.rKty, np.array([RIGID]))
-        npt.assert_equal(prob.model.perf.tower.frame.rKtz, np.array([RIGID]))
+        frame = prob.model.perf.tower.frame
+        npt.assert_equal(np.flatnonzero(frame.fixed.any(axis=1)), [0])
+        self.assertTrue(np.all(frame.fixed[0]))
 
-        npt.assert_equal(prob.model.perf.tower.frame.loadCases[0].NF, np.array([7]))
-        npt.assert_equal(prob.model.perf.tower.frame.loadCases[0].Fx, np.array([2e3]))
-        npt.assert_equal(prob.model.perf.tower.frame.loadCases[0].Fy, np.array([3e3]))
-        npt.assert_equal(prob.model.perf.tower.frame.loadCases[0].Fz, np.array([4e3]))
-        npt.assert_equal(prob.model.perf.tower.frame.loadCases[0].Mxx, np.array([2e4]))
-        npt.assert_equal(prob.model.perf.tower.frame.loadCases[0].Myy, np.array([3e4]))
-        npt.assert_equal(prob.model.perf.tower.frame.loadCases[0].Mzz, np.array([4e4]))
+        force = frame.get("case0.node_force")
+        npt.assert_equal(force[:-1], 0.0)
+        weight, cg = prob["rna_mass"][0] * g, prob["rna_cg"]  # is part of the loads, and must not count twice
+        moment = np.cross(cg, [0.0, 0.0, weight])
+        npt.assert_allclose(force[-1], np.r_[2e3, 3e3, 4e3 + weight, np.array([2e4, 3e4, 4e4]) + moment])
+
+    def testLumpedMass(self):
+        """Masses along the tower add to its weight, and the tower stays the same with the masses spread over the sections."""
+        opt = dict(n_height=4, n_refine=2)
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("mass", tow.DistributeLumpedMass(modeling_options=opt), promotes=["*"])
+        p.setup()
+        h, m = np.array([10.0, 20.0, 5.0]), np.array([1.0, 2.0, 3.0, 4.0])
+        p["section_height"], p["lumped_mass_in"], p["mass_den"] = h, m, [7.0, 8.0, 9.0]
+        p.run_model()
+        npt.assert_allclose(p["total_mass_den"] @ h, [7.0, 8.0, 9.0] @ h + m.sum())
+
+        comp = tow.TowerFrame(n_full=4, nLC=1, frame3dd_opt=dict(shear=True, geom=False))
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("tower", comp, promotes=["*"])
+        p.setup()
+        p["nodes_xyz"][:, 2] = [0.0, 10.0, 20.0, 30.0]
+        for k in ("A", "Asx", "Asy", "Ixx", "Iyy", "J0"):
+            p["section_" + k] = 1.0
+        p["section_E"], p["section_G"], p["section_rho"] = 2e11, 8e10, 100.0
+        p["rna_mass"], p["lumped_mass"] = 50.0, m  # the weight of the RNA is part of its loads
+        p.run_model()
+        above = np.cumsum(m[::-1])[:-1][::-1]
+        npt.assert_allclose(p["tower_Fz"][:, 0], -g * (100.0 * np.array([20.0, 10.0, 0.0]) + above), rtol=1e-9)
 
     def testAddedMassForces(self):
         self.modeling_options["WISDEM"]["TowerSE"]["n_height"] = 3

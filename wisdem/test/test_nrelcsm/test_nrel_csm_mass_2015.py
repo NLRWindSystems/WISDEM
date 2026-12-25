@@ -1,6 +1,8 @@
 import unittest
 
+import numpy as np
 import openmdao.api as om
+from openmdao.utils.assert_utils import assert_check_partials
 
 import wisdem.nrelcsm.nrel_csm_mass_2015 as nct2015
 
@@ -119,6 +121,34 @@ class TestAll(unittest.TestCase):
         self.assertAlmostEqual(float(prob["turbine_mass_tcc"][0]), 445414.81133358914, 2)
         self.assertAlmostEqual(float(prob["turbine_cost"][0]), 3430022.404353479, 2)
         self.assertAlmostEqual(float(prob["turbine_cost_kW"][0]), 686.0044808706958, 2)
+
+
+class TestPartials(unittest.TestCase):
+    def check(self, component, discrete=None, **values):
+        """Compare the partials with complex steps at random inputs, some of which can be given."""
+        rng = np.random.default_rng(1)
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("comp", component, promotes=["*"])
+        p.setup(force_alloc_complex=True)
+        p.final_setup()
+        for k in list(component._inputs):
+            p.set_val(k, values.get(k, rng.uniform(1.0, 3.0)))
+        for k, v in (discrete or {}).items():
+            p.set_val(k, v)
+        p.run_model()
+        assert_check_partials(p.check_partials(method="cs", out_stream=None), atol=1e-8, rtol=1e-8)
+
+    def test_all(self):
+        for name, component in vars(nct2015).items():
+            if name.endswith(("Mass", "Torque", "Adder")):
+                with self.subTest(name):
+                    self.check(component())
+
+    def test_branches(self):
+        for turbine_class in range(3):
+            for carbon in (True, False):
+                self.check(nct2015.BladeMass(), dict(turbine_class=turbine_class, blade_has_carbon=carbon))
+        self.check(nct2015.PlatformsMainframeMass(), dict(crane=True))
 
 
 if __name__ == "__main__":

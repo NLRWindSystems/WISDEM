@@ -218,17 +218,11 @@ def properties(chord, tw_aero_d, tw_prime_d, le_loc, xnode, ynode, e1, e2, g12, 
     tw_prime = tw_prime_d / r2d
     tphip = tw_prime
 
-    anud = 1.0 - anu12 * anu12 * e2 / e1
-    q11 = e1 / anud
-    q22 = e2 / anud
-    q12 = anu12 * e2 / anud
-    q66 = g12
-
     isur, idsect, yseg, zseg, wseg, sthseg, cthseg, s2thseg, c2thseg = seg_info(chord, le_loc, nseg, nseg_u, nseg_p, xnode_u, ynode_u, xnode_l, ynode_l, ndl1, ndu1, loc_web, weby_u, weby_l, n_scts, xsec_node)
 
     def reduced_stiffness(t, thp, mat):
         """Stiffness times thickness of all plies, for laminates without hoop stress"""
-        qtil = q_tildas(*q_bars(thp, q11[mat], q22[mat], q12[mat], q66[mat]))
+        qtil = ply_stiffness(thp, e1[mat], e2[mat], g12[mat], anu12[mat])
         return qtil[0] * t, qtil[1] * t, qtil[2] * t
 
     def middle(t):
@@ -309,247 +303,130 @@ def properties(chord, tw_aero_d, tw_prime_d, le_loc, xnode, ynode, e1, e2, g12, 
         rhoyza = rhoyza + np.sum(rhoa * yz)
     area = np.sum(wseg)
 
-    y_tc = q11ya / eabar
-    z_tc = q11za / eabar
-    
-    sfbar = q11za
-    slbar = q11ya
-    eifbar = q11zsqa
-    eilbar = q11ysqa
-    eiflbar = q11yza
-    
-    sigm2 = sigma*2.0
-    gjbar = sigm2*(sigm2+cp)/ap
-    sftbar = -sigm2*dp/ap
-    sltbar = -sigm2*ep/ap
-    satbar = sigm2*bp/ap
-    
-    ycm_sc =   rhoya/mass #wrt sc
-    zcm_sc =   rhoza/mass #wrt sc
-    
-    iflap_sc = rhozsqa #wrt sc
-    ilag_sc = rhoysqa   #wrt sc
-    ifl_sc = rhoyza     #wrt sc
-    
-    # get section tc and cm
-    
-    ytc_ref =  y_tc + y_sc  #wrt the ref axes
-    ztc_ref =  z_tc + z_sc  #wrt the ref axes
-    
-    ycm_ref =  ycm_sc + y_sc    #wrt the ref axes
-    zcm_ref =  zcm_sc + z_sc    #wrt the ref axes
-    
-    # moments of inertia # about ref_parallel axes at cm
-    
-    iflap_cm = iflap_sc - mass*zcm_sc**2
-    ilag_cm = ilag_sc - mass*ycm_sc**2
-    ifl_cm = ifl_sc - mass*ycm_sc*zcm_sc
-    
+    results = section_results(
+        sigma, ap, bp, cp, dp, ep, y_sc, z_sc, (eabar, q11ya, q11za, q11ysqa, q11zsqa, q11yza),
+        (mass, rhoya, rhoza, rhoysqa, rhozsqa, rhoyza), tw_aero,
+    )  # fmt: skip
+    return results[:15] + (area,) + results[15:]
+
+
+def section_results(sigma, ap, bp, cp, dp, ep, y_sc, z_sc, stiffness, inertia, tw_aero):
+    """Section properties from sums over the plies of all segments.  Works with arrays of sections.
+
+    Parameters
+    ----------
+    sigma, ap, bp, cp, dp, ep : float
+        sums for the torsion of the shell
+    y_sc, z_sc : float
+        position of the shear center
+    stiffness, inertia : tuple
+        zeroth, first (y, z) and second (yy, zz, yz) moments about the shear center, weighted with stiffness and density
+    tw_aero : float
+        twist (rad)
+    """
+    eabar, q11ya, q11za, eilbar, eifbar, eiflbar = stiffness
+    mass, rhoya, rhoza, ilag_sc, iflap_sc, ifl_sc = inertia
+
+    sigm2 = sigma * 2.0
+    gjbar = sigm2 * (sigm2 + cp) / ap
+    sftbar = -sigm2 * dp / ap
+    sltbar = -sigm2 * ep / ap
+    satbar = sigm2 * bp / ap
+
+    ycm_sc = rhoya / mass  # wrt sc
+    zcm_sc = rhoza / mass
+
+    # tension center and center of mass, wrt the ref axes
+    ytc_ref = q11ya / eabar + y_sc
+    ztc_ref = q11za / eabar + z_sc
+    ycm_ref = ycm_sc + y_sc
+    zcm_ref = zcm_sc + z_sc
+
+    # moments of inertia about ref_parallel axes at cm
+    iflap_cm = iflap_sc - mass * zcm_sc**2
+    ilag_cm = ilag_sc - mass * ycm_sc**2
+    ifl_cm = ifl_sc - mass * ycm_sc * zcm_sc
+
     # inertia principal axes orientation and moments of inertia
-    
-    m_inertia = 0.5*(ilag_cm + iflap_cm)
-    r_inertia = np.sqrt(0.25*((ilag_cm-iflap_cm)**2) + ifl_cm**2)
-    
-    if (iflap_cm <= ilag_cm):
-        iflap_eta = m_inertia - r_inertia
-        ilag_zeta = m_inertia + r_inertia
-    else:
-        iflap_eta = m_inertia + r_inertia
-        ilag_zeta = m_inertia - r_inertia
+    m_inertia = 0.5 * (ilag_cm + iflap_cm)
+    r_inertia = np.sqrt(0.25 * ((ilag_cm - iflap_cm) ** 2) + ifl_cm**2)
+    side = np.where(iflap_cm <= ilag_cm, 1.0, -1.0)
+    iflap_eta = m_inertia - side * r_inertia
+    ilag_zeta = m_inertia + side * r_inertia
 
-    if (ilag_cm == iflap_cm):
-        th_pa = np.pi/4.0
-        if (np.abs(ifl_cm/iflap_cm) < 1e-6):
-            th_pa = 0.0
-    else:
-        th_pa = 0.5*np.abs(np.arctan(2.0*ifl_cm/(ilag_cm-iflap_cm)))
+    even = ilag_cm == iflap_cm
+    th_pa = 0.5 * np.arctan(2.0 * ifl_cm / np.where(even, 1.0, ilag_cm - iflap_cm))
+    th_even = np.where(np.abs(ifl_cm / iflap_cm) < 1e-6, 0.0, -np.sign(ifl_cm) * np.pi / 4.0)
+    th_pa = np.where(np.abs(ifl_cm) < eps, 0.0, np.where(even, th_even, th_pa))
+    tw_iner = (tw_aero - th_pa) * (180.0 / np.pi)
 
-    if (np.abs(ifl_cm) < eps):
-        th_pa = 0.0
-    else:
-        if (iflap_cm >= ilag_cm and ifl_cm > 0.):
-            th_pa = -th_pa
-        if (iflap_cm >= ilag_cm and ifl_cm < 0.):
-            th_pa = th_pa
-        if (iflap_cm < ilag_cm and ifl_cm > 0.):
-            th_pa = th_pa
-        if (iflap_cm < ilag_cm and ifl_cm < 0.):
-            th_pa = -th_pa
+    # signs for wind turbines
+    return (
+        eifbar, eilbar, gjbar, eabar, -eiflbar, -q11za, q11ya, sftbar, -sltbar, satbar, z_sc, -y_sc, ztc_ref, -ytc_ref,
+        mass, iflap_eta, ilag_zeta, tw_iner, zcm_ref, -ycm_ref,
+    )  # fmt: skip
 
-    # elastic principal axes orientation and principal bending stiffneses
-
-    em_stiff = 0.5*(eilbar + eifbar)
-    er_stiff = np.sqrt(0.25*((eilbar-eifbar)**2) + eiflbar**2)
-    
-    if (eifbar <= eilbar):
-        pflap_stff = em_stiff - er_stiff
-        plag_stff = em_stiff + er_stiff
-    else:
-        pflap_stff = em_stiff + er_stiff
-        plag_stff = em_stiff - er_stiff
-
-    if (eilbar == eifbar):
-        the_pa = np.pi/4.0
-    else:
-        the_pa = 0.5*np.abs(np.arctan(2.0*eiflbar/(eilbar-eifbar)))
-
-    if (np.abs(eiflbar) < eps):
-        the_pa = 0.0
-    else:
-        if (eifbar >= eilbar and eiflbar > 0.):
-            the_pa = -the_pa
-        if (eifbar >= eilbar and eiflbar < 0.):
-            the_pa = the_pa
-        if (eifbar < eilbar and eiflbar > 0.):
-            the_pa = the_pa
-        if (eifbar < eilbar and eiflbar < 0.):
-            the_pa = -the_pa
-
-    #---------------- end properties computation -----------
-
-    # ---------- prepare outputs --------------
-    id_form = 1  # hardwired for wt's
-
-    if (id_form == 1):
-        tw_iner = tw_aero - th_pa
-        str_tw =  tw_aero - the_pa
-        y_sc = -y_sc
-        ytc_ref = -ytc_ref
-        ycm_ref = -ycm_ref
-    else:         # for h/c
-        #       note: for h/c, th_aero input is +ve acc to h/c convention
-        tw_iner = tw_aero + th_pa
-        str_tw =  tw_aero + the_pa
-
-    # conversions
-    eiflbar = -eiflbar
-    sfbar = -sfbar
-    sltbar = -sltbar
-    tw_iner = tw_iner*r2d
-
-    return (eifbar, eilbar, gjbar, eabar, eiflbar, sfbar, slbar, sftbar, sltbar, satbar, z_sc, y_sc, ztc_ref, ytc_ref, mass, area, iflap_eta, ilag_zeta, tw_iner, zcm_ref, ycm_ref)
 
 def seg_info(ch, rle, nseg, nseg_u, nseg_p, xnode_u, ynode_u, xnode_l, ynode_l, ndl1, ndu1, loc_web, weby_u, weby_l, n_scts, xsec_node):
-    # NOTE: coord transformation from xaf-yaf to yre-zref and seg info
+    """Position, size and angle of the segments between consecutive nodes, first on the upper and then on the lower
+    surface from the leading edge on, and then of the webs.
 
-    # inputs
-    # real(dbp), intent(in) :: ch, rle  # chord length, loc of l.e. (non-d wrt chord)
-    # integer, intent(in) :: nseg, nseg_u, nseg_p  # total number of segs, no of segs on the upper surface, no of segs for both upper and lower surfaces
-    # real(dbp), intent(in), dimension(300) :: xnode_u, ynode_u, xnode_l, ynode_l  # x,y nodes on upper/lower
-    # integer, intent(in) :: ndl1, ndu1 # 1st seg lhs node number lower/upper surface
-    # real(dbp), intent(in), dimension(:) :: loc_web, weby_u, weby_l  # x coord of web, y coord of web upper/lower
-    # integer, intent(in), dimension(2) :: n_scts  # no of sectors on 'is' surf
-    # integer, intent(in) :: nsecnode
-    # real(dbp), dimension(2, nsecnode) :: xsec_node  # x coord of sect-i lhs on 's' surf
+    Parameters
+    ----------
+    ch, rle : float
+        chord length, and location of the leading edge over the chord
+    nseg, nseg_u, nseg_p : int
+        number of all segments, those of the upper surface, and those of both surfaces
+    xnode_u, ynode_u, xnode_l, ynode_l : array
+        nodes on the upper and lower surface
+    ndl1, ndu1 : int
+        first node of the first segment on the lower and upper surface
+    loc_web, weby_u, weby_l : array
+        x-coordinate of the webs, and y-coordinates of their ends
+    n_scts : array[2]
+        number of sectors on the upper and lower surface
+    xsec_node : array[2, sectors + 1]
+        x-coordinates of the ends of the sectors
 
-    # outputs
-    '''
-    isur = -1 * np.ones(nseg, dtype=np.int_)  # surf id
-    thseg = -np.pi / 2.0 * np.ones(nseg)
+    Returns
+    -------
+    isur : 0 for the upper surface, 1 for the lower surface, -1 for webs
+    idsect : sector or number of the web
+    yseg, zseg, wseg : middle in the reference frame, and width
+    sthseg, cthseg, s2thseg, c2thseg : sine and cosine of the angle and of twice the angle
+    """
+    nseg_l = nseg_p - nseg_u
+    iweb = np.arange(nseg - nseg_p)
+    isur = np.repeat([0, 1, -1], [nseg_u, nseg_l, len(iweb)])
 
-    # Vectorized
-    iseg = np.arange(nseg, dtype=np.int_)
-    isur[iseg < nseg_p] = 1 # Do this first
-    isur[iseg < nseg_u] = 0
-    nd_a = np.zeros(nseg, dtype=np.int_)
-    nd_a[iseg < nseg_p] = ndl1 + iseg[iseg < nseg_p] - nseg_u
-    nd_a[iseg < nseg_u] = ndu1 + iseg[iseg < nseg_u]
-    xa = xnode_u[nd_a]
-    ya = ynode_u[nd_a]
-    xb = xnode_u[nd_a + 1]
-    yb = ynode_u[nd_a + 1]
-    
-    iweb = iseg[iseg >= nseg_p] - nseg_p
-    xa[iseg >= nseg_p] = loc_web[iweb]
-    xb[iseg >= nseg_p] = xa[iseg >= nseg_p]
-    ya[iseg >= nseg_p] = weby_u[iweb]
-    yb[iseg >= nseg_p] = weby_l[iweb]
+    a_u, a_l = ndu1 + np.arange(nseg_u), ndl1 + np.arange(nseg_l)
+    xa = np.concatenate((xnode_u[a_u], xnode_l[a_l], loc_web[iweb]))
+    ya = np.concatenate((ynode_u[a_u], ynode_l[a_l], weby_u[iweb]))
+    xb = np.concatenate((xnode_u[a_u + 1], xnode_l[a_l + 1], loc_web[iweb]))
+    yb = np.concatenate((ynode_u[a_u + 1], ynode_l[a_l + 1], weby_l[iweb]))
+
+    # first sector that ends behind the segment
+    idsect = np.zeros(nseg, dtype=np.int_)
+    idsect[nseg_p:] = iweb
+    for ks in (0, 1):
+        on, ends = isur == ks, xsec_node[ks, : n_scts[ks] + 1]
+        i = np.searchsorted(ends[1:] + eps, xb[on], side="right")
+        found = i < n_scts[ks]
+        i = np.where(found, i, 0)
+        found = found & (np.real(xa[on]) > np.real(ends[i]) - eps)
+        if not np.all(found):
+            print('ERROR** unknown, contact NREL')
+        idsect[on] = np.where(found, i, 0)
 
     xba = xb - xa
     yba = ya - yb
     yseg = ch * (2. * rle - xa - xb) / 2.0  # yref coord of mid-seg pt (in r-frame)
     zseg = ch * (ya + yb) / 2.0  # zref coord of mid-seg pt (in r-frame)
     wseg = ch * np.sqrt(xba ** 2 + yba ** 2)
+    thseg = np.full(nseg, -np.pi / 2.0)
+    thseg[:nseg_p] = np.arctan(yba[:nseg_p] / xba[:nseg_p])  # thseg +ve in new y-z ref frame
 
-    thseg[isur >= 0] = np.arctan(yba[isur >= 0] / xba[isur >= 0])  # thseg +ve in new y-z ref frame
-    
-    idsect = np.zeros(nseg, dtype=np.int_)  # associated sect or web number
-    idsect[iseg >= nseg_p] = iweb
-    for iseg in range(nseg_p):  # seg numbering from le clockwise
-        ks = isur[iseg]
-        for i in range(n_scts[ks]):
-            if xa[iseg] > (xsec_node[ks, i] - eps) and xb[iseg] < (xsec_node[ks, i + 1] + eps):
-                idsect[iseg] = i
-                break
-
-    '''
-    isur = np.zeros(nseg, dtype=np.int_)  # surf id
-    thseg = np.zeros(nseg)
-    idsect = np.zeros(nseg, dtype=np.int_)  # associated sect or web number
-    yseg = np.zeros(nseg)  # y-ref of mid-seg point
-    zseg = np.zeros(nseg)  # z-ref of mid-seg point
-    wseg = np.zeros(nseg)  # seg width
-    
-    for iseg in range(nseg):  # seg numbering from le clockwise
-        ks = -2
-        if iseg < nseg_u:  # upper surface segs
-            nd_a = ndu1 + iseg
-            xa = xnode_u[nd_a]
-            ya = ynode_u[nd_a]
-            xb = xnode_u[nd_a + 1]
-            yb = ynode_u[nd_a + 1]
-            ks = 0
-        elif iseg < nseg_p:  # lower surface segs
-            nd_a = ndl1 + iseg - nseg_u
-            xa = xnode_l[nd_a]  # xref of node toward le (in a/f ref frame)
-            ya = ynode_l[nd_a]  # yref of node toward le (in new ref frame)
-            xb = xnode_l[nd_a + 1]  # xref of node toward te (in a/f ref frame)
-            yb = ynode_l[nd_a + 1]  # yref of node toward te (in new ref frame)
-            ks = 1
-        else:
-            iweb = iseg - nseg_p
-            xa = loc_web[iweb]
-            xb = xa
-            ya = weby_u[iweb]
-            yb = weby_l[iweb]
-            ks = -1
-
-        if ks == -2:
-            print(f'iseg={iseg}')
-            raise ValueError('ERROR** unknown, contact NREL')
-
-        isur[iseg] = ks
-
-        if ks >= 0:  # id associated sect number
-            icheck = True
-            for i in range(n_scts[ks]):
-                if xa > (xsec_node[ks, i] - eps) and xb < (xsec_node[ks, i + 1] + eps):
-                    idsect[iseg] = i
-                    icheck = False
-                    break
-
-            if icheck:
-                print('ERROR** unknown, contact NREL')
-        else:
-            idsect[iseg] = iweb  # id associated web number
-
-        xba = xb - xa
-        yba = ya - yb
-        yseg[iseg] = ch * (2. * rle - xa - xb) / 2.0  # yref coord of mid-seg pt (in r-frame)
-        zseg[iseg] = ch * (ya + yb) / 2.0  # zref coord of mid-seg pt (in r-frame)
-        wseg[iseg] = ch * np.sqrt(xba ** 2 + yba ** 2)
-
-        if ks >= 0:  # id associated sect number
-            thseg[iseg] = np.arctan(yba / xba)  # thseg +ve in new y-z ref frame
-        else:
-            thseg[iseg] = -np.pi / 2.0
-
-    sthseg = np.sin(thseg)
-    cthseg = np.cos(thseg)
-    s2thseg = np.sin(2.0 * thseg)
-    c2thseg = np.cos(2.0 * thseg)
-
-    return isur, idsect, yseg, zseg, wseg, sthseg, cthseg, s2thseg, c2thseg
+    return isur, idsect, yseg, zseg, wseg, np.sin(thseg), np.cos(thseg), np.sin(2.0 * thseg), np.cos(2.0 * thseg)
 
 
 def tw_rate(sloc, tw_aero):
@@ -574,6 +451,12 @@ def tw_rate(sloc, tw_aero):
     th_prime[-1] = (tw_aero[-1]-tw_aero[-2])/(sloc[-1]-sloc[-2])
 
     return th_prime
+
+
+def ply_stiffness(thp, e1, e2, g12, anu12):
+    """Entries 11, 12 and 22 of the reduced stiffness of plies at the angle thp (rad)"""
+    anud = 1.0 - anu12 * anu12 * e2 / e1
+    return q_tildas(*q_bars(thp, e1 / anud, e2 / anud, anu12 * e2 / anud, g12))
 
 
 def q_bars(thp, q11, q22, q12, q66):

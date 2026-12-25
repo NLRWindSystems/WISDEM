@@ -7,6 +7,20 @@ from wisdem.commonse.component import ExplicitComponent
 import openmdao.api as om
 
 
+def cost_multipliers(name):
+    """Names of the cost multipliers of a system, such as hub or nacelle."""
+    return [name + "_" + k + "Multiplier" for k in ("assemblyCost", "overheadCost", "profit", "transport")]
+
+
+def multiplier_partials(cost, name, parts, inputs, partials):
+    """Partials of the cost of a system by its multipliers; returns the factor on the cost of the parts."""
+    production = 1 + inputs[name + "_overheadCostMultiplier"] + inputs[name + "_assemblyCostMultiplier"]
+    sales = 1 + inputs[name + "_transportMultiplier"] + inputs[name + "_profitMultiplier"]
+    partials[cost, name + "_overheadCostMultiplier"] = partials[cost, name + "_assemblyCostMultiplier"] = sales * parts
+    partials[cost, name + "_transportMultiplier"] = partials[cost, name + "_profitMultiplier"] = production * parts
+    return sales * production
+
+
 ###### Rotor
 # -------------------------------------------------------------------------------
 class BladeCost2015(ExplicitComponent):
@@ -49,6 +63,15 @@ class BladeCost2015(ExplicitComponent):
         else:
             outputs["blade_cost"] = inputs["blade_cost_external"]
 
+    def setup_partials(self):
+        self.declare_partials("blade_cost", ["blade_mass", "blade_mass_cost_coeff", "blade_cost_external"])
+
+    def compute_partials(self, inputs, partials):
+        own = inputs["blade_cost_external"] < 1.0 or np.isnan(inputs["blade_cost_external"])
+        partials["blade_cost", "blade_mass"] = inputs["blade_mass_cost_coeff"] if own else 0.0
+        partials["blade_cost", "blade_mass_cost_coeff"] = inputs["blade_mass"] if own else 0.0
+        partials["blade_cost", "blade_cost_external"] = 0.0 if own else 1.0
+
 
 # -----------------------------------------------------------------------------------------------
 class HubCost2015(ExplicitComponent):
@@ -83,6 +106,13 @@ class HubCost2015(ExplicitComponent):
 
         # calculate component cost
         outputs["hub_cost"] = hub_mass_cost_coeff * hub_mass
+
+    def setup_partials(self):
+        self.declare_partials("hub_cost", ["hub_mass", "hub_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["hub_cost", "hub_mass"] = inputs["hub_mass_cost_coeff"]
+        partials["hub_cost", "hub_mass_cost_coeff"] = inputs["hub_mass"]
 
 
 # -------------------------------------------------------------------------------
@@ -119,6 +149,13 @@ class PitchSystemCost2015(ExplicitComponent):
         # calculate system costs
         outputs["pitch_system_cost"] = pitch_system_mass_cost_coeff * pitch_system_mass
 
+    def setup_partials(self):
+        self.declare_partials("pitch_system_cost", ["pitch_system_mass", "pitch_system_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["pitch_system_cost", "pitch_system_mass"] = inputs["pitch_system_mass_cost_coeff"]
+        partials["pitch_system_cost", "pitch_system_mass_cost_coeff"] = inputs["pitch_system_mass"]
+
 
 # -------------------------------------------------------------------------------
 class SpinnerCost2015(ExplicitComponent):
@@ -153,6 +190,13 @@ class SpinnerCost2015(ExplicitComponent):
 
         # calculate system costs
         outputs["spinner_cost"] = spinner_mass_cost_coeff * spinner_mass
+
+    def setup_partials(self):
+        self.declare_partials("spinner_cost", ["spinner_mass", "spinner_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["spinner_cost", "spinner_mass"] = inputs["spinner_mass_cost_coeff"]
+        partials["spinner_cost", "spinner_mass_cost_coeff"] = inputs["spinner_mass"]
 
 
 # -------------------------------------------------------------------------------
@@ -239,6 +283,17 @@ class HubSystemCostAdder2015(ExplicitComponent):
             (1 + hub_overheadCostMultiplier + hub_assemblyCostMultiplier) * partsCost
         )
 
+    def setup_partials(self):
+        self.declare_partials("hub_system_mass_tcc", ["hub_mass", "pitch_system_mass", "spinner_mass"], val=1.0)
+        self.declare_partials("hub_system_cost", ["hub_cost", "pitch_system_cost", "spinner_cost"])
+        self.declare_partials("hub_system_cost", cost_multipliers("hub"))
+
+    def compute_partials(self, inputs, partials):
+        parts = inputs["hub_cost"] + inputs["pitch_system_cost"] + inputs["spinner_cost"]
+        factor = multiplier_partials("hub_system_cost", "hub", parts, inputs, partials)
+        for k in ("hub_cost", "pitch_system_cost", "spinner_cost"):
+            partials["hub_system_cost", k] = factor
+
 
 # -------------------------------------------------------------------------------
 class RotorCostAdder2015(ExplicitComponent):
@@ -289,6 +344,16 @@ class RotorCostAdder2015(ExplicitComponent):
         outputs["rotor_cost"] = blade_cost * blade_number + hub_system_cost
         outputs["rotor_mass_tcc"] = blade_mass * blade_number + hub_system_mass
 
+    def setup_partials(self):
+        self.declare_partials("rotor_cost", "blade_cost")
+        self.declare_partials("rotor_mass_tcc", "blade_mass")
+        self.declare_partials("rotor_cost", "hub_system_cost", val=1.0)
+        self.declare_partials("rotor_mass_tcc", "hub_system_mass_tcc", val=1.0)
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        partials["rotor_cost", "blade_cost"] = discrete_inputs["blade_number"]
+        partials["rotor_mass_tcc", "blade_mass"] = discrete_inputs["blade_number"]
+
 
 # -------------------------------------------------------------------------------
 
@@ -326,6 +391,13 @@ class LowSpeedShaftCost2015(ExplicitComponent):
         lss_mass = inputs["lss_mass"]
         outputs["lss_cost"] = lss_mass_cost_coeff * lss_mass
 
+    def setup_partials(self):
+        self.declare_partials("lss_cost", ["lss_mass", "lss_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["lss_cost", "lss_mass"] = inputs["lss_mass_cost_coeff"]
+        partials["lss_cost", "lss_mass_cost_coeff"] = inputs["lss_mass"]
+
 
 # -------------------------------------------------------------------------------
 class BearingCost2015(ExplicitComponent):
@@ -359,6 +431,13 @@ class BearingCost2015(ExplicitComponent):
         bearing_mass_cost_coeff = inputs["bearing_mass_cost_coeff"]
 
         outputs["main_bearing_cost"] = bearing_mass_cost_coeff * main_bearing_mass
+
+    def setup_partials(self):
+        self.declare_partials("main_bearing_cost", ["main_bearing_mass", "bearing_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["main_bearing_cost", "main_bearing_mass"] = inputs["bearing_mass_cost_coeff"]
+        partials["main_bearing_cost", "bearing_mass_cost_coeff"] = inputs["main_bearing_mass"]
 
 
 # -------------------------------------------------------------------------------
@@ -395,6 +474,15 @@ class GearboxCost2015(ExplicitComponent):
 
         outputs["gearbox_cost"] = inputs["gearbox_mass"] * inputs["gearbox_torque_density"] * inputs["gearbox_torque_cost"] * 1e-3
 
+    def setup_partials(self):
+        self.declare_partials("gearbox_cost", ["gearbox_mass", "gearbox_torque_density", "gearbox_torque_cost"])
+
+    def compute_partials(self, inputs, partials):
+        mass, density, cost = inputs["gearbox_mass"], inputs["gearbox_torque_density"], inputs["gearbox_torque_cost"]
+        partials["gearbox_cost", "gearbox_mass"] = density * cost * 1e-3
+        partials["gearbox_cost", "gearbox_torque_density"] = mass * cost * 1e-3
+        partials["gearbox_cost", "gearbox_torque_cost"] = mass * density * 1e-3
+
 
 # -------------------------------------------------------------------------------
 class BrakeCost2020(ExplicitComponent):
@@ -429,6 +517,13 @@ class BrakeCost2020(ExplicitComponent):
 
         outputs["brake_cost"] = brake_mass_cost_coeff * brake_mass
 
+    def setup_partials(self):
+        self.declare_partials("brake_cost", ["brake_mass", "brake_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["brake_cost", "brake_mass"] = inputs["brake_mass_cost_coeff"]
+        partials["brake_cost", "brake_mass_cost_coeff"] = inputs["brake_mass"]
+
 
 # -------------------------------------------------------------------------------
 class HighSpeedShaftCost2015(ExplicitComponent):
@@ -462,6 +557,13 @@ class HighSpeedShaftCost2015(ExplicitComponent):
         hss_mass_cost_coeff = inputs["hss_mass_cost_coeff"]
 
         outputs["hss_cost"] = hss_mass_cost_coeff * hss_mass
+
+    def setup_partials(self):
+        self.declare_partials("hss_cost", ["hss_mass", "hss_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["hss_cost", "hss_mass"] = inputs["hss_mass_cost_coeff"]
+        partials["hss_cost", "hss_mass_cost_coeff"] = inputs["hss_mass"]
 
 
 # -------------------------------------------------------------------------------
@@ -504,6 +606,15 @@ class GeneratorCost2015(ExplicitComponent):
         else:
             outputs["generator_cost"] = inputs["generator_cost_external"]
 
+    def setup_partials(self):
+        self.declare_partials("generator_cost", ["generator_mass", "generator_mass_cost_coeff", "generator_cost_external"])
+
+    def compute_partials(self, inputs, partials):
+        own = inputs["generator_cost_external"] < 1.0
+        partials["generator_cost", "generator_mass"] = inputs["generator_mass_cost_coeff"] if own else 0.0
+        partials["generator_cost", "generator_mass_cost_coeff"] = inputs["generator_mass"] if own else 0.0
+        partials["generator_cost", "generator_cost_external"] = 0.0 if own else 1.0
+
 
 # -------------------------------------------------------------------------------
 class BedplateCost2015(ExplicitComponent):
@@ -537,6 +648,13 @@ class BedplateCost2015(ExplicitComponent):
         bedplate_mass_cost_coeff = inputs["bedplate_mass_cost_coeff"]
 
         outputs["bedplate_cost"] = bedplate_mass_cost_coeff * bedplate_mass
+
+    def setup_partials(self):
+        self.declare_partials("bedplate_cost", ["bedplate_mass", "bedplate_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["bedplate_cost", "bedplate_mass"] = inputs["bedplate_mass_cost_coeff"]
+        partials["bedplate_cost", "bedplate_mass_cost_coeff"] = inputs["bedplate_mass"]
 
 
 # ---------------------------------------------------------------------------------
@@ -572,6 +690,13 @@ class YawSystemCost2015(ExplicitComponent):
 
         outputs["yaw_system_cost"] = yaw_mass_cost_coeff * yaw_mass
 
+    def setup_partials(self):
+        self.declare_partials("yaw_system_cost", ["yaw_mass", "yaw_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["yaw_system_cost", "yaw_mass"] = inputs["yaw_mass_cost_coeff"]
+        partials["yaw_system_cost", "yaw_mass_cost_coeff"] = inputs["yaw_mass"]
+
 
 # ---------------------------------------------------------------------------------
 class ConverterCost2015(ExplicitComponent):
@@ -606,10 +731,19 @@ class ConverterCost2015(ExplicitComponent):
         converter_mass_cost_coeff = inputs["converter_mass_cost_coeff"]
         converter_cost_external = inputs["converter_cost_external"]
 
-        if converter_cost_external == 0.0:
+        if np.real(converter_cost_external) == 0.0:  # not switched by a complex step
             outputs["converter_cost"] = converter_mass_cost_coeff * converter_mass
         else:
             outputs["converter_cost"] = converter_cost_external
+
+    def setup_partials(self):
+        self.declare_partials("converter_cost", ["converter_mass", "converter_mass_cost_coeff", "converter_cost_external"])
+
+    def compute_partials(self, inputs, partials):
+        own = inputs["converter_cost_external"] == 0.0
+        partials["converter_cost", "converter_mass"] = inputs["converter_mass_cost_coeff"] if own else 0.0
+        partials["converter_cost", "converter_mass_cost_coeff"] = inputs["converter_mass"] if own else 0.0
+        partials["converter_cost", "converter_cost_external"] = 0.0 if own else 1.0
 
 
 # ---------------------------------------------------------------------------------
@@ -646,6 +780,13 @@ class HydraulicCoolingCost2015(ExplicitComponent):
         # calculate cost
         outputs["hvac_cost"] = hvac_mass_cost_coeff * hvac_mass
 
+    def setup_partials(self):
+        self.declare_partials("hvac_cost", ["hvac_mass", "hvac_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["hvac_cost", "hvac_mass"] = inputs["hvac_mass_cost_coeff"]
+        partials["hvac_cost", "hvac_mass_cost_coeff"] = inputs["hvac_mass"]
+
 
 # ---------------------------------------------------------------------------------
 class NacelleCoverCost2015(ExplicitComponent):
@@ -679,6 +820,13 @@ class NacelleCoverCost2015(ExplicitComponent):
         cover_mass_cost_coeff = inputs["cover_mass_cost_coeff"]
 
         outputs["cover_cost"] = cover_mass_cost_coeff * cover_mass
+
+    def setup_partials(self):
+        self.declare_partials("cover_cost", ["cover_mass", "cover_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["cover_cost", "cover_mass"] = inputs["cover_mass_cost_coeff"]
+        partials["cover_cost", "cover_mass_cost_coeff"] = inputs["cover_mass"]
 
 
 # ---------------------------------------------------------------------------------
@@ -714,6 +862,13 @@ class ElecConnecCost2015(ExplicitComponent):
 
         outputs["elec_cost"] = elec_connec_machine_rating_cost_coeff * machine_rating
 
+    def setup_partials(self):
+        self.declare_partials("elec_cost", ["machine_rating", "elec_connec_machine_rating_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["elec_cost", "machine_rating"] = inputs["elec_connec_machine_rating_cost_coeff"]
+        partials["elec_cost", "elec_connec_machine_rating_cost_coeff"] = inputs["machine_rating"]
+
 
 # ---------------------------------------------------------------------------------
 class ControlsCost2015(ExplicitComponent):
@@ -747,6 +902,13 @@ class ControlsCost2015(ExplicitComponent):
         coeff = inputs["controls_machine_rating_cost_coeff"]
 
         outputs["controls_cost"] = machine_rating * coeff
+
+    def setup_partials(self):
+        self.declare_partials("controls_cost", ["machine_rating", "controls_machine_rating_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["controls_cost", "machine_rating"] = inputs["controls_machine_rating_cost_coeff"]
+        partials["controls_cost", "controls_machine_rating_cost_coeff"] = inputs["machine_rating"]
 
 
 # ---------------------------------------------------------------------------------
@@ -807,6 +969,15 @@ class PlatformsMainframeCost2015(ExplicitComponent):
         # aggregate all three mainframe costs
         outputs["platforms_cost"] = NacellePlatformsCost + craneCost  # + BaseHardwareCost
 
+    def setup_partials(self):
+        self.declare_partials("platforms_cost", ["platforms_mass", "platforms_mass_cost_coeff", "crane_cost"])
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        crane = discrete_inputs["crane"]
+        partials["platforms_cost", "platforms_mass"] = inputs["platforms_mass_cost_coeff"]
+        partials["platforms_cost", "platforms_mass_cost_coeff"] = inputs["platforms_mass"] - (3e3 if crane else 0.0)
+        partials["platforms_cost", "crane_cost"] = 1.0 if crane else 0.0
+
 
 # -------------------------------------------------------------------------------
 class TransformerCost2015(ExplicitComponent):
@@ -840,6 +1011,13 @@ class TransformerCost2015(ExplicitComponent):
         transformer_mass_cost_coeff = inputs["transformer_mass_cost_coeff"]
 
         outputs["transformer_cost"] = transformer_mass_cost_coeff * transformer_mass
+
+    def setup_partials(self):
+        self.declare_partials("transformer_cost", ["transformer_mass", "transformer_mass_cost_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["transformer_cost", "transformer_mass"] = inputs["transformer_mass_cost_coeff"]
+        partials["transformer_cost", "transformer_mass_cost_coeff"] = inputs["transformer_mass"]
 
 
 # -------------------------------------------------------------------------------
@@ -1049,6 +1227,24 @@ class NacelleSystemCostAdder2015(ExplicitComponent):
             (1 + nacelle_overheadCostMultiplier + nacelle_assemblyCostMultiplier) * partsCost
         )
 
+    # The parts, of which there is one each, except for the main bearings
+    masses = ["%s_mass" % k for k in ("lss", "gearbox", "hss", "brake", "generator", "bedplate", "yaw", "converter", "hvac", "cover", "platforms", "transformer")]  # fmt: skip
+    costs = ["%s_cost" % k for k in ("lss", "gearbox", "hss", "brake", "generator", "bedplate", "yaw_system", "converter", "hvac", "cover", "elec", "controls", "platforms", "transformer")]  # fmt: skip
+
+    def setup_partials(self):
+        self.declare_partials("nacelle_mass_tcc", self.masses, val=1.0)
+        self.declare_partials("nacelle_mass_tcc", "main_bearing_mass")
+        self.declare_partials("nacelle_cost", self.costs + ["main_bearing_cost"] + cost_multipliers("nacelle"))
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n_bearings = discrete_inputs["main_bearing_number"]
+        partials["nacelle_mass_tcc", "main_bearing_mass"] = n_bearings
+        parts = sum(inputs[k] for k in self.costs) + n_bearings * inputs["main_bearing_cost"]
+        factor = multiplier_partials("nacelle_cost", "nacelle", parts, inputs, partials)
+        for k in self.costs:
+            partials["nacelle_cost", k] = factor
+        partials["nacelle_cost", "main_bearing_cost"] = n_bearings * factor
+
 
 ###### Tower
 # -------------------------------------------------------------------------------
@@ -1096,6 +1292,15 @@ class TowerCost2015(ExplicitComponent):
             print(
                 "Warning: turbine_costsse_2015.py : TowerCost2015.compute : No tower mass provided.  Assuming $0 for tower cost, LCOE will be artificially low."
             )
+
+    def setup_partials(self):
+        self.declare_partials("tower_parts_cost", ["tower_mass", "tower_mass_cost_coeff", "tower_cost_external"])
+
+    def compute_partials(self, inputs, partials):
+        own = inputs["tower_cost_external"] < 1.0
+        partials["tower_parts_cost", "tower_mass"] = inputs["tower_mass_cost_coeff"] if own else 0.0
+        partials["tower_parts_cost", "tower_mass_cost_coeff"] = inputs["tower_mass"] if own else 0.0
+        partials["tower_parts_cost", "tower_cost_external"] = 0.0 if own else 1.0
 
 
 # -------------------------------------------------------------------------------
@@ -1154,6 +1359,13 @@ class TowerCostAdder2015(ExplicitComponent):
         outputs["tower_cost"] = (1 + tower_transportMultiplier + tower_profitMultiplier) * (
             (1 + tower_overheadCostMultiplier + tower_assemblyCostMultiplier) * partsCost
         )
+
+    def setup_partials(self):
+        self.declare_partials("tower_cost", ["tower_parts_cost"] + cost_multipliers("tower"))
+
+    def compute_partials(self, inputs, partials):
+        parts = inputs["tower_parts_cost"]
+        partials["tower_cost", "tower_parts_cost"] = multiplier_partials("tower_cost", "tower", parts, inputs, partials)
 
 
 # -------------------------------------------------------------------------------
@@ -1247,8 +1459,25 @@ class TurbineCostAdder2015(ExplicitComponent):
         )
         outputs["turbine_cost_kW"] = outputs["turbine_cost"] / inputs["machine_rating"]
 
+    def setup_partials(self):
+        self.declare_partials("turbine_mass_tcc", ["rotor_mass_tcc", "nacelle_mass_tcc", "tower_mass"], val=1.0)
+        costs = ["rotor_cost", "nacelle_cost", "tower_cost"]
+        self.declare_partials(["turbine_cost", "turbine_cost_kW"], costs + cost_multipliers("turbine"))
+        self.declare_partials("turbine_cost_kW", "machine_rating")
 
-class Outputs2Screen(om.ExplicitComponent):  # no outputs, so no derivatives
+    def compute_partials(self, inputs, partials):
+        rating = inputs["machine_rating"]
+        costs = ["rotor_cost", "nacelle_cost", "tower_cost"]
+        parts = sum(inputs[k] for k in costs)
+        factor = multiplier_partials("turbine_cost", "turbine", parts, inputs, partials)
+        for k in costs:
+            partials["turbine_cost", k] = factor
+        for k in costs + cost_multipliers("turbine"):
+            partials["turbine_cost_kW", k] = partials["turbine_cost", k] / rating
+        partials["turbine_cost_kW", "machine_rating"] = -factor * parts / rating**2
+
+
+class Outputs2Screen(ExplicitComponent):
     """
     Print cost outputs to the terminal
 
@@ -1489,6 +1718,9 @@ class Outputs2Screen(om.ExplicitComponent):  # no outputs, so no derivatives
             )
             print("Turbine cost per kW     %.3f k USD/kW" % inputs["turbine_cost_kW"][0])
             print("################################################")
+
+    def setup_partials(self):
+        """There are no outputs and so no derivatives."""
 
 
 # -------------------------------------------------------------------------------

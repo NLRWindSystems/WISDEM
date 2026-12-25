@@ -4,23 +4,24 @@ from wisdem.commonse import eps
 
 # Compute costs based on "Optimum Design of Steel Structures" by Farkas and Jarmai
 # All correlations are based in mm and all inputs are assumed to be in m and then converted within the functions
+# Times are summed over the given axis, by default over everything
 
 
-def steel_cutting_plasma_time(length, thickness):
+def steel_cutting_plasma_time(length, thickness, axis=None):
     # Length input as meters, thickness in mm
     # time = length / (-0.180150943 + 41.03815215/(1e3*thickness+eps)) # minutes
     # Better conditioned polynomial fit to the above correlation
     pp = np.array([2.44908121e02, 1.74461814e01, 7.05214799e-02])
     time = length * np.polyval(pp, thickness)
-    return np.sum(time)
+    return np.sum(time, axis=axis)
 
 
-def steel_rolling_time(theta, radius, thickness):
+def steel_rolling_time(theta, radius, thickness, axis=None):
     # Radius and thickness input as meters, converted to mm
     time = theta * np.exp(
         6.8582513 - 4.527217 / np.sqrt(1e3 * thickness + eps) + 0.009541996 * np.sqrt(2 * 1e3 * radius)
     )
-    return np.sum(time)
+    return np.sum(time, axis=axis)
 
 
 def steel_tube_cutgrind_time(theta, radius, thickness, angle):
@@ -32,18 +33,18 @@ def steel_tube_cutgrind_time(theta, radius, thickness, angle):
     return np.sum(time)
 
 
-def steel_welding_time(theta, npieces, mtotal, length, thickness, coeff):
+def steel_welding_time(theta, npieces, mtotal, length, thickness, coeff, axis=None):
     # Length input as meters, thickness as mm
     # Tw1
-    time = np.sum(theta * np.sqrt(npieces * mtotal))
+    time = np.sum(theta * np.sqrt(npieces * mtotal), axis=axis)
     # Tw2+Tw3
-    time += np.sum(1.3e-3 * coeff * (length) * (1e3 * thickness) ** 1.9358)
+    time += np.sum(1.3e-3 * coeff * (length) * (1e3 * thickness) ** 1.9358, axis=axis)
     return time
 
 
-def steel_butt_welding_time(theta, npieces, mtotal, length, thickness):
+def steel_butt_welding_time(theta, npieces, mtotal, length, thickness, axis=None):
     # FCAW-MC Metal Cored Arc Welding
-    return steel_welding_time(theta, npieces, mtotal, length, thickness, 0.152)
+    return steel_welding_time(theta, npieces, mtotal, length, thickness, 0.152, axis=axis)
 
 
 def steel_fillet_welding_time(theta, npieces, mtotal, length, thickness):

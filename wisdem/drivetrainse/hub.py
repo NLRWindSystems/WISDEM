@@ -39,6 +39,16 @@ class FindMaxTorque(ExplicitComponent):
         omega = np.scalar(inputs["rated_rpm"][0]) * np.pi / 30.0
         outputs["max_torque"] = np.scalar(inputs["blades_I"][0]) * omega / np.scalar(inputs["stop_time"][0])
 
+    def setup_partials(self):
+        self.declare_partials("max_torque", "blades_I", rows=[0], cols=[0])
+        self.declare_partials("max_torque", ["rated_rpm", "stop_time"])
+
+    def compute_partials(self, inputs, partials):
+        I, rpm, time = inputs["blades_I"][0], inputs["rated_rpm"][0], inputs["stop_time"][0]
+        partials["max_torque", "blades_I"] = rpm * np.pi / 30.0 / time
+        partials["max_torque", "rated_rpm"] = I * np.pi / 30.0 / time
+        partials["max_torque", "stop_time"] = -I * rpm * np.pi / 30.0 / time**2
+
 
 class HubShell(ExplicitComponent):
     """
@@ -150,7 +160,7 @@ class HubShell(ExplicitComponent):
 
         # Sum masses flange and hub
         hub_mass_user = np.scalar(inputs["hub_shell_mass_user"][0])
-        hub_mass = main_flange_mass + sph_hub_mass if hub_mass_user == 0.0 else hub_mass_user
+        hub_mass = main_flange_mass + sph_hub_mass if np.real(hub_mass_user) == 0.0 else hub_mass_user
 
         # Compute cost
         hub_cost = hub_mass * inputs["metal_cost"]
@@ -168,6 +178,16 @@ class HubShell(ExplicitComponent):
             (2.0 / 3.0) * hub_mass * (0.5 * dsgn_hub_diam) ** 2 * np.ones(3), np.zeros(3)
         ]  # Spherical shell
         outputs["constr_hub_diameter"] = dsgn_hub_diam - min_hub_diam  # Should be > 0
+
+    def setup_partials(self):
+        thickness = ["hub_diameter", "max_torque", "Xy", "hub_stress_concentration"]
+        flange = ["flange_t2shell_t", "flange_OD2hub_D", "flange_ID2flange_OD"]
+        mass = thickness + flange + ["rho", "hub_shell_mass_user"]
+        self.declare_partials(["hub_mass", "hub_I"], mass, method="cs")
+        self.declare_partials("hub_cost", mass + ["metal_cost"], method="cs")
+        self.declare_partials("hub_cm", thickness + flange, method="cs")  # the density cancels
+        self.declare_partials("constr_hub_diameter", "hub_diameter", val=1.0)
+        self.declare_partials("constr_hub_diameter", ["blade_root_diameter", "hub_in2out_circ"], method="cs")
 
 
 class Spinner(ExplicitComponent):
@@ -342,7 +362,7 @@ class Spinner(ExplicitComponent):
         bracket_mass_total = bracket_mass * (discrete_inputs["n_front_brackets"] + discrete_inputs["n_rear_brackets"])
 
         mass_user = np.scalar(inputs["spinner_mass_user"][0])
-        mass = spin_shell_mass + bracket_mass_total if mass_user == 0.0 else mass_user
+        mass = spin_shell_mass + bracket_mass_total if np.real(mass_user) == 0.0 else mass_user
 
         # Compute outputs and assign them to openmdao outputs
         outputs["spinner_diameter"] = sph_spin_diam
@@ -354,6 +374,17 @@ class Spinner(ExplicitComponent):
         outputs["spinner_I"] = np.r_[
             (2.0 / 3.0) * mass * (0.5 * sph_spin_diam) ** 2 * np.ones(3), np.zeros(3)
         ]  # Spherical shell
+
+    def setup_partials(self):
+        self.declare_partials("spinner_diameter", "hub_diameter", val=1.0)
+        self.declare_partials("spinner_diameter", "clearance_hub_spinner", val=2.0)
+        self.declare_partials("spinner_cm", "hub_diameter", val=0.5)
+        design = [
+            "blade_root_diameter", "hub_diameter", "clearance_hub_spinner", "spin_hole_incr", "spinner_gust_ws",
+            "composite_Xt", "composite_rho", "Xy", "metal_rho",
+        ]  # fmt: skip
+        self.declare_partials(["spinner_mass", "spinner_I"], design + ["spinner_mass_user"], method="cs")
+        self.declare_partials("spinner_cost", design + ["composite_cost", "metal_cost"], method="cs")
 
 
 class PitchSystem(ExplicitComponent):
@@ -413,7 +444,7 @@ class PitchSystem(ExplicitComponent):
             + 12.6 * np.abs(inputs["BRFM"]) * inputs["rho"] / inputs["Xy"]
         )
         mass_user = np.scalar(inputs["pitch_system_mass_user"][0])
-        mass = mass if mass_user == 0.0 else mass_user
+        mass = mass if np.real(mass_user) == 0.0 else mass_user
 
         r_hub = 0.5 * inputs["hub_diameter"]
         I = np.r_[mass * r_hub**2 * np.array([1.0, 0.5, 0.5]), np.zeros(3)]
@@ -429,6 +460,37 @@ class PitchSystem(ExplicitComponent):
                 )
             )
             sys.stderr.write("PitchSystem OUT: mass {:.1f} kg\n".format(np.scalar(mass)))
+
+    def setup_partials(self):
+        design = ["pitch_system_scaling_factor", "blade_mass", "BRFM", "rho", "Xy", "pitch_system_mass_user"]
+        self.declare_partials("pitch_mass", design)
+        self.declare_partials("pitch_I", design + ["hub_diameter"], rows=np.arange(3), cols=np.zeros(3, dtype=int))
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n_blades = discrete_inputs["n_blades"]
+        factor, blade_mass, M, rho, Xy, user = (
+            inputs[k][0] for k in ("pitch_system_scaling_factor", "blade_mass", "BRFM", "rho", "Xy", "pitch_system_mass_user")
+        )
+        bearing = 12.6 * np.abs(M) * rho / Xy
+        mass = factor * (0.22 * blade_mass * n_blades + bearing)
+        d = {
+            "pitch_system_scaling_factor": 0.22 * blade_mass * n_blades + bearing,
+            "blade_mass": factor * 0.22 * n_blades,
+            "BRFM": factor * 12.6 * np.sign(M) * rho / Xy,
+            "rho": factor * 12.6 * np.abs(M) / Xy,
+            "Xy": -factor * bearing / Xy,
+            "pitch_system_mass_user": 0.0,
+        }
+        if user != 0.0:
+            mass = user
+            d = {k: float(k == "pitch_system_mass_user") for k in d}
+
+        D = inputs["hub_diameter"][0]
+        shape = np.array([1.0, 0.5, 0.5])
+        for k, v in d.items():
+            partials["pitch_mass", k] = v
+            partials["pitch_I", k] = v * 0.25 * D**2 * shape
+        partials["pitch_I", "hub_diameter"] = mass * 0.5 * D * shape
 
 
 class Hub_Adder(ExplicitComponent):
@@ -505,18 +567,17 @@ class Hub_Adder(ExplicitComponent):
         m_user = np.scalar(inputs["hub_system_mass_user"][0])
         cm_hub = np.scalar(inputs["hub_cm"][0])
         cm_spin = np.scalar(inputs["spinner_cm"][0])
-        cm_user = inputs["hub_system_cm_user"]
-        I_user = inputs["hub_system_cm_user"]
+        cm_user = np.scalar(inputs["hub_system_cm_user"][0])
+        I_user = inputs["hub_system_I_user"]
 
         # Mass and cost totals
         m_total = m_pitch + m_hub + m_spin
-        coeff = 1.0 if m_user == 0.0 else m_user / m_total
-        m_total *= coeff
+        coeff = 1.0 if np.real(m_user) == 0.0 else m_user / m_total
         c_total = coeff * inputs["pitch_cost"] + inputs["hub_cost"] + inputs["spinner_cost"]
 
         # CofM total
         cm_total = ((m_pitch + m_hub) * cm_hub + m_spin * cm_spin) / m_total
-        if cm_user != 0.0:
+        if np.real(cm_user) != 0.0:
             cm_total = cm_user
         
         # I total
@@ -527,14 +588,75 @@ class Hub_Adder(ExplicitComponent):
         r = np.array([cm_spin - cm_total, 0.0, 0.0])
         I_total += util.assembleI(inputs["spinner_I"]) + m_spin * (np.dot(r, r) * np.eye(3) - np.outer(r, r))
         I_total *= coeff
-        if np.any(I_user):
-            I_total = I_user
+        if np.any(np.real(I_user)):
+            I_total = util.assembleI(I_user)
         
         # Outputs
-        outputs["hub_system_mass"] = m_total
+        outputs["hub_system_mass"] = coeff * m_total
         outputs["hub_system_cost"] = c_total
         outputs["hub_system_cm"] = cm_total
         outputs["hub_system_I"] = util.unassembleI(I_total)
+
+    def setup_partials(self):
+        parts = ["pitch_mass", "hub_mass", "spinner_mass"]
+        self.declare_partials("hub_system_mass", parts + ["hub_system_mass_user"])
+        self.declare_partials("hub_system_cost", ["hub_cost", "spinner_cost"], val=1.0)
+        self.declare_partials("hub_system_cost", parts + ["pitch_cost", "hub_system_mass_user"])
+        self.declare_partials("hub_system_cm", parts + ["hub_cm", "spinner_cm", "hub_system_cm_user"])
+        self.declare_partials(
+            "hub_system_I", parts + ["hub_cm", "spinner_cm", "hub_system_mass_user", "hub_system_cm_user"],
+            rows=np.arange(6), cols=np.zeros(6, dtype=int),
+        )  # fmt: skip
+        self.declare_partials(
+            "hub_system_I", ["pitch_I", "hub_I", "spinner_I", "hub_system_I_user"], rows=np.arange(6), cols=np.arange(6)
+        )
+
+    def compute_partials(self, inputs, partials):
+        parts = ("pitch", "hub", "spinner")
+        position = {"pitch": "hub_cm", "hub": "hub_cm", "spinner": "spinner_cm"}
+        m = {k: inputs[k + "_mass"][0] for k in parts}
+        x = {k: inputs[position[k]][0] for k in parts}
+        m_user, cm_user = inputs["hub_system_mass_user"][0], inputs["hub_system_cm_user"][0]
+        m_sum = sum(m.values())
+
+        scaled = m_user != 0.0
+        coeff = m_user / m_sum if scaled else 1.0
+        dcoeff = {k + "_mass": -coeff / m_sum if scaled else 0.0 for k in parts}
+        dcoeff["hub_system_mass_user"] = 1.0 / m_sum if scaled else 0.0
+
+        cm = sum(m[k] * x[k] for k in parts) / m_sum
+        dcm = {k + "_mass": (x[k] - cm) / m_sum for k in parts}
+        dcm["hub_cm"], dcm["spinner_cm"] = (m["pitch"] + m["hub"]) / m_sum, m["spinner"] / m_sum
+        dcm["hub_system_cm_user"] = 0.0
+        if cm_user != 0.0:
+            cm = cm_user
+            dcm = {k: float(k == "hub_system_cm_user") for k in dcm}
+        for k, v in dcm.items():
+            partials["hub_system_cm", k] = v
+
+        for k, v in dcoeff.items():
+            partials["hub_system_cost", k] = v * inputs["pitch_cost"][0]
+            partials["hub_system_mass", k] = float(scaled) if k == "hub_system_mass_user" else float(not scaled)
+        partials["hub_system_cost", "pitch_cost"] = coeff
+
+        # The offsets along the shaft add inertia about y and z
+        across = np.array([0.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+        offset = {k: x[k] - cm for k in parts}
+        I = sum(inputs[k + "_I"] for k in parts) + sum(m[k] * offset[k] ** 2 for k in parts) * across
+        by_cm = -2.0 * sum(m[k] * offset[k] for k in parts)
+        dI = {k: coeff * by_cm * v * across for k, v in dcm.items()}
+        dI["hub_system_mass_user"] = np.zeros(6)
+        for k in parts:
+            dI[k + "_mass"] += coeff * offset[k] ** 2 * across
+            dI[position[k]] += coeff * 2.0 * m[k] * offset[k] * across
+        for k, v in dcoeff.items():
+            dI[k] += v * I
+        given = np.any(inputs["hub_system_I_user"])
+        for k, v in dI.items():
+            partials["hub_system_I", k] = 0.0 if given else v
+        for k in parts:
+            partials["hub_system_I", k + "_I"] = 0.0 if given else coeff
+        partials["hub_system_I", "hub_system_I_user"] = float(given)
 
 
 class Hub_System(om.Group):

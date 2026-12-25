@@ -195,6 +195,32 @@ class TestLogWindGradients(unittest.TestCase):
 
 
 ### The partials are currently not correct, so skip this test
+class TestWaveGradients(unittest.TestCase):
+    def check(self, comp, **inputs):
+        prob = om.Problem(reports=False)
+        prob.model.add_subsystem("comp", comp, promotes=["*"])
+        prob.setup(force_alloc_complex=True)
+        for k, v in inputs.items():
+            prob.set_val(k, v)
+        prob.run_model()
+        assert_check_partials(prob.check_partials(out_stream=None, method="cs"), atol=1e-7, rtol=1e-7)
+        return prob
+
+    def testLinearWaves(self):
+        """Nodes in the water, above it and below the sea floor, which may have either sign."""
+        waves = dict(rho_water=1025.0, z=[-40.0, -29.0, -12.0, -1.0, 3.0], z_surface=0.5, Hsig_wave=6.0, Tsig_wave=9.0)
+        for z_floor in (-30.0, 30.0):
+            for Uc in (0.0, 1.5):
+                self.check(env.LinearWaves(nPoints=5), z_floor=z_floor, Uc=Uc, **waves)
+
+        prob = self.check(env.LinearWaves(nPoints=5), z_floor=-30.0, **waves)
+        self.assertGreater(np.abs(prob.compute_totals(of=["U"], wrt=["Tsig_wave"])["U", "Tsig_wave"]).max(), 0.01)
+
+    def testNoWater(self):
+        self.check(env.WaveBase(nPoints=3), z=[-2.0, -1.0, 0.0])
+        self.check(env.WindBase(nPoints=3), z=[1.0, 2.0, 3.0])
+
+
 class TestMonopileSoil(unittest.TestCase):
     D, L, G, nu = 8.0, 40.0, 5e7, 0.4
 

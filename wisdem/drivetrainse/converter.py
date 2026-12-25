@@ -456,4 +456,9 @@ class Converter(ExplicitComponent):
         outputs["P_loss_total_kW"] = losses["P_loss_total_kW"]
         outputs["eta_conv_pct"] = losses["eta_conv_pct"]
 
+    def setup_partials(self):
+        # The other inputs only change numbers that are rounded up: modules, inductance and capacitance of the DC link
+        wrt = ["machine_rating", "f_grid", "f_sw", "V_dc_drop", "m_max", "Q_cap_pu", "v_step_V", "c_step_uF", "l_step_uH"]
+        self.declare_partials("*", wrt + ["aux_frac", "Idc_ripple_pu"], method="cs")
+
 # --------------------------------------------

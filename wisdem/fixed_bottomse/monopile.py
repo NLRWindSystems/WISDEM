@@ -2,13 +2,26 @@ import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 import wisdem.commonse.utilities as util
-import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
 import wisdem.commonse.cylinder_member as mem
 from wisdem.commonse import NFREQ, gravity
 from wisdem.commonse.environment import MonopileSoil
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import STEP, ExplicitComponent
+from wisdem.commonse.frame import Links, ModeShapes, frame_model, linear_loads, mass_about_node
 
-RIGID = 1e30
+# Columns of the forces at the upper end of the elements in gradframe, and their signs, for the outputs of the frames
+FORCES = {"Fz": (6, 1.0), "Vx": (8, -1.0), "Vy": (7, 1.0), "Mxx": (11, -1.0), "Myy": (10, 1.0), "Mzz": (9, 1.0)}
+# Inputs for the columns of the sections of gradframe.  Vertical elements have the global y-axis as their local y-axis: Iyy is
+# for bending about it, and Asy for shear along it
+SECTION_INPUTS = ("A", "Asy", "Asx", "J0", "Iyy", "Ixx", "E", "G", "rho")
+
+
+def lateral_partials(disp, J):
+    """Derivatives of the distance that nodes move sideways, from those of the displacements, J (6 * nodes, size)."""
+    u = disp[:, :2]
+    distance = np.sqrt(np.sum(u**2, axis=1))
+    unit = u / np.where(distance > 0.0, distance, 1.0)[:, np.newaxis]  # supports do not move
+    return np.einsum("ij,ijk->ik", unit, J.reshape(len(u), 6, -1)[:, :2])
+
 
 class PreDiscretization(ExplicitComponent):
     """
@@ -78,6 +91,28 @@ class PreDiscretization(ExplicitComponent):
         outputs["joint1"] = np.r_[0.0, 0.0, fh_tow - h_mon]
         outputs["joint2"] = np.r_[0.0, 0.0, fh_tow]
         outputs["constr_diam_consistency"] = inputs["tower_base_diameter"] / inputs["monopile_top_diameter"]
+
+    def setup_partials(self):
+        self.declare_partials("transition_piece_height", "tower_foundation_height", val=1.0)
+        self.declare_partials("z_start", "monopile_height", val=-1.0)
+        self.declare_partials("suctionpile_depth", "monopile_height", val=1.0)
+        self.declare_partials("z_start", "tower_foundation_height", val=1.0)
+        self.declare_partials("suctionpile_depth", ["tower_foundation_height", "water_depth"], val=-1.0)
+        self.declare_partials("bending_height", ["tower_foundation_height", "water_depth"], val=1.0)
+        self.declare_partials("joint1", "tower_foundation_height", rows=[2], cols=[0], val=1.0)
+        self.declare_partials("joint1", "monopile_height", rows=[2], cols=[0], val=-1.0)
+        self.declare_partials("joint2", "tower_foundation_height", rows=[2], cols=[0], val=1.0)
+        self.declare_partials("s_const1", ["monopile_height", "tower_foundation_height", "water_depth"])
+        self.declare_partials("constr_diam_consistency", ["tower_base_diameter", "monopile_top_diameter"])
+
+    def compute_partials(self, inputs, partials):
+        h = inputs["monopile_height"]
+        above = inputs["tower_foundation_height"] + inputs["water_depth"]
+        partials["s_const1", "monopile_height"] = above / h**2
+        partials["s_const1", "tower_foundation_height"] = partials["s_const1", "water_depth"] = -1.0 / h
+        d = inputs["monopile_top_diameter"]
+        partials["constr_diam_consistency", "tower_base_diameter"] = 1.0 / d
+        partials["constr_diam_consistency", "monopile_top_diameter"] = -inputs["tower_base_diameter"] / d**2
 
 
 class MonopileMass(ExplicitComponent):
@@ -177,10 +212,53 @@ class MonopileMass(ExplicitComponent):
         I_mono += util.assembleI(I_trans) + m_trans * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
         outputs["monopile_I_base"] = util.unassembleI(I_mono)
 
+    def setup_partials(self):
+        last = self.options["npts"] - 1
+        masses = ["cylinder_mass", "transition_piece_mass", "gravity_foundation_mass"]
+        self.declare_partials(["monopile_mass", "structural_mass"], masses, val=1.0)
+        self.declare_partials("structural_mass", "tower_mass", val=1.0)
+        self.declare_partials(["monopile_cost", "structural_cost"], ["cylinder_cost", "transition_piece_cost"], val=1.0)
+        self.declare_partials("structural_cost", "tower_cost", val=1.0)
+        self.declare_partials("monopile_z_cg", masses + ["cylinder_z_cg"])
+        self.declare_partials("monopile_z_cg", "z_full", rows=[0, 0], cols=[0, last])
+        self.declare_partials("transition_piece_I", "transition_piece_mass", rows=np.arange(3), cols=np.zeros(3, dtype=int))
+        self.declare_partials("transition_piece_I", "outer_diameter_full", rows=np.arange(3), cols=np.full(3, last))
+        self.declare_partials("gravity_foundation_I", "gravity_foundation_mass", rows=np.arange(3), cols=np.zeros(3, dtype=int))
+        self.declare_partials("gravity_foundation_I", "outer_diameter_full", rows=np.arange(3), cols=np.zeros(3, dtype=int))
+        self.declare_partials("monopile_I_base", "cylinder_I_base", rows=np.arange(6), cols=np.arange(6), val=1.0)
+        for wrt in ("transition_piece_mass", "gravity_foundation_mass"):
+            self.declare_partials("monopile_I_base", wrt, rows=np.arange(3), cols=np.zeros(3, dtype=int))
+        self.declare_partials("monopile_I_base", "outer_diameter_full", rows=np.tile(np.arange(3), 2), cols=np.repeat([0, last], 3))
+        self.declare_partials("monopile_I_base", "z_full", rows=[0, 1, 0, 1], cols=[0, 0, last, last])
+
+    def compute_partials(self, inputs, partials):
+        z, d = inputs["z_full"], inputs["outer_diameter_full"]
+        m = {"cylinder": inputs["cylinder_mass"][0], "transition_piece": inputs["transition_piece_mass"][0],
+             "gravity_foundation": inputs["gravity_foundation_mass"][0]}  # fmt: skip
+        height = {"cylinder": inputs["cylinder_z_cg"][0], "transition_piece": z[-1], "gravity_foundation": z[0]}
+        m_mono = sum(m.values())
+        cg = sum(m[k] * height[k] for k in m) / m_mono
+        for k in m:
+            partials["monopile_z_cg", k + "_mass"] = (height[k] - cg) / m_mono
+        partials["monopile_z_cg", "cylinder_z_cg"] = m["cylinder"] / m_mono
+        partials["monopile_z_cg", "z_full"] = np.array([m["gravity_foundation"], m["transition_piece"]]) / m_mono
+
+        shell, disk = np.array([0.125, 0.125, 0.25]), np.array([0.0625, 0.0625, 0.125])  # inertia over m d**2
+        h = z[-1] - z[0]
+        dI_shell, dI_disk = 2 * m["transition_piece"] * d[-1] * shell, 2 * m["gravity_foundation"] * d[0] * disk
+        partials["transition_piece_I", "transition_piece_mass"] = d[-1] ** 2 * shell
+        partials["transition_piece_I", "outer_diameter_full"] = dI_shell
+        partials["gravity_foundation_I", "gravity_foundation_mass"] = d[0] ** 2 * disk
+        partials["gravity_foundation_I", "outer_diameter_full"] = dI_disk
+        partials["monopile_I_base", "transition_piece_mass"] = d[-1] ** 2 * shell + h**2 * np.array([1.0, 1.0, 0.0])
+        partials["monopile_I_base", "gravity_foundation_mass"] = d[0] ** 2 * disk
+        partials["monopile_I_base", "outer_diameter_full"] = np.r_[dI_disk, dI_shell]
+        partials["monopile_I_base", "z_full"] = 2 * m["transition_piece"] * h * np.array([-1.0, -1.0, 1.0, 1.0])
+
 
 class MonopileFrame(ExplicitComponent):
     """
-    Run Frame3DD on the tower
+    Static and modal analysis of the monopile, with the tower on top if there is one, with gradframe
 
     Parameters
     ----------
@@ -389,306 +467,277 @@ class MonopileFrame(ExplicitComponent):
         self.add_output("monopile_tower_Myy", val=np.zeros((n_full + ntow_sec -1, nLC)), units="N*m")
         self.add_output("monopile_tower_Mzz", val=np.zeros((n_full + ntow_sec -1, nLC)), units="N*m")
 
+    def _members(self):
+        """For the monopile and, if there is one, the tower: names of the positions, prefixes of the sections and loads, number
+        of its first node in the frame, and number of nodes.  The tower stands on the last node of the monopile."""
+        n_mono, n_tow = self.options["n_full"], self.options["n_full_tow"]
+        members = [("nodes_xyz", "section_", "", 0, n_mono)]
+        return members + [("tower_xyz", "tower_", "tower_", n_mono - 1, n_tow)] if n_tow > 0 else members
+
+    def _joined(self):
+        """Outputs that have the values of the monopile and the tower one after the other, with the names of the inputs."""
+        pairs = {"t_full": ("t_full", "tower_t_full"), "sigma_y_full": ("sigma_y_full", "tower_sigma_y_full")}
+        return pairs | {k + "_sec": ("section_" + k, "tower_" + k) for k in SECTION_INPUTS}
+
+    def setup_partials(self):
+        opt = self.options
+        n_mono, n_tow, nLC = opt["n_full"], opt["n_full_tow"], opt["nLC"]
+        members = self._members()
+        top = "rna_" if n_tow > 0 else "turbine_"
+        self._wrt = [m[0] for m in members]
+        self._wrt += [m[1] + k for m in members for k in SECTION_INPUTS] + [m[2] + k for m in members for k in ("Px", "Py", "Pz")]
+        self._wrt += [top + k for k in ("F", "M", "mass", "cg", "I")]
+        self._wrt += ["transition_piece_mass", "transition_piece_I", "gravity_foundation_mass", "gravity_foundation_I"]
+        if opt["soil_springs"] and not opt["gravity_foundation"]:
+            self._wrt += ["k_soil_lateral", "k_soil_z", "k_soil_phi"]
+        of = ["f1", "f2", "structural_frequencies", "monopile_deflection", "top_deflection", "mudline_F", "mudline_M"]
+        of += [d + k for d in ("fore_aft", "side_side", "torsion") for k in ("_freqs", "_modes")]
+        of += [k + name for k in ("monopile_", "monopile_tower_") for name in FORCES]
+        if n_tow > 0:
+            of += ["tower_" + d + "_modes" for d in ("fore_aft", "side_side", "torsion")]
+        self.declare_partials(of, self._wrt)
+
+        n = n_mono + max(n_tow - 1, 0)
+        elem = np.arange(n - 1)
+        rows = np.repeat(elem, 6)
+        cols = (np.arange(6) + 3 * elem[:, np.newaxis]).ravel()
+        split = 3 * (n_mono - 1 if n_tow > 0 else n_mono)  # coordinates that come from the monopile
+        self._from_monopile = low = cols < split
+        self.declare_partials("section_L", "nodes_xyz", rows=rows[low], cols=cols[low])
+        if n_tow == 0:
+            return
+        self.declare_partials("section_L", "tower_xyz", rows=rows[~low], cols=cols[~low] - split)
+
+        def join(of, below, above, n_below, n_above):
+            i = np.arange(n_below)
+            self.declare_partials("monopile_tower_" + of, below, rows=i, cols=i, val=1.0)
+            i = np.arange(n_above)
+            self.declare_partials("monopile_tower_" + of, above, rows=n_below + i, cols=i, val=1.0)
+
+        for of, (below, above) in self._joined().items():
+            join(of, below, above, n_mono - 1, n_tow - 1)
+        join("outer_diameter_full", "outer_diameter_full", "tower_outer_diameter_full", n_mono - 1, n_tow)
+        join("qdyn", "qdyn", "tower_qdyn", (n_mono - 1) * nLC, n_tow * nLC)
+        i = np.arange(n_mono - 1)
+        self.declare_partials("monopile_tower_z_full", "nodes_xyz", rows=i, cols=3 * i + 2, val=1.0)
+        i = np.arange(n_tow)
+        self.declare_partials("monopile_tower_z_full", "tower_xyz", rows=n_mono - 1 + i, cols=3 * i + 2, val=1.0)
+        self.declare_partials("monopile_tower_bending_height", ["bending_height", "tower_bending_height"], val=1.0)
+
+    def _positions(self, inputs):
+        if self.options["n_full_tow"] > 0:
+            return np.vstack((inputs["nodes_xyz"][:-1, :], inputs["tower_xyz"]))
+        return inputs["nodes_xyz"]
+
+    def _supports(self, inputs, xyz):
+        """Fixed nodes, and the springs of the soil, for frame_model."""
+        nref = self.options["n_refine"]
+        if self.options["gravity_foundation"]:
+            return dict(fixed={0: "all"})
+        z = np.real(xyz[:, 2])
+        depth = np.real(inputs["suctionpile_depth"][0])
+        n_pile = np.count_nonzero(z <= z[0] + 1e-1 + depth)
+        if n_pile != nref + 1:
+            raise ValueError(
+                "The pile below the sea floor needs one section with {} nodes, but there are {} nodes in {} m".format(
+                    nref + 1, n_pile, depth
+                )
+            )
+        if not self.options["soil_springs"]:
+            return dict(fixed={i: "all" for i in range(nref + 1)})
+        # The soil holds the pile sideways along its length, and vertically and against twist at its tip
+        foundation = np.zeros((len(xyz) - 1, 2, 6))
+        foundation[:nref, :, :2] = inputs["k_soil_lateral"][:, :, np.newaxis]
+        K = np.zeros((6, 6))
+        K[2, 2], K[5, 5] = inputs["k_soil_z"][0], inputs["k_soil_phi"][0]
+        tip = np.concatenate((np.zeros(3), K.ravel(), np.zeros(36)))
+        return dict(fixed={}, matrices=([0], tip[np.newaxis, :]), foundation=foundation)
+
+    def model(self, inputs):
+        """The model of gradframe: a chain of elements from the tip of the pile to the top."""
+        members = self._members()
+        xyz = self._positions(inputs)
+        n, n_mono = len(xyz), self.options["n_full"]
+        section = np.vstack([np.stack([inputs[m[1] + k] for k in SECTION_INPUTS], axis=1) for m in members])
+
+        # The weight of the turbine or RNA is in the loads at the top.  The other masses have weight
+        top = "rna_" if self.options["n_full_tow"] > 0 else "turbine_"
+        mass, cg = inputs[top + "mass"][0], inputs[top + "cg"]
+        masses = np.zeros((3, 10))
+        masses[0, :], self._top_partials = mass_about_node(mass, cg, inputs[top + "I"])
+        for i, name in ((1, "transition_piece_"), (2, "gravity_foundation_")):
+            masses[i, 0], masses[i, 4:] = inputs[name + "mass"][0], inputs[name + "I"]
+        weight = np.array([0.0, 0.0, gravity]) * mass
+
+        cases = []
+        for k in range(self.options["nLC"]):
+            force = np.zeros((n, 6))
+            force[-1, :3] = inputs[top + "F"][:, k] + weight
+            force[-1, 3:] = inputs[top + "M"][:, k] + np.cross(cg, weight)
+            loads = [linear_loads(np.stack([inputs[m[2] + "P" + d][:, k] for d in "xyz"], axis=1)) for m in members]
+            cases.append(dict(gravity=np.array([0.0, 0.0, -gravity]), node_force=force, dist_load=(np.arange(n - 1), np.vstack(loads))))
+
+        opt = self.options["frame3dd_opt"]
+        return frame_model(
+            xyz, np.c_[np.arange(n - 1), np.arange(1, n)], section, masses=([n - 1, n_mono - 1, 0], masses), cases=cases,
+            shear=opt["shear"], geometric=opt["geom"], **self._supports(inputs, xyz),
+        )  # fmt: skip
+
+    def modes(self, model):
+        """Modes about the state of the last load case, with the shapes from the mudline to the top, relative to the motion at
+        the mudline, and polynomials of the same modes for only the tower, relative to the motion of its base."""
+        modes = model.modes(2 * NFREQ, case=self.options["nLC"] - 1)  # enough to find those of all directions
+        n, n_tow = model.n_nodes, self.options["n_full_tow"]
+        shapes, tower = {}, {}
+        for i, name in enumerate(("fore_aft", "side_side", "torsion")):
+            shapes[name] = v = ModeShapes(modes, i, NFREQ // 2, nodes=np.arange(self.options["n_refine"], n))
+            if n_tow >= 5:
+                tower[name] = [modes.polynomial(m, np.arange(n - n_tow, n), i) if m >= 0 else None for m in v.mode]
+        return modes, shapes, tower
+
+    def _mudline(self, static):
+        """Element above the sea floor, or above the gravity foundation, its forces, moments and mean rotation at the mudline."""
+        e = 0 if self.options["gravity_foundation"] else self.options["n_refine"]
+        f = static.end_forces[e]
+        return e, np.stack((-f[2], f[1], f[0])), np.stack((-f[5], f[4], f[3])), 0.5 * (static.disp[e, 3:] + static.disp[e + 1, 3:])
+
     def compute(self, inputs, outputs):
-        frame3dd_opt = self.options["frame3dd_opt"]
-        nLC          = self.options["nLC"]
-        tower_flag   = self.options["n_full_tow"] > 0
-        nref         = self.options["n_refine"]
-        
-        # ------- node data ----------------
-        if tower_flag:
-            xyz = np.vstack((inputs["nodes_xyz"][:-1, :], inputs["tower_xyz"]))
-            n_tow = inputs["tower_xyz"].shape[0]
-        else:
-            xyz = inputs["nodes_xyz"]
-            n_tow = 0
-
-        n = xyz.shape[0]
-        n_mono = inputs["nodes_xyz"].shape[0]
-        z = xyz[:, 2]
-        node = np.arange(1, n + 1)
-        r = np.zeros(n)
-        nodes = pyframe3dd.NodeData(node, xyz[:, 0], xyz[:, 1], z, r)
-        # -----------------------------------
-
-        # ------ reaction data ------------
-        if not self.options["gravity_foundation"]:
-            z_pile = z[z <= (z[0] + 1e-1 + inputs["suctionpile_depth"])]
-            if z_pile.size != nref + 1:
-                raise ValueError(
-                    "The pile below the sea floor needs one section with {} nodes, but there are {} nodes in {} m".format(
-                        nref + 1, z_pile.size, inputs["suctionpile_depth"][0]
-                    )
-                )
-            if self.options["soil_springs"]:
-                # The soil holds the pile sideways along its length (below), and vertically and against twist at its tip
-                kidx = np.array([0], dtype=np.int_)
-                kx = ky = ktx = kty = np.zeros(1)
-                kz, ktz = inputs["k_soil_z"], inputs["k_soil_phi"]
-
-            else:
-                kidx = np.arange(nref + 1, dtype=np.int_)
-                kx = ky = kz = RIGID * np.ones(nref + 1)
-                ktx = kty = ktz = RIGID * np.ones(nref + 1)
-
-        else:
-            kidx = np.array([0], dtype=np.int_)
-            kx = ky = kz = np.array([RIGID])
-            ktx = kty = ktz = np.array([RIGID])
-
-        rnode = kidx + 1  # 1-based indexing
-        reactions = pyframe3dd.ReactionData(rnode, kx, ky, kz, ktx, kty, ktz, rigid=RIGID)
-        # -----------------------------------
-
-        # ------ frame element data ------------
-        element = np.arange(1, n)
-        N1 = np.arange(1, n)
-        N2 = np.arange(2, n + 1)
-        roll = np.zeros(n - 1)
-
-        # Element properties
-        if tower_flag:
-            Area = np.r_[inputs["section_A"], inputs["tower_A"]]
-            Asx = np.r_[inputs["section_Asx"], inputs["tower_Asx"]]
-            Asy = np.r_[inputs["section_Asy"], inputs["tower_Asy"]]
-            J0 = np.r_[inputs["section_J0"], inputs["tower_J0"]]
-            Ixx = np.r_[inputs["section_Ixx"], inputs["tower_Ixx"]]
-            Iyy = np.r_[inputs["section_Iyy"], inputs["tower_Iyy"]]
-            E = np.r_[inputs["section_E"], inputs["tower_E"]]
-            G = np.r_[inputs["section_G"], inputs["tower_G"]]
-            rho = np.r_[inputs["section_rho"], inputs["tower_rho"]]
+        nLC = self.options["nLC"]
+        n_mono = self.options["n_full"]
+        xyz = self._positions(inputs)
+        outputs["section_L"] = np.sqrt(np.sum(np.diff(xyz, axis=0) ** 2, axis=1))
+        if self.options["n_full_tow"] > 0:
+            for name, (below, above) in self._joined().items():
+                outputs["monopile_tower_" + name] = np.r_[inputs[below], inputs[above]]
+            outputs["monopile_tower_z_full"] = xyz[:, 2]
             d = np.r_[inputs["outer_diameter_full"][:-1], inputs["tower_outer_diameter_full"]]
-            t = np.r_[inputs["t_full"], inputs["tower_t_full"]]
-            sigma_y = np.r_[inputs["sigma_y_full"], inputs["tower_sigma_y_full"]]
-
-            outputs["monopile_tower_z_full"] = z
             outputs["monopile_tower_outer_diameter_full"] = d
-            outputs["monopile_tower_t_full"] = t
-            outputs["monopile_tower_A_sec"] = Area
-            outputs["monopile_tower_Asx_sec"] = Asx
-            outputs["monopile_tower_Asy_sec"] = Asy
-            outputs["monopile_tower_J0_sec"] = J0
-            outputs["monopile_tower_Ixx_sec"] = Ixx
-            outputs["monopile_tower_Iyy_sec"] = Iyy
-            outputs["monopile_tower_rho_sec"] = rho
-            outputs["monopile_tower_E_sec"] = E
-            outputs["monopile_tower_G_sec"] = G
-            outputs["monopile_tower_sigma_y_full"] = sigma_y
-            outputs["monopile_tower_bending_height"] = inputs['bending_height'] + inputs['tower_bending_height']
-            for ic in range(nLC):
-                qdyn = np.r_[inputs["qdyn"][:-1,ic], inputs["tower_qdyn"][:,ic]]
-                outputs["monopile_tower_qdyn"][:, ic] = qdyn
+            outputs["monopile_tower_qdyn"] = np.vstack((inputs["qdyn"][:-1, :], inputs["tower_qdyn"]))
+            outputs["monopile_tower_bending_height"] = inputs["bending_height"] + inputs["tower_bending_height"]
 
-
-        else:
-            Area = inputs["section_A"]
-            Asx = inputs["section_Asx"]
-            Asy = inputs["section_Asy"]
-            J0 = inputs["section_J0"]
-            Ixx = inputs["section_Ixx"]
-            Iyy = inputs["section_Iyy"]
-            E = inputs["section_E"]
-            G = inputs["section_G"]
-            rho = inputs["section_rho"]
-
-        outputs["section_L"] = L = np.sqrt(np.sum(np.diff(xyz, axis=0) ** 2, axis=1))
-
-        elements = pyframe3dd.ElementData(element, N1, N2, Area, Asx, Asy, J0, Ixx, Iyy, E, G, roll, rho)
-        # -----------------------------------
-
-        # ------ options ------------
-        dx = -1.0
-        options = pyframe3dd.Options(frame3dd_opt["shear"], frame3dd_opt["geom"], dx)
-        # -----------------------------------
-
-        # initialize frame3dd object
-        self.frame = pyframe3dd.Frame(nodes, reactions, elements, options)
-        if self.options["soil_springs"] and not self.options["gravity_foundation"]:
-            k = inputs["k_soil_lateral"]
-            self.frame.changeFoundation(np.arange(1, nref + 1), k, k, np.zeros((nref, 2)))
-
-        # ------- enable dynamic analysis ----------
-        lump = 0
-        shift = 0.0
-        # Run twice the number of modes to ensure that we can ignore the torsional modes and still get the desired number of fore-aft, side-side modes
-        self.frame.enableDynamics(2 * NFREQ, frame3dd_opt["modal_method"], lump, frame3dd_opt["tol"], shift)
-        # ----------------------------
-
-        # ------ static load case 1 ------------
-        # gravity in the X, Y, Z, directions (global)
-        gx = 0.0
-        gy = 0.0
-        gz = -gravity
-
+        self.frame = model = self.model(inputs)
         for k in range(nLC):
-            load = pyframe3dd.StaticLoadCase(gx, gy, gz)
-
-            # Prepare point forces at transition node or rna
-            if tower_flag:
-                rna_F = inputs["rna_F"][:, k]
-                rna_M = inputs["rna_M"][:, k]
-                load.changePointLoads(
-                    np.array([n], dtype=np.int_),
-                    np.array([rna_F[0]]).flatten(),
-                    np.array([rna_F[1]]).flatten(),
-                    np.array([rna_F[2]]).flatten(),
-                    np.array([rna_M[0]]).flatten(),
-                    np.array([rna_M[1]]).flatten(),
-                    np.array([rna_M[2]]).flatten(),
-                )
-
-                # distributed loads
-                Px = np.r_[inputs["Px"][:, k], inputs["tower_Px"][:, k]]
-                Py = np.r_[inputs["Py"][:, k], inputs["tower_Py"][:, k]]
-                Pz = np.r_[inputs["Pz"][:, k], inputs["tower_Pz"][:, k]]                
-
-            else:
-                turb_F = inputs["turbine_F"][:, k]
-                turb_M = inputs["turbine_M"][:, k]
-                load.changePointLoads(
-                    np.array([n], dtype=np.int_),
-                    np.array([turb_F[0]]).flatten(),
-                    np.array([turb_F[1]]).flatten(),
-                    np.array([turb_F[2]]).flatten(),
-                    np.array([turb_M[0]]).flatten(),
-                    np.array([turb_M[1]]).flatten(),
-                    np.array([turb_M[2]]).flatten(),
-                )
-
-                # distributed loads: switch to local c.s.
-                Px, Py, Pz = inputs["Px"][:, k], inputs["Py"][:, k], inputs["Pz"][:, k]
-
-            # trapezoidally distributed loads
-            EL = element
-            xx1 = xy1 = xz1 = np.zeros(EL.shape)
-            xx2 = xy2 = xz2 = L
-            wx1 = Px[:-1]
-            wx2 = Px[1:]
-            wy1 = Py[:-1]
-            wy2 = Py[1:]
-            wz1 = Pz[:-1]
-            wz2 = Pz[1:]
-
-            load.changeTrapezoidalLoads(EL, xx1, xx2, wx1, wx2, xy1, xy2, wy1, wy2, xz1, xz2, wz1, wz2)
-
-            self.frame.addLoadCase(load)
-
-        # ------ add extra mass ------------
-        # Prepare transition piece, and gravity foundation (if any applicable) for "extra node mass"
-        # Turbine mass added for modal analysis only- gravity loads accounted for in point force
-        m_trans = np.scalar(inputs["transition_piece_mass"][0])
-        I_trans = inputs["transition_piece_I"].flatten()
-
-        m_grav = np.scalar(inputs["gravity_foundation_mass"][0])
-        I_grav = inputs["gravity_foundation_I"].flatten()
-
-        m_turb = np.scalar(inputs["turbine_mass"][0])
-        cg_turb = inputs["turbine_cg"].flatten()
-        I_turb = inputs["turbine_I"].flatten()
-
-        m_rna = np.scalar(inputs["rna_mass"][0])
-        cg_rna = inputs["rna_cg"].flatten()
-        I_rna = inputs["rna_I"].flatten()
-
-        if tower_flag:
-            midx = np.array([n, n_mono, 1], dtype=np.int_)
-            m_add = np.r_[m_rna, m_trans, m_grav]
-            mI = np.c_[I_rna, I_trans, I_grav]
-            mrho = np.c_[cg_rna, np.zeros(3), np.zeros(3)]
-            add_gravity = [False, True, True]
-        else:
-            midx = np.array([n_mono, n_mono, 1], dtype=np.int_)
-            m_add = np.r_[m_turb, m_trans, m_grav]
-            mI = np.c_[I_turb, I_trans, I_grav]
-            mrho = np.c_[cg_turb, np.zeros(3), np.zeros(3)]
-            add_gravity = [False, True, True]
-        self.frame.changeExtraNodeMass(
-            midx,
-            m_add,
-            mI[0, :],
-            mI[1, :],
-            mI[2, :],
-            mI[3, :],
-            mI[4, :],
-            mI[5, :],
-            mrho[0, :],
-            mrho[1, :],
-            mrho[2, :],
-            add_gravity,
-        )
-
-        # ------------------------------------
-        # Debugging
-        # self.frame.write('monopile_debug.3dd')
-        # -----------------------------------
-        # run the analysis
-        displacements, forces, rxns, internalForces, mass, modal = self.frame.run()
-
-        # natural frequncies
-        outputs["f1"] = modal.freq[0]
-        outputs["f2"] = modal.freq[1]
-        outputs["structural_frequencies"] = modal.freq[:NFREQ]
-
-        # Mode shapes from the mudline to the top, relative to the motion at the mudline
-        x, y, torsion = pyframe3dd.mode_shapes(modal, int(NFREQ / 2), nodes=np.arange(nref, n))
-        outputs["fore_aft_freqs"], outputs["fore_aft_modes"] = x.freq, x.coeffs
-        outputs["side_side_freqs"], outputs["side_side_modes"] = y.freq, y.coeffs
-        outputs["torsion_freqs"], outputs["torsion_modes"] = torsion.freq, torsion.coeffs
-
-        if tower_flag:
-            # The same modes, but only the tower, relative to the motion of its base.  This is what ElastoDyn needs.
-            for name, shapes, direction in (("fore_aft", x, 0), ("side_side", y, 1), ("torsion", torsion, 2)):
-                coeffs = np.zeros(shapes.coeffs.shape)
-                if n_tow >= 5:
-                    for i, m in enumerate(shapes.mode):
-                        if m >= 0:
-                            coeffs[i, :] = modal.result.polynomial(m, np.arange(n - n_tow, n), direction).coeffs
-                outputs["tower_" + name + "_modes"] = coeffs
-
-        # deflections due to loading (from cylinder top and wind/wave loads)
-        outputs["monopile_deflection"] = np.sqrt(displacements.dx**2 + displacements.dy**2).T
-        outputs["top_deflection"] = outputs["monopile_deflection"][-1, :]
-
-        # Record total forces and moments
-        ibase = 0 if self.options["gravity_foundation"] else 2 * nref  # first element above the sea floor
-        # Element forces follow the bent pile (axes turned by the mean rotation of the two nodes); bring them to fixed axes
-        i1, i2 = ibase // 2, ibase // 2 + 1
-        d = displacements
-        for k in range(nLC):
-            turn = 0.5 * np.array([r[k, i1] + r[k, i2] for r in (d.dxrot, d.dyrot, d.dzrot)])
-            F = np.array([-forces.Vz[k, ibase], forces.Vy[k, ibase], forces.Nx[k, ibase]])
-            M = np.array([-forces.Mzz[k, ibase], forces.Myy[k, ibase], forces.Txx[k, ibase]])
+            static = model.static(k)
+            outputs["monopile_deflection"][:, k] = np.sqrt(static.disp[:, 0] ** 2 + static.disp[:, 1] ** 2)
+            for name, (i, sign) in FORCES.items():
+                outputs["monopile_tower_" + name][:, k] = sign * static.end_forces[:, i]
+            # Element forces follow the bent pile (axes turned by the mean rotation of the two nodes); bring them to fixed axes
+            _, F, M, turn = self._mudline(static)
             outputs["mudline_F"][:, k] = -util.rotate_by_vector(F, turn)
             outputs["mudline_M"][:, k] = -util.rotate_by_vector(M, turn)
+        for name in FORCES:
+            outputs["monopile_" + name] = outputs["monopile_tower_" + name][: n_mono - 1, :]
+        outputs["top_deflection"] = outputs["monopile_deflection"][-1, :]
 
-        Fz = np.zeros((len(forces.Nx[0, 1::2]), nLC))
-        Vx = np.zeros(Fz.shape)
-        Vy = np.zeros(Fz.shape)
-        Mxx = np.zeros(Fz.shape)
-        Myy = np.zeros(Fz.shape)
-        Mzz = np.zeros(Fz.shape)
-        for ic in range(nLC):
-            # Forces and moments along the structure
-            Fz[:, ic] = forces.Nx[ic, 1::2]
-            Vx[:, ic] = -forces.Vz[ic, 1::2]
-            Vy[:, ic] = forces.Vy[ic, 1::2]
-            Mxx[:, ic] = -forces.Mzz[ic, 1::2]
-            Myy[:, ic] = forces.Myy[ic, 1::2]
-            Mzz[:, ic] = forces.Txx[ic, 1::2]
-        outputs["monopile_Fz"] = Fz[: (n_mono - 1)]
-        outputs["monopile_Vx"] = Vx[: (n_mono - 1)]
-        outputs["monopile_Vy"] = Vy[: (n_mono - 1)]
-        outputs["monopile_Mxx"] = Mxx[: (n_mono - 1)]
-        outputs["monopile_Myy"] = Myy[: (n_mono - 1)]
-        outputs["monopile_Mzz"] = Mzz[: (n_mono - 1)]
-    
+        modes, shapes, tower = self.modes(model)
+        freq = np.zeros(NFREQ)
+        freq[: len(modes.freq)] = modes.freq[:NFREQ]
+        outputs["structural_frequencies"] = freq
+        outputs["f1"], outputs["f2"] = freq[0], freq[1]
+        for name, v in shapes.items():
+            outputs[name + "_freqs"], outputs[name + "_modes"] = v.freq, v.coeffs
+            outputs["tower_" + name + "_modes"] = 0.0
+            for i, fit in enumerate(tower.get(name, [])):
+                if fit is not None:
+                    outputs["tower_" + name + "_modes"][i, :] = fit.coeffs
 
-        outputs["monopile_tower_Fz"] = Fz
-        outputs["monopile_tower_Vx"] = Vx
-        outputs["monopile_tower_Vy"] = Vy
-        outputs["monopile_tower_Mxx"] = Mxx
-        outputs["monopile_tower_Myy"] = Myy
-        outputs["monopile_tower_Mzz"] = Mzz
+    def links(self, model, inputs):
+        """How the arrays of the model depend on the inputs."""
+        nLC = self.options["nLC"]
+        members = self._members()
+        links = Links(model)
+        for xyz, section, _, first, n in members:
+            nodes = np.arange(n if first + n == model.n_nodes else n - 1)  # the tower has the position of the shared node
+            links.add("xyz", (first + nodes,), xyz, np.arange(3 * n).reshape(n, 3)[nodes])
+            elem = np.arange(n - 1)
+            for column, name in enumerate(SECTION_INPUTS):
+                links.add("section", (first + elem, column), section + name, elem)
+
+        top = "rna_" if self.options["n_full_tow"] > 0 else "turbine_"
+        for name, first, size in (("mass", 0, 1), ("cg", 1, 3), ("I", 4, 6)):
+            J = self._top_partials[:, first : first + size]
+            links.add("point_mass", (0, np.arange(10)[:, np.newaxis]), top + name, np.arange(size), J)
+        for i, name in ((1, "transition_piece_"), (2, "gravity_foundation_")):
+            links.add("point_mass", (i, 0), name + "mass", 0)
+            links.add("point_mass", (i, np.arange(4, 10)), name + "I", np.arange(6))
+
+        if "k_soil_z" in self._wrt:
+            nref = self.options["n_refine"]
+            springs = np.arange(2 * nref).reshape(nref, 2, 1)
+            links.add("foundation", (slice(nref), slice(None), slice(2)), "k_soil_lateral", springs)
+            for i, name in ((2, "k_soil_z"), (5, "k_soil_phi")):
+                links.add("node_matrix", (0, 3 + 7 * i), name, 0)
+
+        weight, (x, y, _) = inputs[top + "mass"][0] * gravity, inputs[top + "cg"]
+        for k in range(nLC):
+            force, load = "case{}.node_force".format(k), "case{}.dist_load".format(k)
+            links.add(force, (-1, np.arange(3)), top + "F", np.arange(3) * nLC + k)
+            links.add(force, (-1, np.arange(3, 6)), top + "M", np.arange(3) * nLC + k)
+            links.add(force, (-1, np.arange(2, 5)), top + "mass", 0, gravity * np.array([1.0, y, -x]))
+            links.add(force, (-1, np.array([3, 4])), top + "cg", np.array([1, 0]), np.array([weight, -weight]))
+            for _, _, prefix, first, n in members:
+                elem = np.arange(n - 1)
+                for i, name in enumerate(("Px", "Py", "Pz")):
+                    links.add(load, (first + elem, 2 + i), prefix + name, elem * nLC + k)
+                    links.add(load, (first + elem, 5 + i), prefix + name, (elem + 1) * nLC + k)
+        return links
+
+    def compute_partials(self, inputs, partials):
+        nLC = self.options["nLC"]
+        n_mono = self.options["n_full"]
+        d = np.diff(self._positions(inputs), axis=0)
+        d = d / np.sqrt(np.sum(d**2, axis=1))[:, np.newaxis]
+        d = np.c_[-d, d].ravel()
+        partials["section_L", "nodes_xyz"] = d[self._from_monopile]
+        if self.options["n_full_tow"] > 0:
+            partials["section_L", "tower_xyz"] = d[~self._from_monopile]
+
+        model = self.model(inputs)
+        states = [model.static(k) for k in range(nLC)]
+        _, shapes, tower = self.modes(model)
+        # Derivatives of the shapes are the most expensive part, so ask for no more modes than are used
+        modes = model.modes(max(NFREQ, 1 + max(np.max(v.mode) for v in shapes.values())), case=nLC - 1)
+        of = ["case{}.{}".format(k, v) for k in range(nLC) for v in ("disp", "end_forces")]
+        links = self.links(model, inputs)
+        J = links.jacobian(of + ["freq", "shapes"], {k: inputs[k].size for k in inputs})
+
+        # Rotation matrix of the mudline loads, and their derivatives with respect to the rotation, for each load case
+        turned = []
+        for static in states:
+            e, F, M, turn = self._mudline(static)
+            R = np.stack([util.rotate_by_vector(v, turn) for v in np.eye(3)], axis=1)
+            by_turn = [
+                np.stack([np.imag(util.rotate_by_vector(v, turn + 1j * STEP * t)) / STEP for t in np.eye(3)], axis=1) for v in (F, M)
+            ]
+            turned.append((e, R, by_turn))
+
+        for wrt in self._wrt:
+            size = inputs[wrt].size
+            deflection = np.zeros((model.n_nodes, nLC, size))
+            for k, static in enumerate(states):
+                du, df = J["case{}.disp".format(k), wrt], J["case{}.end_forces".format(k), wrt]
+                deflection[:, k, :] = lateral_partials(static.disp, du)
+                for name, (i, sign) in FORCES.items():
+                    partials["monopile_tower_" + name, wrt][k::nLC] = sign * df[i::12]
+                    partials["monopile_" + name, wrt][k::nLC] = sign * df[i::12][: n_mono - 1]
+
+                e, R, (F_turn, M_turn) = turned[k]
+                df = df[12 * e : 12 * e + 6]
+                dturn = 0.5 * (du[6 * e + 3 : 6 * e + 6] + du[6 * e + 9 : 6 * e + 12])
+                partials["mudline_F", wrt][k::nLC] = -(R @ np.stack((-df[2], df[1], df[0])) + F_turn @ dturn)
+                partials["mudline_M", wrt][k::nLC] = -(R @ np.stack((-df[5], df[4], df[3])) + M_turn @ dturn)
+            partials["monopile_deflection", wrt] = deflection.reshape(-1, size)
+            partials["top_deflection", wrt] = deflection[-1]
+
+            freq = np.zeros((NFREQ, size))
+            freq[: len(modes.freq)] = J["freq", wrt][:NFREQ]
+            partials["structural_frequencies", wrt] = freq
+            partials["f1", wrt], partials["f2", wrt] = freq[0], freq[1]
+            for name, v in shapes.items():
+                partials[name + "_freqs", wrt], partials[name + "_modes", wrt] = v.jacobian(links, J["freq", wrt], wrt)
+                if name in tower:
+                    dc = [np.zeros((5, size)) if fit is None else links.polynomial(fit, wrt) for fit in tower[name]]
+                    partials["tower_" + name + "_modes", wrt] = np.vstack(dc)
 
 
 class MonopileSEProp(om.Group):

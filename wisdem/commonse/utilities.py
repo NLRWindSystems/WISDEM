@@ -192,6 +192,33 @@ def sectionalInterp(xi, x, y):
     return sectional_interp(xi, x, y)
 
 
+def largest(x):
+    """Maximum of x.  With complex numbers all elements that have it share the derivative, as in a tube of constant diameter."""
+    if not np.iscomplexobj(x):
+        return x.max()
+    top = np.max(x.real)
+    return np.mean(x[x.real >= top - 1e-14 * np.abs(top)])
+
+
+def interp_weights(x, xp):
+    """Matrices W and D for np.interp(x, xp, fp): the values are W @ fp, and D @ fp are the slopes dy/dx.
+
+    The derivative with respect to xp follows from them: dy_i/dxp_j = -(D @ fp)_i W_ij.  Outside of xp the values are
+    constant, and at a point of xp the slope is the one of the interval above it.
+    """
+    x, xp = np.asarray(x), np.asarray(xp)
+    row = np.arange(x.size)
+    k = np.clip(np.searchsorted(xp, x, side="right") - 1, 0, xp.size - 2)
+    dx = xp[k + 1] - xp[k]
+    inside = (x >= xp[0]) & (x <= xp[-1]) & (dx > 0.0)
+    slope = np.where(inside, 1.0 / np.where(dx > 0.0, dx, 1.0), 0.0)
+    w = np.where(x > xp[-1], 1.0, (x - xp[k]) * slope)
+    W, D = np.zeros((x.size, xp.size)), np.zeros((x.size, xp.size))
+    W[row, k], W[row, k + 1] = 1.0 - w, w
+    D[row, k], D[row, k + 1] = -slope, slope
+    return W, D
+
+
 def interp_with_deriv(x, xp, yp):
     """linear interpolation and its derivative. To be precise, linear interpolation is not
     differentiable right at the control points, but in general it works well enough"""
@@ -288,7 +315,12 @@ def rotate_align_vectors(a, b):
     s = np.linalg.norm(v)
     c = np.dot(unita, unitb)
     vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
-    radd = np.zeros((3, 3)) if s < 1e-6 else vx + np.dot(vx, vx) / (1 + c)  # *(1-c)/(s**2) #
+    if np.real(c) >= 0.0:
+        radd = vx + np.dot(vx, vx) / (1 + c)
+    elif np.real(s) < 1e-6:  # vectors in opposite directions have no unique rotation
+        radd = np.zeros((3, 3))
+    else:
+        radd = vx + np.dot(vx, vx) * (1 - c) / np.dot(v, v)  # the same, without the difference 1 + c of close numbers
     r = np.eye(3) + radd
     return r
 

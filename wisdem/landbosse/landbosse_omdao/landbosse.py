@@ -4,7 +4,7 @@ from math import ceil
 import numpy as np
 import openmdao.api as om
 
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import MatrixFreeComponent
 
 from wisdem.landbosse.model.Manager import Manager
 from wisdem.landbosse.model.DefaultMasterInputDict import DefaultMasterInputDict
@@ -49,7 +49,7 @@ class LandBOSSE(om.Group):
         self.add_subsystem("landbosse", LandBOSSE_API(), promotes=["*"])
 
 
-class LandBOSSE_API(ExplicitComponent):
+class LandBOSSE_API(MatrixFreeComponent):
     derivative_method = "fd"  # the model rounds and works with tables, so that complex step is not possible
     fd_step = 1e-5
     fd_form = "forward"
@@ -343,6 +343,9 @@ class LandBOSSE_API(ExplicitComponent):
             "erection_components", desc="List of components with their values modified from the defaults.", val=None
         )
         self.add_discrete_output("layout", desc="Wind farm layout data frame.", val=None)
+
+    def setup_partials(self):
+        self.declare_partials("*", "*")  # by finite differences, see MatrixFreeComponent
 
     def compute(self, inputs, outputs, discrete_inputs=None, discrete_outputs=None):
         """

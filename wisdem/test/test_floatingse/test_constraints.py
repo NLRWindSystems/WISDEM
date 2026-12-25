@@ -6,6 +6,7 @@ import numpy.testing as npt
 import wisdem.commonse.utilities as util
 import wisdem.floatingse.constraints as cons
 from wisdem.commonse.cylinder_member import NULL, MEMMAX
+from wisdem.test.test_floatingse.partials import problem, assert_partials
 
 
 class TestConstraints(unittest.TestCase):
@@ -64,6 +65,32 @@ class TestConstraints(unittest.TestCase):
         self.assertEqual(outputs["constr_mooring_heel"], 10 * 2e5 + (5 + 20) * 4e5 + 2e5 - 1e2 * (10 - 5) - 2e2)
         npt.assert_almost_equal(outputs["constr_freeboard_heel_margin"], (-4.0 - free2), decimal = 8)
         npt.assert_almost_equal(outputs["constr_draft_heel_margin"], -(-6.0 - draft2), decimal = 8)
+
+        # Partials, with two load cases, a member upside down and one above the water
+        opt["WISDEM"]["n_dlc"] = 2
+        opt["floating"]["members"]["n_ballasts"] = [1, 0, 2, 1, 1, 1]
+        for k in ("turbine_F", "turbine_M"):
+            inputs[k] = np.c_[inputs[k], 1.5 * inputs[k] + 1.0]
+        for k, kname in enumerate(opt["floating"]["members"]["name"]):
+            inputs[f"member{k}_{kname}:constr_ballast_capacity"] = np.full(opt["floating"]["members"]["n_ballasts"][k], 0.6)
+        inputs["member1_b:nodes_xyz"][:3, :] = [[3.0, 1.0, 2.0], [3.0, 1.0, 1.0], [3.5, 0.5, -4.0]]
+        inputs["member2_c:nodes_xyz"][:2, 2] = [1.0, 5.0]
+        inputs["fairlead"] = np.array([-20.0])
+        assert_partials(problem(cons.FloatingConstraints(modeling_options=opt), inputs))
+
+
+class TestRigidModes(unittest.TestCase):
+    def testPartials(self):
+        rng = np.random.default_rng(0)
+        inputs = dict(platform_Awater=400.0, system_mass=2e7, system_center_of_mass=[0.1, 0.2, -10.0], rho_water=1025.0)
+        inputs.update(platform_displacement=2.1e4, metacentric_height_roll=12.0, metacentric_height_pitch=11.0)
+        inputs.update(platform_added_mass=1e7 * (1 + rng.random(6)), system_I=1e10 * (1 + rng.random(6)))
+        inputs["mooring_stiffness"] = np.diag([1e5, 1.1e5, 2e4, 1e8, 1e8, 2e8]) + 10.0 * rng.random((6, 6))
+        p = problem(cons.RigidModes(), inputs)
+        assert_partials(p)
+        npt.assert_allclose(p["surge_period"], 2 * np.pi * np.sqrt((2e7 + p["platform_added_mass"][0]) / p["mooring_stiffness"][0, 0]))
+        p["metacentric_height_roll"] = -100.0  # unstable
+        assert_partials(p)
 
 
 if __name__ == "__main__":

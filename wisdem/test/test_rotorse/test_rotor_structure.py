@@ -3,12 +3,45 @@ import unittest
 
 import numpy as np
 import numpy.testing as npt
+import openmdao.api as om
 
+import wisdem.rotorse.parametrize_rotor as pr
 import wisdem.rotorse.rotor_structure as rs
 from wisdem.commonse import gravity
 
 ARCHIVE1 = os.path.dirname(os.path.abspath(__file__)) + os.path.sep + "nrel5mw_test.npz"
 ARCHIVE2 = os.path.dirname(os.path.abspath(__file__)) + os.path.sep + "nrel5mw_test2.npz"
+
+
+def assert_partials(comp, inputs, discrete=None, tol=1e-6, floor=1e-6, seed=0):
+    """Compare the partials of a component with directional complex steps of compute, for every output and input.
+
+    All inputs are checked, so that a dependency that is not declared is found too.  Errors are relative to the derivative, or to
+    the output times floor if that is larger.
+    """
+    prob = om.Problem(reports=False)
+    prob.model.add_subsystem("c", comp)
+    prob.setup(force_alloc_complex=True)
+    for k, v in {**inputs, **(discrete or {})}.items():
+        prob["c." + k] = v
+    prob.run_model()
+    comp.run_linearize()
+    rng = np.random.default_rng(seed)
+    point = {k: comp._inputs[k].copy() for k in comp._inputs}
+    for wrt, v in point.items():
+        if v.size == 0:
+            continue
+        size = np.maximum(np.abs(v), 1e-3 * max(np.abs(v).max(), 1e-6))
+        d = rng.uniform(-1.0, 1.0, v.shape) * size
+        ref = comp.directional_derivative(point, {wrt: d})
+        for vector in (comp._dinputs, comp._doutputs, comp._dresiduals):
+            vector.set_val(0.0)
+        comp._dinputs[wrt] = d
+        comp.run_apply_linear("fwd")
+        for of in ref:
+            scale = max(np.abs(ref[of]).max(), floor * np.abs(comp._outputs[of]).max(), 1e-14)
+            npt.assert_allclose(comp._dresiduals[of] / scale, ref[of] / scale, atol=tol, err_msg="{} wrt {}".format(of, wrt))
+    return prob
 
 
 class TestRS(unittest.TestCase):
@@ -410,6 +443,70 @@ class TestRS(unittest.TestCase):
         npt.assert_equal(outputs["constr_max_strainL_te"], 1.2 * np.ones(3))
         npt.assert_almost_equal(outputs["constr_flap_f_margin"], 0.5 - 0.9 * 0.6)
         npt.assert_almost_equal(outputs["constr_edge_f_margin"], 1.1 * 0.4 - 0.5)
+
+
+    def test_partials(self):
+        rng = np.random.default_rng(1)
+        n = 8
+        rotorse = {"n_span": n, "n_freq": 6, "gamma_freq": 1.1, "n_layers": 3, "root_fastener_s_f": 2.5}
+        rotorse["spars_tereinf"] = [0, 1, 2, 0]
+        options = {"WISDEM": {"RotorSE": rotorse}}
+        blade = {"n_opt_struct": [4, 5, 6], "aero_shape": {"twist": {"n_opt": 5}, "chord": {"n_opt": 6}}}
+        opt = {"design_variables": {"blade": blade}, "constraints": {"blade": {"chord": {"max": 5.0}}}}
+        r = np.linspace(2.0, 60.0, n) + rng.uniform(-1, 1, n)
+        s = (r - r[0]) / (r[-1] - r[0])
+        some = lambda low, high, shape=n: rng.uniform(low, high, shape)
+
+        inputs = dict(r=r, precurve=-3 * s**2, presweep=s**2, precone=3.0, blade_cg_hubcs=20.0)
+        assert_partials(rs.BladeCurvature(modeling_options=options), inputs)
+
+        inputs = {k: some(-1e3, 5e3) for k in ("aeroloads_Px", "aeroloads_Py", "aeroloads_Pz")}
+        inputs.update(aeroloads_Omega=9.0, aeroloads_pitch=4.0, aeroloads_azimuth=50.0, tilt=5.0, dynamicFactor=1.2)
+        inputs.update({"theta": some(0, 15), "3d_curv": some(-3, 3), "z_az": r, "rhoA": some(50, 500)})
+        assert_partials(rs.TotalBladeLoads(modeling_options=options), inputs)
+
+        inputs = {k: some(-0.5, 0.5) for k in ("xu_spar", "xl_spar", "yu_spar", "yl_spar", "xu_te", "xl_te", "yu_te", "yl_te")}
+        inputs.update(chord=some(1, 5), EA=some(1e9, 1e10), A=some(0.1, 1), EI11=some(1e8, 1e9), EI22=some(1e9, 1e10))
+        inputs.update(alpha=some(-20, 20), M1=some(-1e7, 1e7), M2=some(-1e7, 1e7), F3=some(0, 1e6))
+        for pbeam in (False, True):
+            assert_partials(rs.ComputeStrains(modeling_options=options, pbeam=pbeam), inputs)
+
+        inputs = {"dx_tip": 5.0, "dy_tip": -1.0, "dz_tip": 0.3, "pitch_load": 3.0, "tilt": 6.0, "3d_curv_tip": 4.0, "dynamicFactor": 1.1}
+        assert_partials(rs.TipDeflection(), inputs)
+
+        inputs = {k: some(-5e-3, 5e-3) for k in ("strainU_spar", "strainL_spar", "strainU_te", "strainL_te")}
+        inputs.update({"max_" + k: 3.5e-3 for k in list(inputs)})
+        inputs.update(s=s, s_opt_spar_cap_ss=np.linspace(0, 1, 4), s_opt_spar_cap_ps=np.linspace(0, 1, 5))
+        inputs.update(s_opt_te_ss=np.linspace(0, 1, 6), s_opt_te_ps=np.linspace(0, 1, 4), rated_Omega=10.0)
+        inputs.update(flap_mode_freqs=np.array([0.4, 0.7, 1.5]), edge_mode_freqs=np.array([0.6, 1.0, 0.45]))
+        assert_partials(rs.DesignConstraints(modeling_options=options, opt_options=opt), inputs)
+
+        inputs = dict(rootD=4.0, root_M=np.array([1e7, 5e6, 1e5]), s_f=2.5, d_f=0.035, sigma_max=235e6)
+        inputs.update(layer_thickness=some(0.01, 0.03, (3, n)), layer_start_nd=np.zeros((3, n)), layer_end_nd=np.ones((3, n)))
+        inputs["layer_start_nd"][1] = 0.2
+        assert_partials(rs.BladeRootSizing(rotorse_options=rotorse), inputs)
+
+        inputs = dict(s=s, s_opt_twist=np.linspace(0, 1, 5), twist_opt=np.array([0.3, 0.2, 0.05, -0.02, 0.01]))
+        inputs.update(s_opt_chord=np.linspace(0, 1, 6), chord_opt=np.array([3.0, 4.0, 4.6, 3.5, 2.0, 0.5]))
+        inputs.update(chord_original=some(1, 5), section_offset_y=some(0.3, 2))
+        assert_partials(pr.ParametrizeBladeAero(rotorse_options=rotorse, opt_options=opt), inputs)
+
+        inputs = {"s": s}
+        for i, m in enumerate(blade["n_opt_struct"]):
+            inputs.update({"s_opt_layer_%d" % i: np.linspace(0, 1, m), "layer_%d_opt" % i: some(0.01, 0.05, m)})
+        assert_partials(pr.ParametrizeBladeStruct(rotorse_options=rotorse, opt_options=opt), inputs)
+
+        inputs = dict(rho=1.2, mu=1.8e-5, chord=some(1, 5), r_blade=r, maxOmega=1.2, V_out=25.0)
+        assert_partials(pr.ComputeReynolds(n_span=n), inputs)
+
+    def test_partials_frame(self):
+        nrel5mw = np.load(ARCHIVE1)
+        n = len(nrel5mw["r"])
+        options = {"WISDEM": {"RotorSE": {"n_span": n, "n_freq": 10}}}
+        for pbeam in (False, True):
+            comp = rs.RunFrame3DD(modeling_options=options, pbeam=pbeam)
+            inputs = {k: nrel5mw[k] for k in nrel5mw.files if k not in ("x_ec", "y_ec")}
+            assert_partials(comp, inputs, tol=2e-6)
 
 
 def suite():

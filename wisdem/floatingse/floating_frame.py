@@ -2,17 +2,23 @@ import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 import wisdem.commonse.utilities as util
-import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
 import wisdem.commonse.utilization_dnvgl as util_dnvgl
 import wisdem.commonse.utilization_constraints as util_con
 import wisdem.commonse.utilization_eurocode as util_euro
 from wisdem.commonse import NFREQ, gravity
 from wisdem.commonse.cylinder_member import NULL, MEMMAX, GHOST_SIZE, MemberLoads, get_nfull
-from wisdem.floatingse.floating_system import RIGID, NELEM_MAX, NNODES_MAX
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import STEP, ExplicitComponent
+from wisdem.commonse.frame import SECTION, Links, ModeShapes, frame_model, mass_about_node
+from wisdem.floatingse.floating_system import NELEM_MAX, NNODES_MAX, Entries, NumberedComponent, member_names
+
+# Columns of the forces at the second end of the elements in gradframe, and their signs, for the outputs of FrameAnalysis
+FORCES = {"Fz": (6, 1.0), "Vx": (8, -1.0), "Vy": (7, 1.0), "Mxx": (11, -1.0), "Myy": (10, 1.0), "Mzz": (9, 1.0)}
+# Columns of the sections in gradframe.  Vertical elements have the global y-axis as their local y-axis: Iyy is for bending
+# about it, and Asy for shear along it
+COLUMNS = {"A": "A", "Asy": "Asy", "Asx": "Asz", "J0": "J", "Iyy": "Iy", "Ixx": "Iz", "E": "E", "G": "G", "rho": "rho"}
 
 
-class PlatformLoads(ExplicitComponent):
+class PlatformLoads(NumberedComponent):
     def initialize(self):
         self.options.declare("options")
 
@@ -96,8 +102,36 @@ class PlatformLoads(ExplicitComponent):
         outputs["platform_elem_Pz2"][:nelem, :] = elem_Pz2
         outputs["platform_elem_qdyn"][:nelem, :] = elem_qdyn
 
+    def setup_partials(self):
+        for name in member_names(self.options["options"]):
+            for d in ("Px", "Py", "Pz"):
+                self.declare_numbered([f"platform_elem_{d}1", f"platform_elem_{d}2"], f"{name}:{d}")
+            self.declare_numbered("platform_elem_qdyn", f"{name}:qdyn")
 
-class FrameAnalysis(ExplicitComponent):
+    def compute_partials(self, inputs, partials):
+        opt = self.options["options"]
+        n_dlc = opt["WISDEM"]["n_dlc"]
+        J, nelem = Entries(), 0
+        for name in member_names(opt):
+            n = np.maximum(np.where(inputs[f"{name}:qdyn"][:, 0] == NULL)[0][0] - 1, 0)
+            first = np.arange(n * n_dlc)  # at the first node of each element, for all load cases
+            rows, second = nelem * n_dlc + first, first + n_dlc
+            for d in ("Px", "Py", "Pz"):
+                J.add(f"platform_elem_{d}1", f"{name}:{d}", rows, first)
+                J.add(f"platform_elem_{d}2", f"{name}:{d}", rows, second)
+            J.add("platform_elem_qdyn", f"{name}:qdyn", rows, first, 0.5)
+            J.add("platform_elem_qdyn", f"{name}:qdyn", rows, second, 0.5)
+            nelem += n
+        self.set_numbered(partials, J)
+
+
+class FrameAnalysis(NumberedComponent):
+    """
+    Static analysis of the platform with gradframe, for all load cases.
+
+    The platform is fixed at the nodes closest to the fairleads.
+    """
+
     def initialize(self):
         self.options.declare("options")
 
@@ -157,158 +191,132 @@ class FrameAnalysis(ExplicitComponent):
         self.add_output("platform_Myy", NULL * np.ones((NELEM_MAX, n_dlc)), units="N*m")
         self.add_output("platform_Mzz", NULL * np.ones((NELEM_MAX, n_dlc)), units="N*m")
 
-    def compute(self, inputs, outputs):
-        # Unpack variables
-        opt = self.options["options"]
-        n_attach = opt["mooring"]["n_attach"]
-        n_dlc = opt["WISDEM"]["n_dlc"]
-
-        m_trans = np.scalar(inputs["transition_piece_mass"][0])
-        I_trans = inputs["transition_piece_I"]
-        m_variable = np.scalar(inputs["variable_ballast_mass"][0])
-        cg_variable = inputs["variable_center_of_mass"]
-        I_variable = inputs["variable_I"]
-
-        fairlead_joints = inputs["mooring_fairlead_joints"]
-        mooringF = inputs["mooring_neutral_load"]
-        mooringK = np.abs(np.diag(inputs["mooring_stiffness"]))
-
-        # Create frame3dd instance: nodes, elements, reactions, and options
+    def topology(self, inputs):
+        """Numbers of nodes and elements, nodes of each element, and the nodes with the masses and with the fairleads."""
         nodes = inputs["platform_nodes"]
-        nnode = np.where(nodes[:, 0] == NULL)[0][0]
-        nodes = nodes[:nnode, :]
-        rnode = np.zeros(nnode)  # inputs["platform_Rnode"][:nnode]
-        itrans = util.closest_node(nodes, inputs["transition_node"])
-        ivariable = util.closest_node(nodes, cg_variable)
+        nodes = nodes[: np.where(nodes[:, 0] == NULL)[0][0], :]
+        nelem = np.where(inputs["platform_elem_n1"] == NULL)[0][0]
+        conn = np.stack([np.int_(np.real(inputs["platform_elem_" + k][:nelem])) for k in ("n1", "n2")], axis=1)
+        masses = [util.closest_node(nodes, inputs[k]) for k in ("transition_node", "variable_center_of_mass")]
+        fairleads = np.array([util.closest_node(nodes, x) for x in inputs["mooring_fairlead_joints"]])
+        return len(nodes), nelem, conn, masses, fairleads
 
-        N1 = np.int_(np.real(inputs["platform_elem_n1"]))
-        nelem = np.where(N1 == NULL)[0][0]
-        N1 = N1[:nelem]
-        N2 = np.int_(np.real(inputs["platform_elem_n2"][:nelem]))
-        A = inputs["platform_elem_A"][:nelem]
-        Asx = inputs["platform_elem_Asx"][:nelem]
-        Asy = inputs["platform_elem_Asy"][:nelem]
-        Ixx = inputs["platform_elem_Ixx"][:nelem]
-        Iyy = inputs["platform_elem_Iyy"][:nelem]
-        J0 = inputs["platform_elem_J0"][:nelem]
-        rho = inputs["platform_elem_rho"][:nelem]
-        E = inputs["platform_elem_E"][:nelem]
-        G = inputs["platform_elem_G"][:nelem]
-        TorsC = inputs["platform_elem_TorsC"][:nelem]
-        roll = np.zeros(nelem)
-        L = inputs["platform_elem_L"][:nelem]  # np.sqrt(np.sum((nodes[N2, :] - nodes[N1, :]) ** 2, axis=1))
+    def model(self, inputs):
+        """The model of gradframe, with the masses of the transition piece and the variable ballast."""
+        opt = self.options["options"]
+        nnode, nelem, conn, (itrans, ivariable), fairleads = self.topology(inputs)
+        section = np.stack([inputs["platform_elem_" + k][:nelem] for k in COLUMNS], axis=1)
+        section = section[:, np.argsort([SECTION[k] for k in COLUMNS.values()])]
 
-        inodes = np.arange(nnode) + 1
-        node_obj = pyframe3dd.NodeData(inodes, nodes[:, 0], nodes[:, 1], nodes[:, 2], rnode)
+        masses = np.zeros((2, 10))
+        for i, (m, I) in enumerate((("transition_piece_mass", "transition_piece_I"), ("variable_ballast_mass", "variable_I"))):
+            masses[i, 0], masses[i, 4:] = inputs[m][0], inputs[I]
 
-        ielem = np.arange(nelem) + 1
-        # Vertical elements have the global y-axis as their local y-axis: Iyy is for bending about it, and Asy for shear along it
-        elem_obj = pyframe3dd.ElementData(ielem, N1 + 1, N2 + 1, A, Asy, Asx, J0, Iyy, Ixx, E, G, roll, rho)
-
-        # Use Mooring stiffness (TODO Hydro_K too)
-        ind = []
-        for k in range(n_attach):
-            ind.append(util.closest_node(nodes, fairlead_joints[k, :]))
-        rid = np.unique(np.array([ind]))  # np.array([np.argmin(nodes[:, 2])])
-
-        Rx = Ry = Rz = Rxx = Ryy = Rzz = RIGID * np.ones(rid.size)
-        # Rx, Ry, Rz = [mooringK[0]], [mooringK[1]], [mooringK[2]]
-        # Only this solution works and there isn't much different with fully rigid
-        # Rx, Ry, Rz = [RIGID], [RIGID], [mooringK[2]]
-        # Rxx, Ryy, Rzz = [RIGID], [RIGID], [RIGID]
-        react_obj = pyframe3dd.ReactionData(rid + 1, Rx, Ry, Rz, Rxx, Ryy, Rzz, rigid=RIGID)
+        # Gravity, mooring line forces, and buoyancy (already in nodal forces)
+        force = np.zeros((nnode, 6))
+        force[:, :3] = inputs["platform_Fnode"][:nnode, :]
+        for i, F in zip(fairleads, inputs["mooring_neutral_load"]):
+            force[i, :3] += F
+        cases = []
+        for k in range(opt["WISDEM"]["n_dlc"]):
+            total = force.copy()
+            total[itrans, :3] += inputs["turbine_F"][:, k]
+            total[itrans, 3:] += inputs["turbine_M"][:, k]
+            ends = [np.zeros((nelem, 1)), np.ones((nelem, 1))]
+            loads = [np.stack([inputs[f"platform_elem_P{d}{i}"][:nelem, k] for d in "xyz"], axis=1) for i in (1, 2)]
+            load = np.concatenate(ends + loads, axis=1)
+            cases.append(dict(gravity=np.array([0.0, 0.0, -gravity]), node_force=total, dist_load=(np.arange(nelem), load)))
 
         frame3dd_opt = opt["WISDEM"]["FloatingSE"]["frame3dd"]
-        opt_obj = pyframe3dd.Options(frame3dd_opt["shear"], frame3dd_opt["geom"], -1.0)
+        return frame_model(
+            inputs["platform_nodes"][:nnode, :], conn, section, {i: "all" for i in np.unique(fairleads)},
+            masses=([itrans, ivariable], masses), cases=cases, shear=frame3dd_opt["shear"], geometric=frame3dd_opt["geom"],
+        )  # fmt: skip
 
-        myframe = pyframe3dd.Frame(node_obj, react_obj, elem_obj, opt_obj)
-
-        # Added mass
-        cg_add = np.zeros((3, 2))
-        add_gravity = True
-        mID = np.array([itrans, ivariable], dtype=np.int_)
-        m_add = np.array([m_trans, m_variable])
-        I_add = np.c_[I_trans, I_variable]
-        myframe.changeExtraNodeMass(
-            mID + 1,
-            m_add,
-            I_add[0, :],
-            I_add[1, :],
-            I_add[2, :],
-            I_add[3, :],
-            I_add[4, :],
-            I_add[5, :],
-            cg_add[0, :],
-            cg_add[1, :],
-            cg_add[2, :],
-            add_gravity,
-        )
-
-        # Initialize loading with gravity, mooring line forces, and buoyancy (already in nodal forces)
-        Mnode = np.zeros((nnode, 3))
-        Fnode = inputs["platform_Fnode"][:nnode, :].copy()
-        for k in range(n_attach):
-            ind = util.closest_node(nodes, fairlead_joints[k, :])
-            Fnode[ind, :] += mooringF[k, :]
-
-        gx = gy = 0.0
-        gz = -gravity
+    def compute(self, inputs, outputs):
+        n_dlc = self.options["options"]["WISDEM"]["n_dlc"]
+        nelem = self.topology(inputs)[1]
+        model = self.model(inputs)
+        outputs["platform_base_F"], outputs["platform_base_M"] = np.zeros((3, n_dlc)), np.zeros((3, n_dlc))
+        for name in FORCES:
+            outputs["platform_" + name] = NULL * np.ones((NELEM_MAX, n_dlc))
         for k in range(n_dlc):
-            load_obj = pyframe3dd.StaticLoadCase(gx, gy, gz)
+            static = model.static(k)
+            total = static.reactions.sum(axis=0)  # zero at the nodes without support
+            outputs["platform_base_F"][:, k], outputs["platform_base_M"][:, k] = -total[:3], -total[3:]
+            for name, (i, sign) in FORCES.items():
+                outputs["platform_" + name][:nelem, k] = sign * static.end_forces[:, i]
 
-            Fnode2 = Fnode.copy()
-            Fnode2[itrans, :] += inputs["turbine_F"][:, k]
-            Mnode[itrans, :] = inputs["turbine_M"][:, k]
-            nF = np.where(np.abs(Fnode2).sum(axis=1) > 0.0)[0]
-            load_obj.changePointLoads(
-                nF + 1, Fnode2[nF, 0], Fnode2[nF, 1], Fnode2[nF, 2], Mnode[nF, 0], Mnode[nF, 1], Mnode[nF, 2]
-            )
+    def setup_partials(self):
+        loads = [f"platform_elem_P{d}{i}" for d in "xyz" for i in (1, 2)]
+        masses = ["transition_piece_mass", "transition_piece_I", "variable_ballast_mass", "variable_I"]
+        self.declare_numbered(
+            ["platform_base_F", "platform_base_M"] + ["platform_" + k for k in FORCES],
+            ["platform_nodes", "platform_Fnode"] + ["platform_elem_" + k for k in COLUMNS] + loads + masses
+            + ["turbine_F", "turbine_M", "mooring_neutral_load"],
+        )  # fmt: skip
 
-            # trapezoidally distributed loads
-            xx1 = xy1 = xz1 = np.zeros(ielem.size)
-            xx2 = xy2 = xz2 = L
-            wx1 = inputs["platform_elem_Px1"][:nelem, k]
-            wx2 = inputs["platform_elem_Px2"][:nelem, k]
-            wy1 = inputs["platform_elem_Py1"][:nelem, k]
-            wy2 = inputs["platform_elem_Py2"][:nelem, k]
-            wz1 = inputs["platform_elem_Pz1"][:nelem, k]
-            wz2 = inputs["platform_elem_Pz2"][:nelem, k]
-            load_obj.changeTrapezoidalLoads(ielem, xx1, xx2, wx1, wx2, xy1, xy2, wy1, wy2, xz1, xz2, wz1, wz2)
-
-            # Add the load case and run
-            myframe.addLoadCase(load_obj)
-
-        # myframe.write("system.3dd")
-        # myframe.draw()
-        displacements, forces, reactions, internalForces, mass, modal = myframe.run()
-
-        # Determine reaction forces
-        outputs["platform_base_F"] = -np.c_[
-            reactions.Fx.sum(axis=1), reactions.Fy.sum(axis=1), reactions.Fz.sum(axis=1)
-        ].T
-        outputs["platform_base_M"] = -np.c_[
-            reactions.Mxx.sum(axis=1), reactions.Myy.sum(axis=1), reactions.Mzz.sum(axis=1)
-        ].T
-
-        # Forces and moments along the structure
-        outputs["platform_Fz"] = NULL * np.ones((NELEM_MAX, n_dlc))
-        outputs["platform_Vx"] = NULL * np.ones((NELEM_MAX, n_dlc))
-        outputs["platform_Vy"] = NULL * np.ones((NELEM_MAX, n_dlc))
-        outputs["platform_Mxx"] = NULL * np.ones((NELEM_MAX, n_dlc))
-        outputs["platform_Myy"] = NULL * np.ones((NELEM_MAX, n_dlc))
-        outputs["platform_Mzz"] = NULL * np.ones((NELEM_MAX, n_dlc))
+    def compute_partials(self, inputs, partials):
+        n_dlc = self.options["options"]["WISDEM"]["n_dlc"]
+        nnode, nelem, _, (itrans, _), fairleads = self.topology(inputs)
+        model = self.model(inputs)
+        elem, c3 = np.arange(nelem), np.arange(3)
+        J = Entries()
         for k in range(n_dlc):
-            outputs["platform_Fz"][:nelem, k] = forces.Nx[k, 1::2]
-            outputs["platform_Vx"][:nelem, k] = -forces.Vz[k, 1::2]
-            outputs["platform_Vy"][:nelem, k] = forces.Vy[k, 1::2]
-            outputs["platform_Mxx"][:nelem, k] = -forces.Mzz[k, 1::2]
-            outputs["platform_Myy"][:nelem, k] = forces.Myy[k, 1::2]
-            outputs["platform_Mzz"][:nelem, k] = forces.Txx[k, 1::2]
+            model.static(k)
+            links = Links(model)
+            used = {}  # positions in the inputs for the columns of links
+
+            def link(array, index, wrt, cols, at, values=1.0):
+                links.add(array, index, wrt, cols, values)
+                used[wrt] = at
+
+            case = "case{}.".format(k)
+            force, load = case + "node_force", case + "dist_load"
+            link("xyz", (), "platform_nodes", np.arange(3 * nnode).reshape(nnode, 3), np.arange(3 * nnode))
+            link(force, (slice(None), c3), "platform_Fnode", np.arange(3 * nnode).reshape(nnode, 3), np.arange(3 * nnode))
+            for name, column in COLUMNS.items():
+                link("section", (elem, SECTION[column]), "platform_elem_" + name, elem, elem)
+            for i, name in enumerate(("transition_piece", "variable_ballast")):
+                link("point_mass", (i, 0), name + "_mass", 0, np.arange(1))
+            for i, name in enumerate(("transition_piece_I", "variable_I")):
+                link("point_mass", (i, np.arange(4, 10)), name, np.arange(6), np.arange(6))
+            link(force, (itrans, c3), "turbine_F", c3, c3 * n_dlc + k)
+            link(force, (itrans, c3 + 3), "turbine_M", c3, c3 * n_dlc + k)
+            cols = np.arange(3 * len(fairleads))
+            link(force, (fairleads[:, np.newaxis], c3), "mooring_neutral_load", cols.reshape(-1, 3), cols)
+            for i, name in enumerate([f"platform_elem_P{d}{end}" for end in (1, 2) for d in "xyz"]):
+                link(load, (elem, 2 + i), name, elem, elem * n_dlc + k)
+
+            of = [case + "reactions", case + "end_forces"]
+            D = links.jacobian(of, {wrt: at.size for wrt, at in used.items()})
+            for wrt, at in used.items():
+                total = D[of[0], wrt].reshape(nnode, 6, -1).sum(axis=0)
+                rows = (c3 * n_dlc + k)[:, np.newaxis]
+                J.add("platform_base_F", wrt, rows, at, -total[:3])
+                J.add("platform_base_M", wrt, rows, at, -total[3:])
+                rows = (elem * n_dlc + k)[:, np.newaxis]
+                for name, (i, sign) in FORCES.items():
+                    J.add("platform_" + name, wrt, rows, at, sign * D[of[1], wrt][i::12])
+        self.set_numbered(partials, J)
+
+
+def largest(x):
+    """Largest number in x, and the share of each number in its derivative, which is not one only for equal numbers."""
+    top, share = x[0], np.zeros(len(x))
+    share[0] = 1.0
+    for i in range(1, len(x)):
+        a, b = np.real(top), np.real(x[i])
+        new = 0.5 if np.abs(a - b) <= 1e-14 * np.minimum(np.abs(a), np.abs(b)) else 1.0 * (b > a)
+        share *= 1.0 - new
+        share[i] = new
+        top = np.maximum(top, x[i])
+    return top, np.real(share)
 
 
 class TowerModal(ExplicitComponent):
     """
-    Run Frame3DD on the floating tower for frequencies and mode shapes only
+    Frequencies and mode shapes of the tower on a floating platform, with gradframe
 
     Parameters
     ----------
@@ -392,122 +400,193 @@ class TowerModal(ExplicitComponent):
         self.add_output("side_side_freqs", np.zeros(NFREQ2), units="Hz")
         self.add_output("torsion_freqs", np.zeros(NFREQ2), units="Hz")
 
-    def compute(self, inputs, outputs):
-        frame3dd_opt = self.options["frame3dd_opt"]
+    def setup_partials(self):
+        self.declare_partials("*", "*")
+        n = self.options["n_full"] - 1
+        rows, cols = np.repeat(np.arange(n), 6), (np.arange(6) + 3 * np.arange(n)[:, np.newaxis]).ravel()
+        self.declare_partials("*", "mooring_stiffness", dependent=False)
+        self.declare_partials("tower_L", "*", dependent=False)
+        self.declare_partials("tower_L", "tower_xyz", rows=rows, cols=cols)
 
-        # ------- node data ----------------
-        xyz = inputs["tower_xyz"]
-        n = xyz.shape[0]
-        node = np.arange(1, n + 1)
-        r = np.zeros(n)
-        nodes = pyframe3dd.NodeData(node, xyz[:, 0], xyz[:, 1], xyz[:, 2], r)
-        # -----------------------------------
+    def bodies(self, inputs):
+        """The platform with its added mass, and the RNA, as rigid masses at the ends of the tower.
 
-        # ------ platform and RNA, as rigid masses ------------
+        Returns
+        -------
+        mass : of the platform and the RNA
+        cg : offsets of their mass centers from the nodes
+        rows : rows for point_mass
+        inertia : of the platform and the RNA about the nodes
+        """
+        platform, added, I = inputs["platform_mass"][0], inputs["platform_added_mass"], inputs["platform_I_total"]
         # Scale the physical mass and moment of inertia with the added mass
-        m_platform = np.scalar(inputs["platform_mass"])
-        m_fact1 = (inputs["platform_added_mass"][:3] / m_platform).max()
-        m_fact2 = (inputs["platform_added_mass"][3:] / inputs["platform_I_total"][:3]).max()
-        m_add = np.array([(1 + m_fact1) * m_platform, np.scalar(inputs["rna_mass"])])
-        # Offsets of the mass centers from the nodes, and moments of inertia about the nodes
-        cg_platform = inputs["platform_total_center_of_mass"] - xyz[0, :]
-        I_platform = util.assembleI((1 + m_fact2) * inputs["platform_I_total"]) + m_add[0] * (
-            np.dot(cg_platform, cg_platform) * np.eye(3) - np.outer(cg_platform, cg_platform)
-        )
-        cg_add = np.c_[cg_platform, inputs["rna_cg"]]
-        I_add = np.c_[util.unassembleI(I_platform), inputs["rna_I"]]
+        m = platform + largest(added[:3])[0]
+        factor = 1.0 + largest(added[3:] / I[:3])[0]
+        cg = inputs["platform_total_center_of_mass"] - inputs["tower_xyz"][0, :]
+        rna, self._rna_partials = mass_about_node(inputs["rna_mass"][0], inputs["rna_cg"], inputs["rna_I"])
+        rows = np.stack((np.concatenate((np.array([m]), cg, factor * I)), rna))
+        about = factor * util.assembleI(I) + m * (np.dot(cg, cg) * np.eye(3) - np.outer(cg, cg))
+        mass = np.array([m, inputs["rna_mass"][0]])
+        return mass, np.stack((cg, inputs["rna_cg"])), rows, np.stack((util.unassembleI(about), inputs["rna_I"]))
 
-        # Weight of tower and RNA, which the platform carries.  It only changes the modes with geometric stiffness (geom)
+    # The ends are free: the platform is a rigid mass at the tower base.  Weak springs in place of the hydrostatic and
+    # mooring stiffness only make the equations solvable, with rigid-body frequencies far below those of the tower.
+    omega = 2 * np.pi * 0.005
+
+    def model(self, inputs):
+        """The model of gradframe: a chain of elements with the platform and springs at its first node."""
+        geom = self.options["frame3dd_opt"]["geom"]
+        xyz = inputs["tower_xyz"]
+        n = len(xyz)
+        section = np.stack([inputs["tower_" + k] for k in COLUMNS], axis=1)
+        section = section[:, np.argsort([SECTION[k] for k in COLUMNS.values()])]
+        mass, cg, rows, inertia = self.bodies(inputs)
+
+        # Masses of the elements, the RNA and the platform, and their positions relative to the tower base
         L = np.sqrt(np.sum(np.diff(xyz, axis=0) ** 2, axis=1))
-        m_tower = inputs["tower_rho"] * inputs["tower_A"] * L
-        arms = np.r_[0.5 * (xyz[1:, :] + xyz[:-1, :]), [xyz[-1, :] + inputs["rna_cg"]]] - xyz[0, :]
-        weights = np.zeros((n, 3))
-        weights[:, 2] = -gravity * np.r_[m_tower, inputs["rna_mass"]]
-        support_F = -np.sum(weights, axis=0)
-        support_M = -np.sum(np.cross(arms, weights), axis=0)
-        # -----------------------------------
+        m = np.concatenate((inputs["tower_rho"] * inputs["tower_A"] * L, mass[::-1]))
+        arm = np.concatenate((0.5 * (xyz[1:] + xyz[:-1]) - xyz[0], np.stack((xyz[-1] - xyz[0] + cg[1], cg[0]))))
 
-        # ------ reaction data ------------
-        # The ends are free: the platform is a rigid mass at the tower base.  Weak springs in place of the hydrostatic and
-        # mooring stiffness only make the equations solvable, with rigid-body frequencies far below those of the tower.
-        # The weight needs more stiffness, because the tower stands upright on the platform.
-        omega = 2 * np.pi * 0.005
-        k_move = np.sum(m_add) * omega**2
-        k_roll, k_pitch = np.diag(I_platform)[:2] * omega**2
-        if frame3dd_opt["geom"]:
-            k_weight = -2.0 * np.sum(arms[:, 2] * weights[:, 2])
-            k_roll, k_pitch = k_roll + k_weight, k_pitch + k_weight
-        k_yaw = (I_platform[2, 2] + inputs["rna_I"][2]) * omega**2
-        rnode = np.array([1], dtype=np.int_)
-        reactions = pyframe3dd.ReactionData(
-            rnode, *[np.array([k]) for k in (k_move, k_move, k_move, k_roll, k_pitch, k_yaw)], rigid=RIGID
-        )
-        # -----------------------------------
+        # The platform carries the weight of tower and RNA, and its own weight is in balance with buoyancy.  The weight only
+        # changes the modes with geometric stiffness (geom)
+        force = np.zeros((n, 6))
+        force[0, 2], force[0, 3], force[0, 4] = gravity * m.sum(), gravity * (m @ arm[:, 1]), -gravity * (m @ arm[:, 0])
 
-        # ------ frame element data ------------
-        element = np.arange(1, n)
-        N1 = np.arange(1, n)
-        N2 = np.arange(2, n + 1)
-        roll = np.zeros(n - 1)
+        spring = self.omega**2 * np.concatenate((mass.sum() * np.ones(3), inertia[0, :3]))
+        spring[5] += self.omega**2 * inertia[1, 2]
+        if geom:  # more stiffness, because the tower stands upright on the platform
+            spring[3:5] += 2.0 * gravity * (m[:-1] @ arm[:-1, 2])
+        matrix = np.zeros((1, 75))
+        matrix[0, 3 + 7 * np.arange(6)] = spring
 
-        # Element properties
-        Area = inputs["tower_A"]
-        Asx = inputs["tower_Asx"]
-        Asy = inputs["tower_Asy"]
-        J0 = inputs["tower_J0"]
-        Ixx = inputs["tower_Ixx"]
-        Iyy = inputs["tower_Iyy"]
-        E = inputs["tower_E"]
-        G = inputs["tower_G"]
-        rho = inputs["tower_rho"]
+        return frame_model(
+            xyz, np.c_[np.arange(n - 1), np.arange(1, n)], section, {}, masses=([0, n - 1], rows), matrices=([0], matrix),
+            cases=[dict(gravity=np.array([0.0, 0.0, -gravity]), node_force=force)],
+            shear=self.options["frame3dd_opt"]["shear"], geometric=geom,
+        )  # fmt: skip
 
-        elements = pyframe3dd.ElementData(element, N1, N2, Area, Asx, Asy, J0, Ixx, Iyy, E, G, roll, rho)
-        # -----------------------------------
+    def modes(self, model):
+        """Modes, with enough of them to leave out 6 rigid-body modes, and the ones along x and y and about z."""
+        modes = model.modes(3 * NFREQ)
+        names = ("fore_aft", "side_side", "torsion")
+        return modes, {name: ModeShapes(modes, i, NFREQ // 2, supports=False) for i, name in enumerate(names)}
 
-        # ------ options ------------
-        dx = -1.0
-        options = pyframe3dd.Options(frame3dd_opt["shear"], frame3dd_opt["geom"], dx)
-        # -----------------------------------
-
-        # initialize frame3dd object
-        myframe = pyframe3dd.Frame(nodes, reactions, elements, options)
-
-        # ------- enable dynamic analysis ----------
-        # Run extra freqs because could get 6 rigid body modes at zero-freq
-        lump = 0
-        myframe.enableDynamics(
-            3 * NFREQ, frame3dd_opt["modal_method"], lump, frame3dd_opt["tol"], frame3dd_opt["shift"]
-        )
-        # ----------------------------
-
-        # ------ static load case 1 ------------
-        load = pyframe3dd.StaticLoadCase(0.0, 0.0, -gravity)
-        load.changePointLoads(rnode, *[np.array([f]) for f in (*support_F, *support_M)])
-        myframe.addLoadCase(load)
-
-        # The weight of the platform is in balance with buoyancy
-        myframe.changeExtraNodeMass(np.array([1, n], dtype=np.int_), m_add, *I_add, *cg_add, [False, True])
-
-        # Debugging
-        # myframe.write("floating_tower_debug.3dd")
-        # -----------------------------------
-        # run the analysis
-        _, _, _, _, _, modal = myframe.run()
-
-        # natural frequencies without the rigid-body modes
-        freq = modal.result.freq[~modal.result.is_rigid]
-        outputs["f1"] = freq[0]
-        outputs["f2"] = freq[1]
+    def compute(self, inputs, outputs):
+        outputs["tower_L"] = np.sqrt(np.sum(np.diff(inputs["tower_xyz"], axis=0) ** 2, axis=1))
+        modes, shapes = self.modes(self.model(inputs))
+        freq = modes.freq[~modes.is_rigid]
+        outputs["f1"], outputs["f2"] = freq[0], freq[1]
         outputs["structural_frequencies"] = freq[:NFREQ]
-
         # Mode shapes for ElastoDyn, relative to the motion of the tower base
-        x, y, torsion = pyframe3dd.mode_shapes(modal, int(NFREQ / 2), supports=False)
-        outputs["fore_aft_freqs"], outputs["fore_aft_modes"] = x.freq, x.coeffs
-        outputs["side_side_freqs"], outputs["side_side_modes"] = y.freq, y.coeffs
-        outputs["torsion_freqs"], outputs["torsion_modes"] = torsion.freq, torsion.coeffs
+        for name, v in shapes.items():
+            outputs[name + "_freqs"], outputs[name + "_modes"] = v.freq, v.coeffs
+
+    def links(self, model, inputs):
+        """How the arrays of the model depend on the inputs."""
+        geom = self.options["frame3dd_opt"]["geom"]
+        xyz = inputs["tower_xyz"]
+        n = len(xyz)
+        elem, c3, c6 = np.arange(n - 1), np.arange(3), np.arange(6)
+        links = Links(model)
+        links.add("xyz", (), "tower_xyz", np.arange(3 * n).reshape(n, 3))
+        for name, column in COLUMNS.items():
+            links.add("section", (elem, SECTION[column]), "tower_" + name, elem)
+
+        # The platform and the RNA as masses
+        mass, cg, rows, _ = self.bodies(inputs)
+        added, I, c = inputs["platform_added_mass"], inputs["platform_I_total"], cg[0]
+        share_m = largest(added[:3])[1]
+        ratio, share_I = largest(added[3:] / I[:3])
+        dratio = {"platform_added_mass": np.r_[np.zeros(3), share_I / I[:3]], "platform_I_total": np.r_[-share_I * added[3:] / I[:3] ** 2, np.zeros(3)]}
+        dmass = {"platform_mass": np.ones(1), "platform_added_mass": np.r_[share_m, np.zeros(3)]}
+        dinertia = {k: np.outer(I, v) for k, v in dratio.items()}
+        dinertia["platform_I_total"] = dinertia["platform_I_total"] + (1.0 + ratio) * np.eye(6)
+        for wrt, d in dmass.items():
+            links.add("point_mass", (0, 0), wrt, np.arange(d.size), d)
+        for wrt, d in dinertia.items():
+            links.add("point_mass", (0, c6[:, np.newaxis] + 4), wrt, c6, d)
+        dcg = {"platform_total_center_of_mass": 1.0, "tower_xyz": -1.0}  # xyz of the first node
+        for wrt, sign in dcg.items():
+            links.add("point_mass", (0, c3 + 1), wrt, c3, sign)
+        for i, (wrt, size) in enumerate((("rna_mass", 1), ("rna_cg", 3), ("rna_I", 6))):
+            first = (0, 1, 4)[i]
+            links.add("point_mass", (1, np.arange(10)[:, np.newaxis]), wrt, np.arange(size), self._rna_partials[:, first : first + size])
+
+        # The springs
+        w2, spring = self.omega**2, 3 + 7 * c6
+        for wrt, d in (*dmass.items(), ("rna_mass", np.ones(1))):
+            links.add("node_matrix", (0, spring[:3, np.newaxis]), wrt, np.arange(d.size), w2 * d)
+        for wrt, d in dmass.items():
+            links.add("node_matrix", (0, spring[3:, np.newaxis]), wrt, np.arange(d.size), w2 * np.outer(c @ c - c**2, d))
+        for wrt, d in dinertia.items():
+            links.add("node_matrix", (0, spring[3:, np.newaxis]), wrt, c6, w2 * d[:3])
+        for wrt, sign in dcg.items():
+            links.add("node_matrix", (0, spring[3:, np.newaxis]), wrt, c3, sign * w2 * 2.0 * mass[0] * (c - np.diag(c)))
+        links.add("node_matrix", (0, spring[5]), "rna_I", 2, w2)
+        if not geom:
+            return links
+
+        # The weight, with the derivatives of its sums over masses and masses times arms
+        d = np.diff(xyz, axis=0)
+        L = np.sqrt(np.sum(d**2, axis=1))
+        rho, A = inputs["tower_rho"], inputs["tower_A"]
+        arm = 0.5 * (xyz[1:] + xyz[:-1]) - xyz[0]
+        m, top = rho * A * L, xyz[-1] - xyz[0] + cg[1]
+
+        def weight(wrt, cols, dm, dmoment, tower=True):
+            """dm : derivatives of the mass, and dmoment : (3, size) of the mass times its arm."""
+            links.add("case0.node_force", (0, 2), wrt, cols, gravity * dm)
+            links.add("case0.node_force", (0, 3), wrt, cols, gravity * dmoment[1])
+            links.add("case0.node_force", (0, 4), wrt, cols, -gravity * dmoment[0])
+            if tower:  # the platform is not carried by the springs
+                links.add("node_matrix", (0, spring[3:5, np.newaxis]), wrt, cols, 2.0 * gravity * dmoment[2])
+
+        weight("tower_rho", elem, A * L, (A * L)[np.newaxis, :] * arm.T)
+        weight("tower_A", elem, rho * L, (rho * L)[np.newaxis, :] * arm.T)
+        dm, moment = np.zeros((n, 3)), np.zeros((3, n, 3))
+        for i, sign in ((elem, -1.0), (elem + 1, 1.0)):
+            change = sign * (rho * A / L)[:, np.newaxis] * d
+            dm[i] += change
+            moment[:, i] += arm.T[:, :, np.newaxis] * change
+            moment[c3[:, np.newaxis], i, c3[:, np.newaxis]] += 0.5 * m
+        moment[c3, 0, c3] -= m.sum() + mass[1]
+        moment[c3, -1, c3] += mass[1]
+        weight("tower_xyz", np.arange(3 * n), dm.ravel(), moment.reshape(3, -1))
+        weight("rna_mass", np.arange(1), np.ones(1), top[:, np.newaxis])
+        weight("rna_cg", c3, np.zeros(3), mass[1] * np.eye(3))
+        for wrt, v in dmass.items():
+            weight(wrt, np.arange(v.size), v, np.outer(c, v), tower=False)
+        for wrt, sign in dcg.items():
+            weight(wrt, c3, np.zeros(3), sign * mass[0] * np.eye(3), tower=False)
+        return links
+
+    def compute_partials(self, inputs, partials):
+        d = np.diff(inputs["tower_xyz"], axis=0)
+        d = d / np.sqrt(np.sum(d**2, axis=1))[:, np.newaxis]
+        partials["tower_L", "tower_xyz"] = np.c_[-d, d].ravel()
+
+        model = self.model(inputs)
+        modes, shapes = self.modes(model)
+        links = self.links(model, inputs)
+        sizes = {k: inputs[k].size for k in inputs if k != "mooring_stiffness"}
+        J = links.jacobian(["freq", "shapes"], sizes)
+        elastic = np.flatnonzero(~modes.is_rigid)[:NFREQ]
+        for wrt in sizes:
+            freq = J["freq", wrt][elastic]
+            partials["structural_frequencies", wrt] = freq
+            partials["f1", wrt], partials["f2", wrt] = freq[0], freq[1]
+            for name, v in shapes.items():
+                partials[name + "_freqs", wrt], partials[name + "_modes", wrt] = v.jacobian(links, J["freq", wrt], wrt)
 
 
-class FloatingPost(ExplicitComponent):
+def slopes(f, x):
+    """Derivatives of f(x), whose numbers each depend on the numbers at the same place in the arrays of the dictionary x."""
+    x = {k: v.astype(complex) for k, v in x.items()}  # all of them, because parts of arrays are replaced by others
+    with np.complex_step():
+        return {k: np.imag(f({**x, k: x[k] + 1j * STEP})) / STEP for k in x}
+
+
+class FloatingPost(NumberedComponent):
     """
     Stress and buckling utilization of all elements of the platform.
 
@@ -518,7 +597,7 @@ class FloatingPost(ExplicitComponent):
 
     def initialize(self):
         self.options.declare("options")
-        self.options.declare("shape")
+        self.options.declare("shape", default=None)
         self.options.declare("n_dlc")
 
     def setup(self):
@@ -625,6 +704,206 @@ class FloatingPost(ExplicitComponent):
                     outputs["constr_platform_global_buckling"][e, k] = check.utilization(
                         gamma_f * Fz[e, k], gamma_f * Mxx[e, k], gamma_f * Myy[e, k]
                     )
+
+    loads = ("qdyn", "Fz", "Vx", "Vy", "Mxx", "Myy", "Mzz")
+
+    def setup_partials(self):
+        shape = self.options["shape"] or ("circular", "rectangular")
+        stress, shell, buckling = set(), set(), set()
+        if "circular" in shape:
+            stress |= {"D", "t", "A", "Asx", "Iyy", "J0", "sigma_y", *self.loads}
+            shell |= {"L", "D", "t", "Asx", "Iyy", "J0", "E", "G", "sigma_y", *self.loads}
+            buckling |= shell | {"A"}
+        if "rectangular" in shape:
+            stress |= {"a", "b", "t", "A", "Asx", "Asy", "Ixx", "Iyy", "TorsC", "sigma_y", *self.loads}
+            buckling |= {"L", "a", "b", "t", "A", "Ixx", "Iyy", "E", "G", "sigma_y", "Fz", "Mxx", "Myy"}
+        for of, wrt in (("stress", stress), ("shell_buckling", shell), ("global_buckling", buckling)):
+            self.declare_numbered("constr_platform_" + of, [self.input_name(k) for k in sorted(wrt)])
+
+    def input_name(self, k):
+        return ("platform_" if k in self.loads and k != "qdyn" else "platform_elem_") + k
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n_dlc = self.options["n_dlc"]
+        nelem = np.flatnonzero(inputs["platform_elem_D"] == NULL)[0]
+        memid = np.asarray(discrete_inputs["platform_elem_memid"][:nelem])
+        J = Entries()
+        for size, partials_of in (("D", self.circular_partials), ("a", self.rectangular_partials)):
+            i = np.flatnonzero(inputs["platform_elem_" + size][:nelem] > 1.5 * GHOST_SIZE)
+            if i.size == 0:
+                continue
+
+            # One row for each element and load case
+            elem, case = np.repeat(i, n_dlc), np.tile(np.arange(n_dlc), i.size)
+            x = {}
+            for k in ("L", "D", "a", "b", "t", "A", "Asx", "Asy", "Ixx", "Iyy", "J0", "TorsC", "E", "G", "sigma_y", *self.loads):
+                v = inputs[self.input_name(k)]
+                x[k] = v[elem, case] if k in self.loads else v[elem]
+            _, group = np.unique(memid[elem] * n_dlc + case, return_inverse=True)
+            stress, shell, buckling, member = partials_of(x, group)
+
+            rows = elem * n_dlc + case
+            cols = lambda k: rows if k in self.loads else elem
+            for of, d in (("stress", stress), ("shell_buckling", shell), ("global_buckling", buckling)):
+                for k, v in d.items():
+                    J.add("constr_platform_" + of, self.input_name(k), rows, cols(k), v)
+            # Global buckling depends on all elements of a member
+            same = [np.flatnonzero(group == g) for g in range(group.max() + 1)]
+            p, q = (np.concatenate(v) for v in zip(*((np.repeat(g, g.size), np.tile(g, g.size)) for g in same)))
+            for change, d in member:
+                for k, v in d.items():
+                    J.add("constr_platform_global_buckling", self.input_name(k), rows[p], cols(k)[q], change[p] * v[q])
+        self.set_numbered(partials, J)
+
+    def circular_partials(self, x, group):
+        """Derivatives of the utilizations of circular elements.
+
+        Parameters
+        ----------
+        x : dict, inputs with one value for each element and load case
+        group : numbers for the member and load case of each of them
+
+        Returns
+        -------
+        stress, shell, buckling : dict, derivatives with respect to the inputs of the same element
+        member : list of pairs of the derivatives of global buckling with respect to a property of the member, and a
+            dictionary with those of the property with respect to the inputs of each element
+        """
+        opt = self.options["options"]
+        gamma = opt["gamma_f"] * opt["gamma_m"] * opt["gamma_n"]
+        D, t, A, I, J0, As, sigma_y, q, F = (x[k] for k in ("D", "t", "A", "Iyy", "J0", "Asx", "sigma_y", "qdyn", "Fz"))
+        M, V = np.sqrt(x["Mxx"] ** 2 + x["Myy"] ** 2), np.sqrt(x["Vx"] ** 2 + x["Vy"] ** 2)
+        T, r = np.abs(x["Mzz"]), 0.5 * D
+        over = lambda a, b: a / np.where(b == 0.0, 1.0, b)
+
+        # Stresses, and their derivatives
+        axial, shear, hoop = np.abs(F) / A + M * r / I, T * r / J0 + V / As, -q * (D - t) / (2.0 * t)
+        dM = {"Mxx": over(x["Mxx"], M), "Myy": over(x["Myy"], M)}
+        daxial = {"Fz": np.sign(F) / A, "A": -np.abs(F) / A**2, "D": 0.5 * M / I, "Iyy": -M * r / I**2}
+        daxial.update({k: v * r / I for k, v in dM.items()})
+        dshear = {"Mzz": np.sign(x["Mzz"]) * r / J0, "J0": -T * r / J0**2, "D": 0.5 * T / J0, "Asx": -V / As**2}
+        dshear.update({k: over(x[k], V) / As for k in ("Vx", "Vy")})
+        dhoop = {"qdyn": -(D - t) / (2.0 * t), "D": -q / (2.0 * t), "t": q * D / (2.0 * t**2)}
+
+        def chain(*terms):
+            """Sum of products of derivatives, as pairs of the outer one and a dictionary with the inner ones."""
+            out = {}
+            for outer, inner in terms:
+                for k, v in inner.items():
+                    out[k] = out.get(k, 0.0) + outer * v
+            return out
+
+        mises = np.sqrt(axial**2 - axial * hoop + hoop**2 + 3.0 * shear**2)
+        c = over(gamma / sigma_y, mises)
+        stress = chain((c * (axial - 0.5 * hoop), daxial), (c * (hoop - 0.5 * axial), dhoop), (3.0 * c * shear, dshear))
+        stress["sigma_y"] = -gamma * mises / sigma_y**2
+
+        # Buckling, with functions of the inputs and stresses of the same element
+        count = np.bincount(group)
+        mean = lambda v: (np.bincount(group, v) / count)[group]
+        base = {k: x[k] for k in ("L", "D", "t", "E", "G", "sigma_y", "A", "Iyy", "Fz")}
+        base.update(M=M, hoop=hoop, shear=shear)
+        length = mean(x["L"]) * count[group]
+
+        def cylinder(v, length=length):
+            check = util_dnvgl.CylinderBuckling(
+                v["L"], v["D"], v["t"], E=v["E"], G=v["G"], sigma_y=v["sigma_y"], gamma=opt["gamma_f"] * opt["gamma_b"],
+                mod_length=np.sum(v["L"]) - length, A=v["A"], I=v["Iyy"],
+            )  # fmt: skip
+            return check, v["Fz"] / (np.pi * v["D"] * v["t"]), 0.5 * v["M"] * v["D"] / v["Iyy"]
+
+        def shell_utilization(v):
+            check, axial, bending = cylinder(v)
+            return check.utilization_shell(axial, bending, v["hoop"], v["shear"])
+
+        def expand(d):
+            """Derivatives with respect to the inputs from those with respect to base."""
+            own = {k: v for k, v in d.items() if k not in ("M", "hoop", "shear")}
+            return chain((1.0, own), (d.get("M", 0.0), dM), (d.get("hoop", 0.0), dhoop), (d.get("shear", 0.0), dshear))
+
+        shell = expand(slopes(shell_utilization, base))
+        shell.pop("A")
+
+        # Axial stress at which the shell of an element buckles together with the mean of the other stresses of the member,
+        # and its derivatives from those of the utilization, which stays at one
+        check, _, bending = cylinder(base)
+        point = {k: base[k] for k in ("L", "D", "t", "E", "G", "sigma_y")}
+        point.update(bending=mean(bending), hoop=mean(hoop), shear=mean(shear))
+
+        def margin(v):
+            check = cylinder({**base, **{k: v[k] for k in ("L", "D", "t", "E", "G", "sigma_y")}})[0]
+            return check.utilization_shell(v["axial"], v["bending"], v["hoop"], v["shear"]) - 1.0
+
+        fak = check.axial_limit(point["bending"], point["hoop"], point["shear"])
+        point["axial"] = fak
+        d = slopes(margin, point)
+        solved = (fak != 0.0) & (np.abs(margin(point)) < 1e-6) & (d["axial"] != 0.0)
+        change = np.where(solved, -np.sign(fak) / np.where(solved, d.pop("axial"), 1.0), 0.0)
+        least = 0.01 * mean(sigma_y)
+        above = mean(np.abs(fak)) > least
+        fak = np.maximum(mean(np.abs(fak)), least)
+        # Derivatives of the mean for all elements of the member
+        dfak = {k: np.where(above, change * v, 0.0) / count[group] for k, v in d.items()}
+        for k in ("bending", "hoop", "shear"):
+            dfak[k] = mean(dfak[k])
+        dfak["sigma_y"] = np.where(above, dfak["sigma_y"], 0.01 / count[group])
+        dbending = dfak.pop("bending")
+        dfak.update(M=dbending * 0.5 * D / I)
+        dfak["D"], dfak["Iyy"] = dfak["D"] + dbending * 0.5 * M / I, -dbending * 0.5 * M * D / I**2
+
+        def global_utilization(v):
+            check, axial, bending = cylinder(v, v["length"])
+            return check.utilization_global(axial, bending, v["fak"])
+
+        d = slopes(global_utilization, {**base, "fak": fak, "length": length})
+        member = [(d.pop("fak"), expand(dfak)), (d.pop("length"), {"L": np.ones(len(D))})]
+        return stress, shell, expand(d), member
+
+    def rectangular_partials(self, x, group):
+        """Derivatives of the utilizations of rectangular elements, see circular_partials."""
+        opt = self.options["options"]
+        gamma_f, gamma_m = opt["gamma_f"], opt["gamma_m"]
+        a, b, t, A, sigma_y, q = (x[k] for k in ("a", "b", "t", "A", "sigma_y", "qdyn"))
+        N, Mx, My, T, Vx, Vy = (np.abs(x[k]) for k in ("Fz", "Mxx", "Myy", "Mzz", "Vx", "Vy"))
+
+        axial = N / A + 0.5 * Mx * b / x["Ixx"] + 0.5 * My * a / x["Iyy"]
+        shear_x, shear_y = T / x["TorsC"] + Vx / x["Asx"], T / x["TorsC"] + Vy / x["Asy"]
+        side = np.where(np.abs(a - b) <= 1e-14 * np.minimum(a, b), 0.5, 1.0 * (a > b))  # share of a in the larger side
+        transverse = -0.5 * q * np.maximum(a, b) / t
+        c = (gamma_f * gamma_m * opt["gamma_n"] / sigma_y) ** 2
+        utilization = c * (axial**2 + transverse**2 - axial * transverse + 3.0 * (shear_x**2 + shear_y**2))
+        c_axial, c_transverse = c * (2.0 * axial - transverse), c * (2.0 * transverse - axial)
+        c_x, c_y = 6.0 * c * shear_x, 6.0 * c * shear_y
+        stress = {
+            "Fz": c_axial * np.sign(x["Fz"]) / A,
+            "A": -c_axial * N / A**2,
+            "Mxx": c_axial * np.sign(x["Mxx"]) * 0.5 * b / x["Ixx"],
+            "Ixx": -c_axial * 0.5 * Mx * b / x["Ixx"] ** 2,
+            "Myy": c_axial * np.sign(x["Myy"]) * 0.5 * a / x["Iyy"],
+            "Iyy": -c_axial * 0.5 * My * a / x["Iyy"] ** 2,
+            "a": c_axial * 0.5 * My / x["Iyy"] - c_transverse * 0.5 * q / t * side,
+            "b": c_axial * 0.5 * Mx / x["Ixx"] - c_transverse * 0.5 * q / t * (1.0 - side),
+            "t": -c_transverse * transverse / t,
+            "qdyn": -c_transverse * 0.5 * np.maximum(a, b) / t,
+            "Mzz": (c_x + c_y) * np.sign(x["Mzz"]) / x["TorsC"],
+            "TorsC": -(c_x + c_y) * T / x["TorsC"] ** 2,
+            "Vx": c_x * np.sign(x["Vx"]) / x["Asx"],
+            "Asx": -c_x * Vx / x["Asx"] ** 2,
+            "Vy": c_y * np.sign(x["Vy"]) / x["Asy"],
+            "Asy": -c_y * Vy / x["Asy"] ** 2,
+            "sigma_y": -2.0 * utilization / sigma_y,
+        }
+
+        def buckling(v):
+            check = util_euro.memberBuckling(
+                v["a"], v["b"], v["t"], v["length"], v["A"], v["Ixx"], v["Iyy"], E=v["E"], G=v["G"], sigma_y=v["sigma_y"], gamma_m=gamma_m
+            )
+            return check.utilization(gamma_f * v["Fz"], gamma_f * v["Mxx"], gamma_f * v["Myy"])
+
+        point = {k: x[k] for k in ("a", "b", "t", "A", "Ixx", "Iyy", "E", "G", "sigma_y", "Fz", "Mxx", "Myy")}
+        d = slopes(buckling, {**point, "length": np.bincount(group, x["L"])[group]})
+        member = [(d.pop("length"), {"L": np.ones(len(a))})]
+        return stress, {}, d, member
 
 
 class FloatingFrame(om.Group):

@@ -1,11 +1,14 @@
 import copy
+from types import SimpleNamespace
 
 import wisdem.commonse.cnumpy as np
 from openmdao.api import Group
 from wisdem.commonse.cnumpy import PchipInterpolator
 
 from wisdem.precomp import PreComp, Profile, CompositeSection, Orthotropic2DMaterial
-from wisdem.commonse.utilities import arc_length
+from wisdem.precomp.section_derivatives import OUTPUTS, arc_jacobian, profile_jacobian, section_jacobian
+from wisdem.rotorse.parametrize_rotor import pchip_jacobian
+from wisdem.commonse.utilities import arc_length, trapz_deriv
 from wisdem.precomp.precomp_to_beamdyn import pc2bd_K, pc2bd_I, TransformCrossSectionMatrix
 from wisdem.commonse.component import ExplicitComponent
 import logging
@@ -293,416 +296,187 @@ class RunPreComp(ExplicitComponent):
             desc="trailing edge reinforcement, pressure side, boolean of materials in each composite layer spanwise, passed as floats for differentiablity, used for Fatigue Analysis",
         )
 
-    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
-        ##############################
-        def region_stacking(
-            i,
-            idx,
-            start_nd_arc,
-            end_nd_arc,
-            layer_name,
-            layer_thickness,
-            fiber_orientation,
-            layer_mat,
-            material_dict,
-            materials,
-            region_loc,
-        ):
-            # Receive start and end of composite sections chordwise, find which composites layers are in each
-            # chordwise regions, generate the precomp composite class instance
+    def section(self, i, inputs, build_layer):
+        """Profile and layup of a station.
 
-            # error handling to makes sure there were no numeric errors causing values very close too, but not exactly, 0 or 1
-            start_nd_arc = [
-                0.0 if start_nd_arci != 0.0 and np.isclose(start_nd_arci, 0.0) else start_nd_arci
-                for start_nd_arci in start_nd_arc
+        Positions are found on the airfoil by interpolation at the queries: start and end of all layers, then start and end of
+        all webs.  The ends of the sectors remember the query they come from, or -1 if they are at the leading or trailing edge,
+        for the derivatives.
+        """
+        real = np.real
+        chord = inputs["chord"][i]
+        sec = SimpleNamespace()
+
+        # ---- profile, with the leading edge at zero and a chord of one
+        def normalize(xy):
+            xy = xy.copy()
+            xy[:, 0] -= xy[np.argmin(xy[:, 0]), 0]
+            scale = xy[np.argmax(xy[:, 0]), 0]
+            return xy, scale, xy / scale
+
+        def reorder(points, rows):
+            ordered = points[rows, :]
+            ordered[:, 1] -= ordered[np.argmin(ordered[:, 0]), 1]
+            return normalize(ordered)[1:]
+
+        # The shape of the trailing edge depends on whether points are the same.  That is decided with real numbers, because the
+        # rounding errors of complex numbers are different.
+        coordinates = inputs["coord_xy_interp"][i, :, :]
+        points = normalize(real(coordinates))[2]
+        rows = np.arange(self.n_xy)
+        idx_te = np.argmax(points[:, 0])
+        if idx_te != 0:  # start from the trailing edge
+            idx_s = 1 if points[0, 0] == points[-1, 0] else 0
+            rows = np.r_[rows[idx_te:], rows[idx_s:idx_te]]
+        first, last = reorder(points, rows)[1][[0, -1], :]
+        if last[0] != 1.0:
+            rows, last = np.r_[rows, rows[0]], first
+        # 'web' at trailing edge needed for flatback airfoils, but not if it is only open because of rounding errors
+        flatback = np.abs(first[1] - last[1]) > 1.0e-12 and first[0] == last[0]
+
+        xy, scale, points = normalize(coordinates)
+        rescale, ordered = reorder(points, rows)
+
+        sec.profile = Profile.initWithTEtoTEdata(ordered[:, 0], ordered[:, 1])
+        sec.points, sec.scale = points, scale
+        sec.ordered, sec.rows, sec.rescale = ordered, rows, rescale
+
+        arc = arc_length(points)
+        arc_L = arc[-1]
+        sec.arc = arc = arc / arc_L
+        loc_LE = real(arc[np.argmin(points[:, 0])])
+
+        # ---- layers
+        thickness, fiber = inputs["layer_thickness"][:, i], inputs["fiber_orientation"][:, i]
+        start, end = inputs["layer_start_nd"][:, i], inputs["layer_end_nd"][:, i]
+        web_start, web_end = inputs["web_start_nd"][:, i], inputs["web_end_nd"][:, i]
+        sec.queries = np.concatenate((start, end, web_start, web_end))
+        x = PchipInterpolator(arc, points[:, 0])(sec.queries)
+        n = self.n_layers
+        first, last = real(points[0, 0]), real(points[-1, 0])
+
+        def position(query, blunt=False):
+            """Position on the chord and its query, if it is between the edges"""
+            value = real(x[query])
+            if value >= 1.0 or blunt or np.abs(value - 1.0) <= 1.001e-5:
+                return 1.0, -1
+            if value <= 1.0e-8:
+                return 0.0, -1
+            return x[query], query
+
+        # Determine spanwise composite layer elements that are non-zero at this spanwise location,
+        # determine their chord-wise start and end location on the pressure and suctions side
+        ss, ps, webs = [], [], []
+        sec.area_layers, sec.area_webs = [], []
+        area = 0.0
+        for k in np.flatnonzero(real(thickness) > 1.0e-6):
+            if build_layer[k] >= 0:
+                area = area + arc_L * chord * (end[k] - start[k]) * thickness[k]
+                sec.area_layers.append(k)
+                starts, ends = real(start[k]), real(end[k])
+                if starts < loc_LE or ends < loc_LE:
+                    x_end = position(k, real(x[k]) == first and first != 1.0) if starts < loc_LE else (1.0, -1)
+                    x_start = position(n + k) if ends < loc_LE else (0.0, -1)
+                    ss.append((k, x_start, x_end))
+                if starts > loc_LE or ends > loc_LE:
+                    if starts > loc_LE and ends < loc_LE:
+                        x_end = (1.0, -1)
+                    else:
+                        x_end = position(n + k, np.isclose(real(x[n + k]), last, atol=1.0e-2) and last != 1.0)
+                    x_start = (0.0, -1) if starts < loc_LE else position(k)
+                    ps.append((k, x_start, x_end))
+            else:
+                web = int(-build_layer[k] - 1)
+                query = 2 * n + web
+                webs.append((k, query, query + self.n_webs))
+
+                # Compute height the webs along span
+                id_start = np.argmin(np.abs(real(arc) - real(web_start[web])))
+                id_end = np.argmin(np.abs(real(arc) - real(web_end[web])))
+                height = np.sqrt((xy[id_start, 0] - xy[id_end, 0]) ** 2 + (xy[id_start, 1] - xy[id_end, 1]) ** 2)
+                area = area + height * chord * thickness[k]
+                sec.area_webs.append((k, id_start, id_end, height))
+        sec.area, sec.arc_L = area, arc_L
+
+        # ---- chordwise regions with the same layers
+        def stack(layers):
+            """Ends of the regions, their queries, and the layers of each region"""
+            loc, index = np.unique(np.array([v for _, (v, _), _ in layers] + [v for _, _, (v, _) in layers]), return_index=True)
+            query = np.array([q for _, (_, q), _ in layers] + [q for _, _, (_, q) in layers], dtype=int)[index]
+            ends = real(loc)
+            regions = [
+                np.array([k for k, a, b in layers if real(a[0]) <= dp0 and real(b[0]) >= dp1], dtype=int)
+                for dp0, dp1 in zip(ends[:-1], ends[1:])
             ]
-            end_nd_arc = [
-                0.0 if end_nd_arci != 0.0 and np.isclose(end_nd_arci, 0.0) else end_nd_arci
-                for end_nd_arci in end_nd_arc
-            ]
-            start_nd_arc = [
-                1.0 if start_nd_arci != 1.0 and np.isclose(start_nd_arci, 1.0) else start_nd_arci
-                for start_nd_arci in start_nd_arc
-            ]
-            end_nd_arc = [
-                1.0 if end_nd_arci != 1.0 and np.isclose(end_nd_arci, 1.0) else end_nd_arci
-                for end_nd_arci in end_nd_arc
-            ]
+            return loc, query, regions
 
-            # region end points
-            dp = list(np.unique(np.array(start_nd_arc + end_nd_arc)))
+        upper, lower = stack(ss), stack(ps)
 
-            # initialize
-            n_plies = []
-            thk = []
-            theta = []
-            mat_idx = []
+        web_plies, loc, query = [], [], []
+        if webs:
+            loc, query = [np.abs(x[q]) for _, q, _ in webs], [q for _, q, _ in webs]
+            _, web_ids = np.unique([[real(x[q]), real(x[q_end])] for _, q, q_end in webs], axis=0, return_inverse=True)
+            web_ids = np.ravel(web_ids)
+            web_plies = [np.array([k for (k, *_), j in zip(webs, web_ids) if j == web], dtype=int) for web in np.unique(web_ids)]
+        if flatback:
+            loc, query = loc + [1.0], query + [-1]
+            web_plies = web_plies + [upper[2][-1]]
+        if loc:
+            loc, index = np.unique(np.array(loc), return_index=True)
+            query = np.array(query, dtype=int)[index]
 
-            # loop through division points, find what layers make up the stack between those bounds
-            for i_reg, (dp0, dp1) in enumerate(zip(dp[0:-1], dp[1:])):
-                n_pliesi = []
-                thki = []
-                thetai = []
-                mati = []
-                for i_sec, start_nd_arci, end_nd_arci in zip(idx, start_nd_arc, end_nd_arc):
-                    name = layer_name[i_sec]
-                    if start_nd_arci <= dp0 and end_nd_arci >= dp1:
-                        if name in region_loc.keys():
-                            if region_loc[name][i] == None:
-                                region_loc[name][i] = [i_reg]
-                            else:
-                                region_loc[name][i].append(i_reg)
+        sec.loc = [upper[0], lower[0], np.array(loc)]
+        sec.query = [upper[1], lower[1], np.array(query, dtype=int)]
+        sec.plies = [upper[2], lower[2], web_plies]
 
-                        n_pliesi.append(1.0)
-                        thki.append(layer_thickness[i_sec])
-                        if fiber_orientation[i_sec] == None:
-                            thetai.append(0.0)
-                        else:
-                            thetai.append(fiber_orientation[i_sec])
-                        mati.append(material_dict[layer_mat[i_sec]])
+        def composite(loc, plies):
+            t, theta = [thickness[v] for v in plies], [fiber[v] for v in plies]
+            n_plies = [np.ones(len(v), dtype=int) for v in plies]
+            return CompositeSection(loc, n_plies, t, theta, [self.layer_material[v] for v in plies], self.materials)
 
-                n_plies.append(np.array(n_pliesi))
-                thk.append(np.array(thki))
-                theta.append(np.array(thetai))
-                mat_idx.append(np.array(mati))
+        sec.upperCS, sec.lowerCS, sec.websCS = (composite(*v) for v in zip(sec.loc, sec.plies))
 
-            # print('----------------------')
-            # print('dp', dp)
-            # print('n_plies', n_plies)
-            # print('thk', thk)
-            # print('theta', theta)
-            # print('mat_idx', mat_idx)
-            # print('materials', materials)
-
-            sec = CompositeSection(dp, n_plies, thk, theta, mat_idx, materials)
-            return sec, region_loc
-            ##############################
-
-        def web_stacking(
-            i,
-            web_idx,
-            web_start_nd_arc,
-            web_end_nd_arc,
-            layer_thickness,
-            fiber_orientation,
-            layer_mat,
-            material_dict,
-            materials,
-            flatback,
-            upperCSi,
-        ):
-            dp = []
-            n_plies = []
-            thk = []
-            theta = []
-            mat_idx = []
-
-            if len(web_idx) > 0:
-                dp = np.mean((np.abs(web_start_nd_arc), np.abs(web_start_nd_arc)), axis=0)
-                dp = list(dp)
-
-                dp_all = [
-                    [start_nd_arci, end_nd_arci]
-                    for start_nd_arci, end_nd_arci in zip(web_start_nd_arc, web_end_nd_arc)
-                ]
-                _, web_ids = np.unique(dp_all, axis=0, return_inverse=True)
-                for webi in np.unique(web_ids):
-                    # store variable values (thickness, orientation, material) for layers that make up each web, based on the mapping array web_ids
-                    n_pliesi = [1.0 for i_reg, web_idi in zip(web_idx, web_ids) if web_idi == webi]
-                    thki = [layer_thickness[i_reg] for i_reg, web_idi in zip(web_idx, web_ids) if web_idi == webi]
-                    thetai = [fiber_orientation[i_reg] for i_reg, web_idi in zip(web_idx, web_ids) if web_idi == webi]
-                    thetai = [0.0 if theta_ij == None else theta_ij for theta_ij in thetai]
-                    mati = [
-                        material_dict[layer_mat[i_reg]] for i_reg, web_idi in zip(web_idx, web_ids) if web_idi == webi
-                    ]
-
-                    n_plies.append(np.array(n_pliesi))
-                    thk.append(np.array(thki))
-                    theta.append(np.array(thetai))
-                    mat_idx.append(np.array(mati))
-
-            if flatback:
-                dp.append(1.0)
-                n_plies.append(upperCSi.n_plies[-1])
-                thk.append(upperCSi.t[-1])
-                theta.append(upperCSi.theta[-1])
-                mat_idx.append(upperCSi.mat_idx[-1])
-
-            dp_out = list(np.unique(np.array(dp)))
-
-            sec = CompositeSection(dp_out, n_plies, thk, theta, mat_idx, materials)
-            return sec
-            ##############################
-
+        # ---- region in the middle of those with the layers for the strains
         layer_name = self.options["modeling_options"]["WISDEM"]["RotorSE"]["layer_name"]
+
+        def middle(name, plies):
+            regions = [j for j, v in enumerate(plies) for k in v if layer_name[k] == name]
+            return regions[len(regions) // 2] if regions else None
+
+        sec.spar_ss, sec.te_ss = middle(self.spar_cap_ss_var, upper[2]), middle(self.te_ss_var, upper[2])
+        sec.spar_ps, sec.te_ps = middle(self.spar_cap_ps_var, lower[2]), middle(self.te_ps_var, lower[2])
+        return sec
+
+    def layup(self, inputs, discrete_inputs):
+        """Profile and layup of all stations"""
+        names = list(discrete_inputs["mat_name"])
+        self.materials = [
+            Orthotropic2DMaterial(
+                inputs["E"][i, 0], inputs["E"][i, 1], inputs["G"][i, 0], inputs["nu"][i, 0], inputs["rho"][i], names[i]
+            )
+            for i in range(self.n_mat)
+        ]  # fmt: skip
+        index = {name: i for i, name in enumerate(names)}
         layer_mat = self.options["modeling_options"]["WISDEM"]["RotorSE"]["layer_mat"]
+        self.layer_material = np.array([index.get(name, -1) for name in layer_mat], dtype=int)
+        return [self.section(i, inputs, discrete_inputs["build_layer"]) for i in range(self.n_span)]
 
-        upperCS = [None] * self.n_span
-        lowerCS = [None] * self.n_span
-        websCS = [None] * self.n_span
-        profile = [None] * self.n_span
-        chord = inputs["chord"]
-        area = np.zeros_like(chord)
-        region_loc_vars = [self.te_ss_var, self.te_ps_var, self.spar_cap_ss_var, self.spar_cap_ps_var]
+    def joint(self, inputs):
+        """Station of the segmentation joint and the length its mass is spread over"""
+        r = inputs["r"]
+        s = (r - r[0]) / (r[-1] - r[0])
+        station = np.argmin(np.abs(inputs["joint_position"] - s))
+        return station, np.average([r[station] - r[station - 1], r[station + 1] - r[station]])
 
-        region_loc_ss = {}  # track precomp regions for user selected composite layers
-        region_loc_ps = {}
-        for var in region_loc_vars:
-            region_loc_ss[var] = [None] * self.n_span
-            region_loc_ps[var] = [None] * self.n_span
-
-        ## Materials
-        material_dict = {}
-        materials = []
-        for i_mat in range(self.n_mat):
-            materials.append(
-                Orthotropic2DMaterial(
-                    inputs["E"][i_mat, 0],
-                    inputs["E"][i_mat, 1],
-                    inputs["G"][i_mat, 0],
-                    inputs["nu"][i_mat, 0],
-                    inputs["rho"][i_mat],
-                    discrete_inputs["mat_name"][i_mat],
-                )
-            )
-            material_dict[discrete_inputs["mat_name"][i_mat]] = i_mat
-
-        ## Spanwise
-        for i in range(self.n_span):
-            # time0 = time.time()
-
-            ## Profiles
-            # rotate
-            profile_i = inputs["coord_xy_interp"][i, :, :].copy()
-            profile_i_rot = profile_i
-
-            # normalize
-            profile_i_rot[:, 0] -= min(profile_i_rot[:, 0])
-            profile_i_rot = profile_i_rot / max(profile_i_rot[:, 0])
-
-            profile_i_rot_precomp = copy.copy(profile_i_rot)
-            idx_s = 0
-            idx_le_precomp = np.argmax(profile_i_rot_precomp[:, 0])
-            if idx_le_precomp != 0:
-                if profile_i_rot_precomp[0, 0] == profile_i_rot_precomp[-1, 0]:
-                    idx_s = 1
-                profile_i_rot_precomp = np.vstack(
-                    (profile_i_rot_precomp[idx_le_precomp:], profile_i_rot_precomp[idx_s:idx_le_precomp, :])
-                )
-            profile_i_rot_precomp[:, 1] -= profile_i_rot_precomp[np.argmin(profile_i_rot_precomp[:, 0]), 1]
-
-            # # renormalize
-            profile_i_rot_precomp[:, 0] -= min(profile_i_rot_precomp[:, 0])
-            profile_i_rot_precomp = profile_i_rot_precomp / max(profile_i_rot_precomp[:, 0])
-
-            if profile_i_rot_precomp[-1, 0] != 1.0:
-                profile_i_rot_precomp = np.vstack((profile_i_rot_precomp, profile_i_rot_precomp[0, :]))
-
-            # 'web' at trailing edge needed for flatback airfoils
-            if (
-                profile_i_rot_precomp[0, 1] != profile_i_rot_precomp[-1, 1]
-                and profile_i_rot_precomp[0, 0] == profile_i_rot_precomp[-1, 0]
-            ):
-                flatback = True
-            else:
-                flatback = False
-
-            profile[i] = Profile.initWithTEtoTEdata(profile_i_rot_precomp[:, 0], profile_i_rot_precomp[:, 1])
-
-            # import matplotlib.pyplot as plt
-            # plt.plot(profile_i_rot_precomp[:,0], profile_i_rot_precomp[:,1])
-            # plt.axis('equal')
-            # plt.title(i)
-            # plt.show()
-
-            idx_le = np.argmin(profile_i_rot[:, 0])
-
-            profile_i_arc = arc_length(profile_i_rot)
-            arc_L = profile_i_arc[-1]
-            profile_i_arc /= arc_L
-            arc_L_m = arc_L * chord[i]
-
-            loc_LE = profile_i_arc[idx_le]
-            len_PS = 1.0 - loc_LE
-
-            ## Composites
-            ss_idx = []
-            ss_start_nd_arc = []
-            ss_end_nd_arc = []
-            ps_idx = []
-            ps_start_nd_arc = []
-            ps_end_nd_arc = []
-            web_start_nd_arc = []
-            web_end_nd_arc = []
-            web_idx = []
-
-            # Determine spanwise composite layer elements that are non-zero at this spanwise location,
-            # determine their chord-wise start and end location on the pressure and suctions side
-
-            spline_arc2xnd = PchipInterpolator(profile_i_arc, profile_i_rot[:, 0])
-
-            # time1 = time.time()
-            for idx_sec in range(self.n_layers):
-                if discrete_inputs["build_layer"][idx_sec] >= 0:
-                    if inputs["layer_thickness"][idx_sec, i] > 1.0e-6:
-                        area[i] += arc_L_m * (inputs["layer_end_nd"][idx_sec, i] - 
-                                              inputs["layer_start_nd"][idx_sec, i]) * (
-                                              inputs["layer_thickness"][idx_sec, i])
-                        if inputs["layer_start_nd"][idx_sec, i] < loc_LE or inputs["layer_end_nd"][idx_sec, i] < loc_LE:
-                            ss_idx.append(idx_sec)
-                            if inputs["layer_start_nd"][idx_sec, i] < loc_LE:
-                                # ss_start_nd_arc.append(sec['start_nd_arc']['values'][i])
-                                ss_end_nd_arc_temp = np.scalar(spline_arc2xnd(inputs["layer_start_nd"][idx_sec, i]))
-                                if ss_end_nd_arc_temp > 1:
-                                    logger.debug(
-                                        "Error in the definition of material "
-                                        + layer_name[idx_sec]
-                                        + ". It cannot fit in the section number "
-                                        + str(i)
-                                        + " at span location "
-                                        + str(inputs["r"][i] / inputs["r"][-1] * 100.0)
-                                        + " %. Variable ss_end_nd_arc_temp was equal "
-                                        + " to "
-                                        + str(ss_end_nd_arc_temp)
-                                        + " and is not set to 1"
-                                    )
-                                    ss_end_nd_arc_temp = 1.
-                                if ss_end_nd_arc_temp < 0:
-                                    logger.debug(
-                                        "Error in the definition of material "
-                                        + layer_name[idx_sec]
-                                        + ". It cannot fit in the section number "
-                                        + str(i)
-                                        + " at span location "
-                                        + str(inputs["r"][i] / inputs["r"][-1] * 100.0)
-                                        + " %. Variable ss_end_nd_arc_temp was equal "
-                                        + " to "
-                                        + str(ss_end_nd_arc_temp)
-                                        + " and is not set to 0"
-                                    )
-                                    ss_end_nd_arc_temp = 0.
-                                if ss_end_nd_arc_temp == profile_i_rot[0, 0] and profile_i_rot[0, 0] != 1.0:
-                                    ss_end_nd_arc_temp = 1.0
-                                ss_end_nd_arc.append(ss_end_nd_arc_temp)
-                            else:
-                                ss_end_nd_arc.append(1.0)
-                            # ss_end_nd_arc.append(min(sec['end_nd_arc']['values'][i], loc_LE)/loc_LE)
-                            if inputs["layer_end_nd"][idx_sec, i] < loc_LE:
-                                ss_start_nd_arc.append(np.scalar(spline_arc2xnd(inputs["layer_end_nd"][idx_sec, i])))
-                            else:
-                                ss_start_nd_arc.append(0.0)
-
-                        if inputs["layer_start_nd"][idx_sec, i] > loc_LE or inputs["layer_end_nd"][idx_sec, i] > loc_LE:
-                            ps_idx.append(idx_sec)
-                            # ps_start_nd_arc.append((max(sec['start_nd_arc']['values'][i], loc_LE)-loc_LE)/len_PS)
-                            # ps_end_nd_arc.append((min(sec['end_nd_arc']['values'][i], 1.)-loc_LE)/len_PS)
-
-                            if (
-                                inputs["layer_start_nd"][idx_sec, i] > loc_LE
-                                and inputs["layer_end_nd"][idx_sec, i] < loc_LE
-                            ):
-                                # ps_start_nd_arc.append(np.scalar(remap2grid(profile_i_arc, profile_i_rot[:,0], sec['start_nd_arc']['values'][i])))
-                                ps_end_nd_arc.append(1.0)
-                            else:
-                                ps_end_nd_arc_temp = np.scalar(spline_arc2xnd(inputs["layer_end_nd"][idx_sec, i]))
-                                if (
-                                    np.isclose(ps_end_nd_arc_temp, profile_i_rot[-1, 0], atol=1.0e-2)
-                                    and profile_i_rot[-1, 0] != 1.0
-                                ):
-                                    ps_end_nd_arc_temp = 1.0
-                                if ps_end_nd_arc_temp > 1.0:
-                                    ps_end_nd_arc_temp = 1.0
-                                ps_end_nd_arc.append(ps_end_nd_arc_temp)
-                            if inputs["layer_start_nd"][idx_sec, i] < loc_LE:
-                                ps_start_nd_arc.append(0.0)
-                            else:
-                                ps_start_nd_arc.append(np.scalar(spline_arc2xnd(inputs["layer_start_nd"][idx_sec, i])))
-                else:
-                    target_idx = - discrete_inputs["build_layer"][idx_sec] - 1
-
-                    if inputs["layer_thickness"][idx_sec, i] > 1.0e-6:
-                        web_idx.append(idx_sec)
-
-                        web_start_nd = inputs["web_start_nd"][int(target_idx), i]
-                        web_end_nd = inputs["web_end_nd"][int(target_idx), i]
-
-                        start_nd_arc = np.scalar(spline_arc2xnd(web_start_nd))
-                        end_nd_arc = np.scalar(spline_arc2xnd(web_end_nd))
-
-                        web_start_nd_arc.append(start_nd_arc)
-                        web_end_nd_arc.append(end_nd_arc)
-
-                        # Compute height the webs along span
-                        id_start = np.argmin(np.abs(profile_i_arc - web_start_nd))
-                        id_end = np.argmin(np.abs(profile_i_arc - web_end_nd))
-                        web_height = np.sqrt((profile_i[id_start, 0] - profile_i[id_end, 0])**2 +
-                                             (profile_i[id_start, 1] - profile_i[id_end, 1])**2) * (
-                                             chord[i])
-
-                        area[i] += web_height * inputs["layer_thickness"][idx_sec, i]
-
-            # time1 = time.time() - time1
-            # print(time1)
-
-            # cap layer starts and ends within 0 and 1
-            ss_start_nd_arc = [max(0, min(1, value)) for value in ss_start_nd_arc]
-            ss_end_nd_arc = [max(0, min(1, value)) for value in ss_end_nd_arc]
-            # generate the Precomp composite stacks for chordwise regions
-            upperCS[i], region_loc_ss = region_stacking(
-                i,
-                ss_idx,
-                ss_start_nd_arc,
-                ss_end_nd_arc,
-                layer_name,
-                inputs["layer_thickness"][:, i],
-                inputs["fiber_orientation"][:, i],
-                layer_mat,
-                material_dict,
-                materials,
-                region_loc_ss,
-            )
-            lowerCS[i], region_loc_ps = region_stacking(
-                i,
-                ps_idx,
-                ps_start_nd_arc,
-                ps_end_nd_arc,
-                layer_name,
-                inputs["layer_thickness"][:, i],
-                inputs["fiber_orientation"][:, i],
-                layer_mat,
-                material_dict,
-                materials,
-                region_loc_ps,
-            )
-            if len(web_idx) > 0 or flatback:
-                websCS[i] = web_stacking(
-                    i,
-                    web_idx,
-                    web_start_nd_arc,
-                    web_end_nd_arc,
-                    inputs["layer_thickness"][:, i],
-                    inputs["fiber_orientation"][:, i],
-                    layer_mat,
-                    material_dict,
-                    materials,
-                    flatback,
-                    upperCS[i],
-                )
-            else:
-                websCS[i] = CompositeSection([], [], [], [], [], [])
-
-        sector_idx_spar_cap_ss = [
-            None if regs == None else regs[int(len(regs) / 2)] for regs in region_loc_ss[self.spar_cap_ss_var]
-        ]
-        sector_idx_spar_cap_ps = [
-            None if regs == None else regs[int(len(regs) / 2)] for regs in region_loc_ps[self.spar_cap_ps_var]
-        ]
-        sector_idx_te_ss = [
-            None if regs == None else regs[int(len(regs) / 2)] for regs in region_loc_ss[self.te_ss_var]
-        ]
-        sector_idx_te_ps = [
-            None if regs == None else regs[int(len(regs) / 2)] for regs in region_loc_ps[self.te_ps_var]
-        ]
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
+        sections = self.layup(inputs, discrete_inputs)
+        area = np.array([sec.area for sec in sections])
+        profile, upperCS, lowerCS, websCS = (
+            [getattr(sec, k) for sec in sections] for k in ("profile", "upperCS", "lowerCS", "websCS")
+        )
+        sector_idx_spar_cap_ss, sector_idx_spar_cap_ps, sector_idx_te_ss, sector_idx_te_ps = (
+            [getattr(sec, k) for sec in sections] for k in ("spar_ss", "spar_ps", "te_ss", "te_ps")
+        )
 
         # Get Beam Properties
         beam = PreComp(
@@ -713,7 +487,7 @@ class RunPreComp(ExplicitComponent):
             inputs["precurve"],
             inputs["presweep"],
             profile,
-            materials,
+            self.materials,
             upperCS,
             lowerCS,
             websCS,
@@ -772,14 +546,7 @@ class RunPreComp(ExplicitComponent):
                         outputs["te_ps_mats"][i, j] = 1.0
         rhoA_joint = copy.copy(rhoA)
         if inputs["joint_mass"] > 0.0:
-            s = (inputs["r"] - inputs["r"][0]) / (inputs["r"][-1] - inputs["r"][0])
-            id_station = np.argmin(np.abs(inputs["joint_position"] - s))
-            span = np.average(
-                [
-                    inputs["r"][id_station] - inputs["r"][id_station - 1],
-                    inputs["r"][id_station + 1] - inputs["r"][id_station],
-                ]
-            )
+            id_station, span = self.joint(inputs)
             rhoA_joint[id_station] += inputs["joint_mass"][0] / span
 
         outputs["z"] = inputs["r"]
@@ -816,6 +583,194 @@ class RunPreComp(ExplicitComponent):
         outputs["yu_te"] = yu_te
         outputs["yl_te"] = yl_te
 
+    # Outputs that depend on the stiffness and on the density of the materials
+    ELASTIC = [k for k in OUTPUTS if k not in ("rhoA", "flap_iner", "edge_iner", "Tw_iner", "x_cg", "y_cg")]
+    INERTIA = ["rhoA", "flap_iner", "edge_iner", "rhoJ", "Tw_iner", "x_cg", "y_cg"]
+    # surface, sectors and distances from the tension center of the outputs for strains: upper or lower, region
+    STRAINS = {
+        "{}{}_{}".format(axis, "ul"[side], part): (axis, side, part + ("_ss", "_ps")[side])
+        for axis in "xy" for side in (0, 1) for part in ("spar", "te")
+    }  # fmt: skip
+
+    def setup_partials(self):
+        n, n_layers, n_webs, n_mat = self.n_span, self.n_layers, self.n_webs, self.n_mat
+        station = np.arange(n)
+        strains = list(self.STRAINS)
+        every = self.ELASTIC + self.INERTIA + strains + ["A"]
+
+        def by_station(of, wrt, size):  # inputs with shape (size, n)
+            if size:
+                self.declare_partials(of, wrt, rows=np.tile(station, size), cols=np.arange(size * n))
+
+        self.declare_partials(every, "chord", rows=station, cols=station)
+        self.declare_partials(["y_sc", "y_tc", "y_cg"], "section_offset_y", rows=station, cols=station)
+        self.declare_partials(every, "coord_xy_interp", rows=np.repeat(station, 2 * self.n_xy), cols=np.arange(2 * self.n_xy * n))
+        by_station(every, "layer_thickness", n_layers)
+        by_station(every, "layer_start_nd", n_layers)
+        by_station(every, "layer_end_nd", n_layers)
+        by_station(self.ELASTIC + strains, "fiber_orientation", n_layers)
+        by_station(self.ELASTIC + self.INERTIA + strains, "web_start_nd", n_webs)
+
+        rows, material = np.repeat(station, n_mat), np.tile(np.arange(n_mat), n)
+        self.declare_partials(self.INERTIA, "rho", rows=rows, cols=material)
+        for wrt in ("G", "nu"):
+            self.declare_partials(self.ELASTIC + strains, wrt, rows=rows, cols=3 * material)
+        both = np.tile([0, 1], n * n_mat)
+        self.declare_partials(self.ELASTIC + strains, "E", rows=np.repeat(rows, 2), cols=np.repeat(3 * material, 2) + both)
+
+        self.declare_partials("z", "r", rows=station, cols=station, val=1.0)
+        self.declare_partials("Tw_iner", "theta", rows=station, cols=station, val=1.0)
+        # The twist rate, for GJ, and the length around the joint need the stations next to it
+        self._near = near = np.nonzero(np.abs(np.subtract.outer(station, station)) <= 1)
+        self.declare_partials("GJ", ["r", "theta"], rows=near[0], cols=near[1])
+        self.declare_partials("rhoA", "r", rows=near[0], cols=near[1])
+        self.declare_partials("rhoA", "joint_mass", rows=station, cols=0 * station)
+
+    def twist_rate_partials(self, r, theta):
+        """Twist rate (deg/m) and its derivatives with respect to r and theta"""
+        n = len(r)
+        diff = np.eye(n)[1:] - np.eye(n)[:-1]
+        h, dtheta = np.diff(r), np.diff(theta)
+        mean = np.zeros((n, n - 1))  # from the segments to the stations
+        mean[np.arange(1, n), np.arange(n - 1)] = mean[np.arange(n - 1), np.arange(n - 1)] = 0.5
+        mean[0, 0] = mean[-1, -1] = 1.0
+        return mean @ (dtheta / h), -mean @ ((dtheta / h**2)[:, np.newaxis] * diff), mean @ (diff / h[:, np.newaxis])
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n, n_layers, n_webs = self.n_span, self.n_layers, self.n_webs
+        chord, offset = inputs["chord"], inputs["section_offset_y"]
+        thickness = inputs["layer_thickness"]
+        sections = self.layup(inputs, discrete_inputs)
+        th_prime, dth_dr, dth_dtheta = self.twist_rate_partials(inputs["r"], inputs["theta"])
+
+        for i, sec in enumerate(sections):
+            sec.chord, sec.le, sec.theta = chord[i], offset[i] / chord[i], inputs["theta"][i]
+            sec.x, sec.yu, sec.yl = sec.profile.x, sec.profile.yu, sec.profile.yl
+            sec.plies[2] = sec.plies[2][: len(sec.loc[2])]
+        properties = np.stack([inputs["E"][:, 0], inputs["E"][:, 1], inputs["G"][:, 0], inputs["nu"][:, 0], inputs["rho"]])
+        jacobians = section_jacobian(
+            sections, th_prime, thickness, inputs["fiber_orientation"], self.layer_material, properties
+        )
+
+        row = {k: j for j, k in enumerate(OUTPUTS)}
+        names = list(OUTPUTS) + ["rhoJ"] + list(self.STRAINS) + ["A"]
+        total = {
+            wrt: np.zeros((len(names), n) + shape)
+            for wrt, shape in (
+                ("chord", ()), ("section_offset_y", ()), ("coord_xy_interp", (self.n_xy, 2)), ("layer_thickness", (n_layers,)),
+                ("fiber_orientation", (n_layers,)), ("queries", (2 * (n_layers + n_webs),)), ("material", properties.shape),
+            )
+        }  # fmt: skip
+        GJ_twist = np.zeros(n)
+        for i, (sec, J) in enumerate(zip(sections, jacobians)):
+            GJ_twist[i] = J["th_prime"][row["GJ"]]
+
+            # Outputs that follow from the others
+            def extend(d, size):
+                d = np.concatenate((d, np.zeros((len(names) - len(OUTPUTS),) + size)))
+                d[names.index("rhoJ")] = d[row["flap_iner"]] + d[row["edge_iner"]]
+                for k, (axis, _, _) in self.STRAINS.items():
+                    d[names.index(k)] = -d[row["x_tc" if axis == "x" else "y_tc"]]
+                return d
+
+            d_loc = [extend(v, v.shape[1:]) for v in J["loc"]]
+            d_y = [extend(J[k], J[k].shape[1:]) for k in ("yu", "yl")]
+            d_le = extend(J["le"], ())
+            d_chord = extend(J["chord"], ())
+            for k, (axis, side, region) in self.STRAINS.items():
+                j, region = names.index(k), getattr(sec, region)
+                if region is None:
+                    continue
+                loc, y = sec.loc[side], (sec.yu, sec.yl)[side]
+                middle = 0.5 * (loc[region] + loc[region + 1])
+                if axis == "y":  # chordwise
+                    d_chord[j] += middle
+                    slope = 1.0
+                else:
+                    left = np.clip(np.searchsorted(sec.x, middle, side="right") - 1, 0, len(sec.x) - 2)
+                    width = sec.x[left + 1] - sec.x[left]
+                    weight, slope = (middle - sec.x[left]) / width, (y[left + 1] - y[left]) / width
+                    d_chord[j] += y[left] * (1.0 - weight) + y[left + 1] * weight
+                    d_y[side][j, left] += chord[i] * (1.0 - weight)
+                    d_y[side][j, left + 1] += chord[i] * weight
+                d_loc[side][j, region : region + 2] += 0.5 * chord[i] * slope
+            for k, (axis, _, _) in self.STRAINS.items():
+                if axis == "y":
+                    d_le[names.index(k)] -= chord[i]  # offset, which is le times chord
+                    d_chord[names.index(k)] -= sec.le
+
+            total["section_offset_y"][:, i] = d_le / chord[i]
+            total["chord"][:, i] = d_chord - d_le * sec.le / chord[i]
+            for wrt, k in (("layer_thickness", "thickness"), ("fiber_orientation", "angle"), ("material", "material")):
+                total[wrt][:, i] = extend(J[k], J[k].shape[1:])
+
+            # Ends of the sectors and webs, from the queries and the coordinates of the airfoil
+            d_query = np.zeros((len(names), len(sec.queries)))
+            for d, query in zip(d_loc, sec.query):
+                np.add.at(d_query.T, query[query >= 0], d[:, query >= 0].T)
+            x = sec.points[:, 0]
+            dx_darc, dx_dx, dx_dq = pchip_jacobian(sec.arc, x, sec.queries)
+            total["queries"][:, i] = d_query * dx_dq
+            length, dlength, darc = arc_jacobian(sec.points)
+            d_points = np.tensordot(d_query @ dx_darc, darc, 1)
+            d_points[:, :, 0] += d_query @ dx_dx
+
+            # Material area
+            layers = np.array(sec.area_layers, dtype=int)
+            width = inputs["layer_end_nd"][layers, i] - inputs["layer_start_nd"][layers, i]
+            t = thickness[layers, i]
+            d_points[-1] += chord[i] * np.sum(width * t) * dlength
+            total["layer_thickness"][-1, i, layers] += chord[i] * length * width
+            total["queries"][-1, i, layers] = -chord[i] * length * t
+            total["queries"][-1, i, n_layers + layers] = chord[i] * length * t
+            total["chord"][-1, i] = sec.area / chord[i]
+
+            # Normalization of the coordinates: the nose is moved to zero and the chord divided by scale
+            stretch = np.sum(d_points * sec.points, axis=(1, 2))
+            move = np.sum(d_points[:, :, 0], axis=1)
+            nose, tail = np.argmin(x), np.argmax(x)
+            d_points[:, tail, 0] -= stretch
+            d_points[:, nose, 0] += stretch - move
+
+            for d, dy in zip(d_y, profile_jacobian(*sec.ordered.T, sec.x)):
+                np.add.at(np.moveaxis(d_points, 1, 0), sec.rows, np.moveaxis(np.tensordot(d, dy, 1), 1, 0) / sec.rescale)
+            d_points /= sec.scale
+
+            for k, id_start, id_end, height in sec.area_webs:
+                total["layer_thickness"][-1, i, k] += chord[i] * height
+                if height > 0.0:
+                    d = sec.scale * (sec.points[id_start] - sec.points[id_end]) * chord[i] * thickness[k, i] / height
+                    d_points[-1, id_start] += d
+                    d_points[-1, id_end] -= d
+            total["coord_xy_interp"][:, i] = d_points
+
+        queries = np.split(total.pop("queries"), np.cumsum([n_layers, n_layers, n_webs]), axis=2)
+        total["layer_start_nd"], total["layer_end_nd"], total["web_start_nd"] = queries[:3]
+        material = total.pop("material")
+        total["E"], total["G"], total["nu"] = np.moveaxis(material[:, :, :2], 2, 3), material[:, :, 2], material[:, :, 3]
+        total["rho"] = material[:, :, 4]
+        every = self.ELASTIC + self.INERTIA + list(self.STRAINS) + ["A"]
+        stiff = self.ELASTIC + list(self.STRAINS)
+        declared = {
+            "section_offset_y": ["y_sc", "y_tc", "y_cg"], "fiber_orientation": stiff, "E": stiff, "G": stiff, "nu": stiff,
+            "rho": self.INERTIA, "web_start_nd": every[:-1],
+        }  # fmt: skip
+        across = ("layer_thickness", "layer_start_nd", "layer_end_nd", "web_start_nd", "fiber_orientation")
+        for wrt, J in total.items():
+            if J.size == 0:
+                continue
+            for of in declared.get(wrt, every):
+                j = J[names.index(of)]
+                partials[of, wrt] = (j.T if wrt in across else j).ravel()
+
+        partials["GJ", "r"] = (GJ_twist[:, np.newaxis] * dth_dr)[self._near]
+        partials["GJ", "theta"] = (GJ_twist[:, np.newaxis] * dth_dtheta)[self._near]
+        by_mass, by_r = np.zeros(n), np.zeros((n, n))
+        if inputs["joint_mass"] > 0.0:
+            station, span = self.joint(inputs)
+            by_mass[station] = 1.0 / span
+            by_r[station, [station - 1, station + 1]] = 0.5 * inputs["joint_mass"][0] / span**2 * np.array([1.0, -1.0])
+        partials["rhoA", "joint_mass"], partials["rhoA", "r"] = by_mass, by_r[self._near]
 
 
 class TotalBladeProperties(ExplicitComponent):
@@ -879,7 +834,27 @@ class TotalBladeProperties(ExplicitComponent):
         outputs["blade_moment_of_inertia"] = blade_moment_of_inertia
         outputs["mass_all_blades"] = mass_all_blades
         outputs["I_all_blades"] = I_all_blades
-                
+
+    def setup_partials(self):
+        self.declare_partials("*", ["r", "rhoA"])
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        r, rhoA = inputs["r"], inputs["rhoA"]
+        n_blades = discrete_inputs["n_blades"]
+        values, by_r, by_rhoA = [], [], []
+        for k in range(3):  # mass, and first and second moment
+            y = rhoA * r**k
+            weight, dx = trapz_deriv(y, r)
+            values.append(np.sum(weight * y))
+            by_rhoA.append(weight * r**k)
+            by_r.append(dx + weight * rhoA * k * r ** max(k - 1, 0))
+        for wrt, (mass, first, second) in (("r", by_r), ("rhoA", by_rhoA)):
+            partials["blade_mass", wrt] = mass
+            partials["mass_all_blades", wrt] = n_blades * mass
+            partials["blade_cg_hubcs", wrt] = (first - values[1] / values[0] * mass) / values[0]
+            partials["blade_moment_of_inertia", wrt] = second
+            partials["I_all_blades", wrt] = np.outer([1.0, 0.5, 0.5, 0.0, 0.0, 0.0], n_blades * second)
+
 class generate_KI(ExplicitComponent):
 
     def initialize(self):
@@ -1025,63 +1000,28 @@ class generate_KI(ExplicitComponent):
 
     def compute(self, inputs, outputs):
 
-        # Initialize empty 6x6 K and I matrices
-        K = np.zeros((self.n_span,6,6))
-        I = np.zeros((self.n_span,6,6))
-        EA = inputs["EA"]
-        EIxx = inputs["EIxx"]
-        EIyy = inputs["EIyy"]
-        EIxy = inputs["EIxy"]
-        GJ = inputs["GJ"]
-        EA_EIxx = inputs["EA_EIxx"]
-        EA_EIyy = inputs["EA_EIyy"]
-        EIxx_GJ = inputs["EIxx_GJ"]
-        EIyy_GJ = inputs["EIyy_GJ"]
-        EA_GJ = inputs["EA_GJ"]
-        rhoA = inputs["rhoA"]
-        rhoJ = inputs["rhoJ"]
-        Tw_iner = np.deg2rad(inputs["Tw_iner"])
-        x_cg = inputs["x_cg"]
-        y_cg = inputs["y_cg"]
-        x_tc = inputs["x_tc"]
-        y_tc = inputs["y_tc"]
-        edge_iner = inputs["edge_iner"]
-        flap_iner = inputs["flap_iner"]
-        aero_twist =  np.deg2rad(inputs["theta"])
+        # Build stiffness and inertia matrices at the reference axis for all stations
+        outputs["K"] = pc2bd_K(*[inputs[k] for k in self.STIFFNESS])
+        outputs["I"] = pc2bd_I(*[np.deg2rad(inputs[k]) if k in ("Tw_iner", "theta") else inputs[k] for k in self.INERTIA])
 
-        for i in range(self.n_span):
-            # Build stiffness matrix at the reference axis
-            K[i,:,:] = pc2bd_K(
-                EA[i],
-                EIxx[i],
-                EIyy[i],
-                EIxy[i],
-                EA_EIxx[i],
-                EA_EIyy[i],
-                EIxx_GJ[i],
-                EIyy_GJ[i],
-                EA_GJ[i],
-                GJ[i],
-                rhoJ[i],
-                edge_iner[i],
-                flap_iner[i],
-                x_tc[i],
-                y_tc[i],
-                )
-            # Build inertia matrix at the reference axis
-            I[i,:,:] = pc2bd_I(
-                rhoA[i],
-                edge_iner[i],
-                flap_iner[i],
-                rhoJ[i],
-                x_cg[i],
-                y_cg[i],
-                Tw_iner[i],
-                aero_twist[i],
-                )
-        
-        outputs["K"] = K
-        outputs["I"] = I
+    # Inputs of pc2bd_K and pc2bd_I, in their order
+    STIFFNESS = ["EA", "EIxx", "EIyy", "EIxy", "EA_EIxx", "EA_EIyy", "EIxx_GJ", "EIyy_GJ", "EA_GJ", "GJ", "rhoJ",
+                 "edge_iner", "flap_iner", "x_tc", "y_tc"]  # fmt: skip
+    INERTIA = ["rhoA", "edge_iner", "flap_iner", "rhoJ", "x_cg", "y_cg", "Tw_iner", "theta"]
+
+    def setup_partials(self):
+        rows, cols = np.arange(36 * self.n_span), np.repeat(np.arange(self.n_span), 36)
+        self.declare_partials("K", self.STIFFNESS, rows=rows, cols=cols)
+        self.declare_partials("I", self.INERTIA, rows=rows, cols=cols)
+
+    def compute_partials(self, inputs, partials):
+        # A station only depends on its own inputs, so that all of them can be moved at once
+        for wrt in inputs:
+            d = self.directional_derivative(inputs, {wrt: np.ones(self.n_span)})
+            for of, names in (("K", self.STIFFNESS), ("I", self.INERTIA)):
+                if wrt in names:
+                    partials[of, wrt] = d[of].ravel()
+
 
 class assemble_KI(ExplicitComponent):
     """"
@@ -1254,6 +1194,39 @@ class assemble_KI(ExplicitComponent):
 
         outputs["K"] = K
         outputs["I"] = I
+
+    def setup_partials(self):
+        first, station = 36 * np.arange(self.n_span), np.arange(self.n_span)
+
+        def entries(places):
+            return np.concatenate([first + 6 * i + j for i, j in places]), np.tile(station, len(places))
+
+        for i in range(6):
+            for j in range(i, 6):
+                rows, cols = entries({(i, j), (j, i)})
+                self.declare_partials("K", "K{}{}".format(i + 1, j + 1), rows=rows, cols=cols, val=1.0)
+        for wrt, places, value in (
+            ("i_edge", [(3, 3)], 1.0), ("i_flap", [(4, 4)], 1.0), ("i_plr", [(5, 5)], 1.0), ("i_cp", [(3, 4), (4, 3)], -1.0),
+        ):  # fmt: skip
+            rows, cols = entries(places)
+            self.declare_partials("I", wrt, rows=rows, cols=cols, val=value)
+        rows, cols = entries([(0, 0), (1, 1), (2, 2)] + self.BY_X + self.BY_Y)
+        self.declare_partials("I", "mass", rows=rows, cols=cols, val=1.0)
+        for wrt, places in (("cm_x", self.BY_X), ("cm_y", self.BY_Y)):
+            rows, cols = entries(places)
+            self.declare_partials("I", wrt, rows=rows, cols=cols)
+
+    # Entries of the inertia matrix with mass times cm_x and cm_y, two with a positive and two with a negative sign
+    BY_X = [(1, 5), (5, 1), (2, 4), (4, 2)]
+    BY_Y = [(2, 3), (3, 2), (0, 5), (5, 0)]
+
+    def compute_partials(self, inputs, partials):
+        sign = np.repeat([1.0, -1.0], 2 * self.n_span)
+        mass, cm_x, cm_y = (np.tile(inputs[k], 4) * sign for k in ("mass", "cm_x", "cm_y"))
+        partials["I", "cm_x"] = partials["I", "cm_y"] = mass
+        partials["I", "mass"] = np.concatenate((np.ones(3 * self.n_span), cm_x, cm_y))
+
+
 class KI_to_Elastic(ExplicitComponent):
     def initialize(self):
         self.options.declare('modeling_options')
@@ -1395,100 +1368,100 @@ class KI_to_Elastic(ExplicitComponent):
         
     def compute(self, inputs, outputs):
 
-        # Initialize empty 6x6 K and I matrices
-        K_tc = np.zeros((self.n_span,6,6))
-        I_cg = np.zeros((self.n_span,6,6))
-        aero_twist =  np.deg2rad(inputs["theta"])
+        K_ref, I_ref = inputs["K"], inputs["I"]
+        transform = TransformCrossSectionMatrix()
 
+        # Transform stiffness matrix to elastic center/tension center
+        x_sc, y_sc, x_tc, y_tc = self.centers(K_ref)
+        T = transform.CrossSectionTranslationMatrix(x_tc, y_tc)
+        K_tc = np.swapaxes(T, 1, 2) @ K_ref @ T
 
-        for i in range(self.n_span):
-            # Get the stiffness matrix at the reference axis
-            K_ref = inputs["K"][i,:,:]
-            I_ref = inputs["I"][i,:,:]
+        # assign stiffness matrix to outputs
+        outputs["EA"] = K_tc[:, 2, 2]
+        outputs["EA_EIxx"] = K_tc[:, 2, 3]
+        outputs["EA_EIyy"] = K_tc[:, 2, 4]
+        outputs["EIxx"] = K_tc[:, 3, 3]
+        outputs["EIyy"] = K_tc[:, 4, 4]
+        outputs["EIxy"] = K_tc[:, 3, 4]
+        outputs["GJ"] = K_tc[:, 5, 5]
+        outputs["EA_GJ"] = K_tc[:, 2, 5]
+        outputs["EIxx_GJ"] = K_tc[:, 3, 5]
+        outputs["EIyy_GJ"] = K_tc[:, 4, 5]
+        outputs["x_tc"] = x_tc
+        outputs["y_tc"] = y_tc
+        outputs["x_sc"] = x_sc
+        outputs["y_sc"] = y_sc
 
-            # Find shear, elastic/tension center
-            # Reference SONATA anbax
-            K1 = np.array([[K_ref[n, m] for m in range(3)] for n in range(3)])
-            K3 = np.array([[K_ref[n, m+3] for m in range(3)] for n in range(3)])
-            try:
-                Y = np.linalg.solve(K1, -K3)
-                x_sc = -Y[1, 2]
-                y_sc = Y[0, 2]
+        # Transform mass matrix to inertia frame
+        x_cg = I_ref[:, 1, 5] / I_ref[:, 0, 0]
+        y_cg = -I_ref[:, 0, 5] / I_ref[:, 0, 0]
+        T = transform.CrossSectionTranslationMatrix(x_cg, y_cg)
+        I_cg = np.swapaxes(T, 1, 2) @ I_ref @ T
+        angle = self.inertia_angle(I_cg[:, 3:, 3:])
+        R = transform.CrossSectionRotationMatrix(-angle)  # negative because from ref to inertia
+        I_cg = np.swapaxes(R, 1, 2) @ I_cg @ R
 
-                x_tc = Y[2, 1]
-                y_tc = -Y[2, 0]
-            except:
-                print(f"Failed to compute shear center and tension center at section {i}.")
-                if (K_ref[3,3] == 0) and (K_ref[4,4] == 0):
-                    raise Exception("K44 and K55 cannot be zeros!")
-                else:
-                    x_sc = 0
-                    y_sc = 0
+        # assign inertia matrix to outputs
+        outputs["rhoA"] = I_cg[:, 0, 0]
+        outputs["rhoJ"] = I_cg[:, 5, 5]  # This is actually J - edge+flap
+        outputs["edge_iner"] = I_cg[:, 3, 3]
+        outputs["flap_iner"] = I_cg[:, 4, 4]
+        outputs["Tw_iner"] = np.rad2deg(np.deg2rad(inputs["theta"]) - angle)
+        outputs["x_cg"] = x_cg
+        outputs["y_cg"] = y_cg
 
-                    x_tc = 0
-                    y_tc = 0
+        # Aproximate area A
+        E_est_xx = K_tc[:, 3, 3] / I_cg[:, 3, 3]
+        E_est_yy = K_tc[:, 4, 4] / I_cg[:, 4, 4]
+        outputs["A"] = 0.5 * (K_tc[:, 2, 2] / E_est_xx + K_tc[:, 2, 2] / E_est_yy)
 
-                    print("Check if K11, K22, K33 are non-zeros and correct. Shear center and tension center valuse are set to zeros.") 
-            # Transform stiffness matrix to elastic center/tension center
-            transform = TransformCrossSectionMatrix()
-            T = transform.CrossSectionTranslationMatrix(x_tc, y_tc)
-            K_tc = T.T @ K_ref @ T
+    def centers(self, K):
+        """Shear center and elastic/tension center of all stations, following SONATA anbax"""
+        try:
+            Y = np.linalg.solve(K[:, :3, :3], -K[:, :3, 3:])
+        except np.linalg.LinAlgError:
+            Y = np.zeros((self.n_span, 3, 3))
+            for i in range(self.n_span):
+                try:
+                    Y[i] = np.linalg.solve(K[i, :3, :3], -K[i, :3, 3:])
+                except np.linalg.LinAlgError:
+                    print(f"Failed to compute shear center and tension center at section {i}.")
+                    if (K[i, 3, 3] == 0) and (K[i, 4, 4] == 0):
+                        raise Exception("K44 and K55 cannot be zeros!")
+                    print("Check if K11, K22, K33 are non-zeros and correct. Shear center and tension center valuse are set to zeros.")
+        return -Y[:, 1, 2], Y[:, 0, 2], Y[:, 2, 1], -Y[:, 2, 0]
 
-            # assign stiffness matrix to outputs
-            outputs["EA"][i] = K_tc[2,2]
-            outputs["EA_EIxx"][i] = K_tc[2,3]
-            outputs["EA_EIyy"][i] = K_tc[2,4]
-            outputs["EIxx"][i] = K_tc[3,3]
-            outputs["EIyy"][i] = K_tc[4,4]
-            outputs["EIxy"][i] = K_tc[3,4]
-            outputs["GJ"][i] = K_tc[5,5]
-            outputs["EA_GJ"][i] = K_tc[2,5]
-            outputs["EIxx_GJ"][i] = K_tc[3,5]
-            outputs["EIyy_GJ"][i] = K_tc[4,5]
-            outputs["x_tc"][i] = x_tc
-            outputs["y_tc"][i] = y_tc
-            outputs["x_sc"][i] = x_sc
-            outputs["y_sc"][i] = y_sc
+    @staticmethod
+    def inertia_angle(I3):
+        """Angle (rad) from the axes of the airfoil to the closest principal axes of inertia of all stations, with the same rules as
+        in PreComp"""
+        Ixx, Iyy, Ixy = I3[:, 0, 0], I3[:, 1, 1], 0.5 * (I3[:, 0, 1] + I3[:, 1, 0])
+        even = Ixx == Iyy
+        angle_even = np.where(np.abs(Ixy / Ixx) < 1e-6, 0.0, np.sign(Ixy) * np.pi / 4.0)
+        return np.where(even, angle_even, 0.5 * np.arctan(2.0 * Ixy / np.where(even, 1.0, Ixx - Iyy)))
 
-            # Transform mass matrix to inertia frame
-            x_cg = I_ref[1,5]/I_ref[0,0]
-            y_cg = -I_ref[0,5]/I_ref[0,0]
+    def setup_partials(self):
+        n = self.n_span
+        rows, cols = np.repeat(np.arange(n), 36), np.arange(36 * n)
+        self.declare_partials(self.STIFFNESS + ["A"], "K", rows=rows, cols=cols)
+        self.declare_partials(self.INERTIA + ["A"], "I", rows=rows, cols=cols)
+        self.declare_partials("Tw_iner", "theta", rows=np.arange(n), cols=np.arange(n), val=1.0)
 
+    STIFFNESS = ["EA", "EIxx", "EIyy", "EIxy", "EA_EIxx", "EA_EIyy", "EIxx_GJ", "EIyy_GJ", "EA_GJ", "GJ", "x_tc", "y_tc", "x_sc", "y_sc"]
+    INERTIA = ["rhoA", "rhoJ", "edge_iner", "flap_iner", "Tw_iner", "x_cg", "y_cg"]
 
-            transform = TransformCrossSectionMatrix()
-            T = transform.CrossSectionTranslationMatrix(x_cg, y_cg)
-            I_cg = T.T @ I_ref @ T
-            # find the inertia twist
-            I3 = np.array([[I_cg[n+3, m+3] for m in range(3)] for n in range(3)]) 
-            (w3, v3) = np.linalg.eig(I3)
-            if np.iscomplexobj(w3[0]):
-                w3 = np.real(w3)
-                v3 = np.real(v3)
-                
-            # This angle solve is likely working only within in [-pi/2, pi/2]
-            if np.abs(v3[0,0]) < np.abs(v3[0,1]):
-                angle = np.arccos(v3[0,0])
-            else:
-                angle = -np.arcsin(v3[0,1])
-            R = transform.CrossSectionRotationMatrix(-angle) # negative because from ref to inertia
-            I_cg = R.T @ I_cg @ R
-
-            # assign inertia matrix to outputs
-            
-            outputs["rhoA"][i] = I_cg[0,0]
-            outputs["rhoJ"][i] = I_cg[5,5] # This is actually J - edge+flap
-            outputs["edge_iner"][i] = I_cg[3,3]
-            outputs["flap_iner"][i] = I_cg[4,4]
-            outputs["Tw_iner"][i] = np.rad2deg(aero_twist[i]-angle)
-            outputs["x_cg"][i] = x_cg
-            outputs["y_cg"][i] = y_cg
-
-            # Aproximate area A
-            E_est_xx = outputs["EIxx"][i] / outputs["edge_iner"][i]
-            E_est_yy = outputs["EIyy"][i] / outputs["flap_iner"][i]
-            A_est_xx = outputs["EA"][i] / E_est_xx
-            A_est_yy = outputs["EA"][i] / E_est_yy
-            outputs["A"][i] = 0.5*(A_est_xx+A_est_yy) # Approximate the area          
+    def compute_partials(self, inputs, partials):
+        # A station only depends on its own matrices, so that all of them can be moved at once
+        for wrt, names in (("K", self.STIFFNESS), ("I", self.INERTIA)):
+            J = {of: np.zeros((self.n_span, 36)) for of in names + ["A"]}
+            for j in range(36):
+                step = np.zeros((self.n_span, 36))
+                step[:, j] = 1.0
+                d = self.directional_derivative(inputs, {wrt: step.reshape(-1, 6, 6)})
+                for of in J:
+                    J[of][:, j] = d[of]
+            for of in J:
+                partials[of, wrt] = J[of].ravel()
 
 
 class RotorElasticity(Group):
@@ -1559,7 +1532,7 @@ class RotorElasticity(Group):
                 ],
             )
 
-            self.add_subsystem("generate_KI", generate_KI(modeling_options=modeling_options), promotes=promote_list+["K", "I"])
+            self.add_subsystem("generate_KI", generate_KI(modeling_options=modeling_options), promotes=promote_list + ["theta", "K", "I"])
 
         # Compute total blade properties
         self.add_subsystem("total_blade_properties",

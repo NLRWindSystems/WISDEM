@@ -4,6 +4,7 @@ import numpy as np
 import numpy.testing as npt
 
 import wisdem.drivetrainse.generator as gen
+from wisdem.test.test_drivetrainse.test_components import check_partials
 
 
 class TestGenerators(unittest.TestCase):
@@ -140,6 +141,25 @@ class TestGenerators(unittest.TestCase):
         npt.assert_almost_equal(
             outputs["generator_efficiency"], outputs["transformer_efficiency"] * outputs["converter_efficiency"]
         )
+
+
+class TestPartials(unittest.TestCase):
+    def testPartials(self):
+        rng = np.random.default_rng(0)
+        names = {k for pair in gen.Constraints.DIFFERENCES.values() for k in pair}
+        prob = check_partials(gen.Constraints(), {k: rng.uniform(1.0, 2.0) for k in names})
+        npt.assert_equal(prob["con_TC2r"], prob["TC2r"] - prob["TC1"])
+        npt.assert_equal(prob["con_TC2s"], prob["TC2s"] - prob["TC1"])
+
+        for stator, rotor in ((0.0, 0.0), (60.0, 0.0), (60.0, 40.0)):
+            values = {"R_out": 3.0, "stator_mass": stator, "rotor_mass": rotor, "generator_mass": 100.0, "len_s": 2.0}
+            check_partials(gen.MofI(), values)
+
+        values = {"C_Cu": 2.0, "C_Fe": 0.5, "C_Fes": 4.0, "C_PM": 3.0}
+        check_partials(gen.Cost(), {**values, "Copper": 10.0, "Iron": 20.0, "mass_PM": 3.0, "Structural_mass": 40.0})
+
+        values = {"machine_rating": 5e6, "shaft_rpm": np.linspace(1.0, 10.0, 20), "eandm_efficiency": np.linspace(0.8, 0.95, 20)}
+        check_partials(gen.PowerElectronicsEff(), values)
 
 
 if __name__ == "__main__":

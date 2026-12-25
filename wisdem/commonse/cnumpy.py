@@ -150,6 +150,7 @@ def sqrt(x, *args, **kwargs):
         return _np.sqrt(x, *args, **kwargs)
     x = _np.asarray(x)
     r = x.real
+    r = _np.where((r < 0) & (r > -1e-30), 0.0, r)  # squares of the step are left of a sum of squares that is zero
     root = _np.sqrt(r)  # nan for negative numbers
     slope = _np.where(x.imag == 0, 0.0, x.imag / (2 * _np.where(r > 0, root, _np.nan)))  # no derivative at zero
     return (root + 1j * slope)[()]

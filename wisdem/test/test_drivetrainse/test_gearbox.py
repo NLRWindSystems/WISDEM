@@ -2,6 +2,7 @@ import unittest
 
 import numpy as np
 import numpy.testing as npt
+import openmdao.api as om
 
 import wisdem.drivetrainse.gearbox as gb
 
@@ -191,6 +192,45 @@ class TestGearbox(unittest.TestCase):
         npt.assert_equal(self.outputs["D_gearbox"], 4.0)
         npt.assert_equal(self.outputs["gearbox_I"][0], 0.5 * 10 * 0.25 * 4**2)
         npt.assert_almost_equal(self.outputs["gearbox_I"][1:], 10 * (0.75 * 4**2 + 3**2) / 12.0)
+
+
+def run_gearbox(density=0.0, **values):
+    prob = om.Problem(reports=False)
+    prob.model.add_subsystem("c", gb.Gearbox(direct_drive=False, gearbox_torque_density=density), promotes=["*"])
+    prob.setup(force_alloc_complex=True)
+    defaults = dict(gear_ratio=97.0, rotor_diameter=126.0, rated_torque=3946e3, machine_rating=5e3)
+    for k, v in {**defaults, **values}.items():
+        prob[k] = v
+    prob.run_model()
+    return prob
+
+
+class TestPartials(unittest.TestCase):
+    of = ["stage_ratios", "gearbox_mass", "gearbox_I", "gearbox_torque_density", "L_gearbox", "D_gearbox", "carrier_mass", "carrier_I"]
+
+    def check(self, steps, tol, **values):
+        prob = run_gearbox(**values)
+        J = prob.compute_totals(self.of, list(steps))
+        for wrt, h in steps.items():
+            x = prob[wrt][0]
+            ends = [run_gearbox(**{**values, wrt: x + s * h}) for s in (1, -1)]
+            for of in self.of:
+                fd = (ends[0][of] - ends[1][of]) / (2 * h)
+                scale = (np.abs(prob[of]).max() or 1.0) / x
+                npt.assert_allclose(J[of, wrt][:, 0] / scale, fd / scale, atol=tol, err_msg=of + " wrt " + wrt)
+
+    def testOptimizedStages(self):
+        # The step for the ratio is wide because of the tolerance of the optimizer
+        for config in ("eep", "eep_2", "eep_3", "epp"):
+            for planets in ([3, 3, 0], [4, 3, 0]):
+                self.check({"gear_ratio": 6.0}, 1e-2, gear_configuration=config, planet_numbers=planets)
+            self.check({"machine_rating": 1.0, "rotor_diameter": 0.1}, 1e-5, gear_configuration=config)
+
+    def testOther(self):
+        steps = {"rated_torque": 1e3, "machine_rating": 1.0, "rotor_diameter": 0.01, "gear_ratio": 0.01}
+        self.check(steps, 1e-6, density=200.0)
+        user = {"gearbox_mass_user": 5e4, "gearbox_radius_user": 1.5, "gearbox_length_user": 2.0}
+        self.check({**steps, "gearbox_mass_user": 1.0, "gearbox_radius_user": 1e-4, "gearbox_length_user": 1e-4}, 1e-6, **user)
 
 
 if __name__ == "__main__":

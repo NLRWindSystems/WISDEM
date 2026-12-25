@@ -58,6 +58,11 @@ class WindBase(ExplicitComponent):
 
         self.add_output("U", np.zeros(npts), units="m/s")
 
+    def setup_partials(self):
+        points = np.arange(self.options["nPoints"])
+        self.declare_partials("U", "z", rows=points, cols=points)
+        self.declare_partials("U", ["Uref", "zref", "z0"])
+
 
 class WaveBase(ExplicitComponent):
     """
@@ -117,6 +122,9 @@ class WaveBase(ExplicitComponent):
         # outputs['U0'] = 0.
         # outputs['A0'] = 0.
 
+    def setup_partials(self):
+        self.declare_partials("*", "*", dependent=False)
+
 
 # -----------------------
 #  Subclassed Components
@@ -165,7 +173,7 @@ class PowerWind(WindBase):
         z0 = np.scalar(inputs["z0"][0])
 
         # velocity
-        idx = z > z0
+        idx = np.real(z) > np.real(z0)
         outputs["U"] = np.zeros(self.options["nPoints"])
         outputs["U"][idx] = inputs["Uref"][0] * ((z[idx] - z0) / (zref - z0)) ** inputs["shearExp"][0]
 
@@ -198,6 +206,22 @@ class PowerWind(WindBase):
         # dx2_dzref = k
         # dg2_dzref = -Uref*k**shearExp*shearExp/k/(zref - z0)**2
         # dU_dzref[idx] = self.spline.eval_deriv_params(z[idx], 0.0, dx2_dzref, 0.0, 0.0, 0.0, dg2_dzref)
+
+    def setup_partials(self):
+        super().setup_partials()
+        self.declare_partials("U", "shearExp")
+
+    def compute_partials(self, inputs, partials):
+        Uref, zref, z0, a = (inputs[k][0] for k in ("Uref", "zref", "z0", "shearExp"))
+        wind = inputs["z"] > z0
+        height = np.where(wind, inputs["z"] - z0, 1.0)
+        profile = np.where(wind, (height / (zref - z0)) ** a, 0.0)
+        U = Uref * profile
+        partials["U", "Uref"] = profile
+        partials["U", "z"] = a * U / height
+        partials["U", "zref"] = -a * U / (zref - z0)
+        partials["U", "z0"] = a * U * (1.0 / (zref - z0) - 1.0 / height)
+        partials["U", "shearExp"] = U * np.log(height / (zref - z0))
 
 
 class LogWind(WindBase):
@@ -241,9 +265,27 @@ class LogWind(WindBase):
         z_roughness = np.scalar(inputs["z_roughness"][0]) / 1e3  # convert to m
 
         # find velocity
-        idx = np.where(z - z0 > z_roughness)[0]
+        idx = np.where(np.real(z - z0) > np.real(z_roughness))[0]
         outputs["U"] = np.zeros_like(z)
         outputs["U"][idx] = inputs["Uref"][0] * np.log((z[idx] - z0) / z_roughness) / np.log((zref - z0) / z_roughness)
+
+    def setup_partials(self):
+        super().setup_partials()
+        self.declare_partials("U", "z_roughness")
+
+    def compute_partials(self, inputs, partials):
+        Uref, zref, z0 = (inputs[k][0] for k in ("Uref", "zref", "z0"))
+        rough = inputs["z_roughness"][0] / 1e3
+        wind = inputs["z"] - z0 > rough
+        height = np.where(wind, inputs["z"] - z0, 1.0)
+        log_ref = np.log((zref - z0) / rough)
+        profile = np.where(wind, np.log(height / rough) / log_ref, 0.0)
+        U, u = Uref * profile, np.where(wind, Uref / log_ref, 0.0)
+        partials["U", "Uref"] = profile
+        partials["U", "z"] = u / height
+        partials["U", "zref"] = -U / log_ref / (zref - z0)
+        partials["U", "z0"] = U / log_ref / (zref - z0) - u / height
+        partials["U", "z_roughness"] = (U / log_ref - u) / rough / 1e3
 
 
 class LinearWaves(WaveBase):
@@ -296,6 +338,11 @@ class LinearWaves(WaveBase):
         self.add_output("phase_speed", val=0.0, units="m/s")
 
 
+    @staticmethod
+    def wave_number(omega, d):
+        """Wave number from the dispersion relationship, for the circular frequency omega and the water depth d."""
+        return brentq(lambda k: omega**2 - gravity * k * np.tanh(d * k), 0, 1e3 * omega**2 / gravity, disp=False)
+
     def compute(self, inputs, outputs):
         super(LinearWaves, self).compute(inputs, outputs)
 
@@ -305,7 +352,7 @@ class LinearWaves(WaveBase):
             z_floor *= -1.0
         d = inputs["z_surface"][0] - z_floor
         # Use zero entries if there is no depth and no water
-        if d == 0.0:
+        if np.real(d) == 0.0:
             return
 
         # design wave height
@@ -315,8 +362,7 @@ class LinearWaves(WaveBase):
         omega = 2.0 * np.pi / inputs["Tsig_wave"][0]
 
         # compute wave number from dispersion relationship
-        k = brentq(lambda k: omega**2 - gravity * k * np.tanh(d * k), 0, 1e3 * omega**2 / gravity, disp=False)
-        self.k = k
+        self.k = k = self.wave_number(omega, d)
         outputs["phase_speed"] = omega / k
 
         # zero at surface
@@ -342,16 +388,70 @@ class LinearWaves(WaveBase):
         outputs["p"] = inputs["rho_water"][0] * gravity * (a * np.cosh(k * (z_rel + d)) / np.cosh(k * d) - z_rel)
 
         # check heights
-        idx = np.logical_or(inputs["z"] < z_floor, inputs["z"] > inputs["z_surface"][0])
+        z = np.real(inputs["z"])
+        idx = np.logical_or(z < np.real(z_floor), z > np.real(inputs["z_surface"][0]))
         outputs["U"][idx] = 0.0
         outputs["W"][idx] = 0.0
         outputs["V"][idx] = 0.0
         outputs["A"][idx] = 0.0
         outputs["p"][idx] = 0.0
-        # J['U0', 'z'] = dU0
-        # J['U0', 'Uc'] = 1.0
-        # J['A0', 'z'] = dA0
-        # J['A0', 'Uc'] = 1.0
+
+    def setup_partials(self):
+        points = np.arange(self.options["nPoints"])
+        profiles = ["U", "W", "V", "A", "p"]
+        self.declare_partials(profiles, "z", rows=points, cols=points)
+        self.declare_partials(profiles, ["z_surface", "z_floor", "Hsig_wave", "Tsig_wave"])
+        self.declare_partials(["U", "V"], "Uc")
+        self.declare_partials("p", "rho_water")
+        self.declare_partials("phase_speed", ["z_surface", "z_floor", "Tsig_wave"])
+
+    def compute_partials(self, inputs, partials):
+        z, z_surface, z_floor = inputs["z"], inputs["z_surface"][0], inputs["z_floor"][0]
+        rho, Uc, period = inputs["rho_water"][0], inputs["Uc"][0], inputs["Tsig_wave"][0]
+        sign = -1.0 if z_floor > 0.0 else 1.0
+        z_floor *= sign
+        d = z_surface - z_floor
+        if d == 0.0:
+            for key in partials:
+                partials[key] = 0.0
+            return
+
+        a, omega = 0.5 * inputs["Hsig_wave"][0], 2.0 * np.pi / period
+        k = self.wave_number(omega, d)
+        s, kd, z_rel = k * (z - z_floor), k * d, z - z_surface
+        C, S = np.cosh(s) / np.sinh(kd), np.sinh(s) / np.sinh(kd)
+        tanh = np.tanh(kd)
+        water = np.logical_and(z >= z_floor, z <= z_surface)
+        U, W = a * omega * C + Uc, -a * omega * S
+        V = np.sqrt(U**2 + W**2)
+        V[V == 0.0] = np.inf
+
+        # Derivatives of the wave number from those of the dispersion relationship
+        sech2 = 1.0 - tanh**2
+        dk_domega = 2.0 * omega / gravity / (tanh + kd * sech2)
+        dk_dd = -(k**2) * sech2 / (tanh + kd * sech2)
+
+        def store(name, da=0.0, domega=0.0, dk=0.0, ds=0.0, dkd=0.0, dz_rel=0.0, dUc=0.0):
+            dC, dS = S * ds - C / tanh * dkd, C * ds - S / tanh * dkd
+            dwave = (da * omega + a * domega) * C + a * omega * dC
+            dU, dW = dwave + dUc, -(da * omega + a * domega) * S - a * omega * dS
+            dp = rho * gravity * (da * C * tanh + a * (S * ds - C * tanh * dkd) * tanh - dz_rel)
+            dy = {"U": dU, "W": dW, "V": (U * dU + W * dW) / V, "A": dwave * omega + a * omega * C * domega, "p": dp}
+            for of, v in dy.items():
+                if (of, name) in partials:
+                    partials[of, name] = water * v
+            if ("phase_speed", name) in partials:
+                partials["phase_speed", name] = domega / k - omega * dk / k**2
+
+        store("Hsig_wave", da=0.5)
+        domega = -omega / period
+        dk = dk_domega * domega
+        store("Tsig_wave", domega=domega, dk=dk, ds=dk * (z - z_floor), dkd=dk * d)
+        store("z_surface", dk=dk_dd, ds=dk_dd * (z - z_floor), dkd=dk_dd * d + k, dz_rel=-1.0)
+        store("z_floor", dk=-sign * dk_dd, ds=-sign * (dk_dd * (z - z_floor) + k), dkd=-sign * (dk_dd * d + k))
+        store("z", ds=k, dz_rel=1.0)
+        store("Uc", dUc=1.0)
+        partials["p", "rho_water"] = water * gravity * (a * C * tanh - z_rel)
 
 
 class MonopileSoil(ExplicitComponent):
@@ -410,18 +510,48 @@ class MonopileSoil(ExplicitComponent):
         G, nu, h, d = (np.scalar(inputs[k]) for k in ("G", "nu", "depth", "d0"))
         n = self.EXPONENT[self.options["profile"]]
 
+        k_ref = self.options["factor"] * 2.0 * G * (1.0 + nu)
+        if n > 0.0:
+            k_ref = k_ref * (np.maximum(h, 0.0) / d) ** n
+        outputs["k_lateral"] = k_ref * self.shape(n)
+
+        r = 0.5 * d
+        outputs["k_z"] = 4.0 * G * r * (1.0 + 0.6 * (1.0 - nu) * h / r) / (1.0 - nu)
+        outputs["k_phi"] = 16.0 * G * r**3 / 3.0
+
+    def shape(self, n):
+        """Stiffness at both ends of the elements relative to the one at the tip of the pile."""
         # Mean over each element of x**n, and slope of the line with the same first moment, for x = z / depth
         n_elem = self.options["n_elem"]
         x = np.linspace(1.0, 0.0, n_elem + 1)
         mean = -np.diff(x ** (n + 1.0)) / (n + 1.0) * n_elem
         first = -np.diff(x ** (n + 2.0)) / (n + 2.0) * n_elem
         half = 6.0 * n_elem * (first - 0.5 * (x[:-1] + x[1:]) * mean)
+        return np.c_[mean + half, mean - half]
 
-        k_ref = self.options["factor"] * 2.0 * G * (1.0 + nu)
-        if n > 0.0:
-            k_ref = k_ref * (np.maximum(h, 0.0) / d) ** n
-        outputs["k_lateral"] = k_ref * np.c_[mean + half, mean - half]
+    def setup_partials(self):
+        self.declare_partials("k_lateral", ["G", "nu"])
+        if self.options["profile"] != "uniform":
+            self.declare_partials("k_lateral", ["depth", "d0"])
+        self.declare_partials("k_z", "*")
+        self.declare_partials("k_phi", ["G", "d0"])
 
+    def compute_partials(self, inputs, partials):
+        G, nu, h, d = (inputs[k][0] for k in ("G", "nu", "depth", "d0"))
+        n = self.EXPONENT[self.options["profile"]]
         r = 0.5 * d
-        outputs["k_z"] = 4.0 * G * r * (1.0 + 0.6 * (1.0 - nu) * h / r) / (1.0 - nu)
-        outputs["k_phi"] = 16.0 * G * r**3 / 3.0
+
+        k = self.options["factor"] * 2.0 * self.shape(n).ravel()
+        if n > 0.0:
+            k *= (max(h, 0.0) / d) ** n
+            partials["k_lateral", "depth"] = n * k * G * (1.0 + nu) / h if h > 0.0 else 0.0
+            partials["k_lateral", "d0"] = -n * k * G * (1.0 + nu) / d
+        partials["k_lateral", "G"] = k * (1.0 + nu)
+        partials["k_lateral", "nu"] = k * G
+
+        partials["k_z", "G"] = 4.0 * r / (1.0 - nu) + 2.4 * h
+        partials["k_z", "nu"] = 4.0 * G * r / (1.0 - nu) ** 2
+        partials["k_z", "depth"] = 2.4 * G
+        partials["k_z", "d0"] = 2.0 * G / (1.0 - nu)
+        partials["k_phi", "G"] = 16.0 * r**3 / 3.0
+        partials["k_phi", "d0"] = 8.0 * G * r**2

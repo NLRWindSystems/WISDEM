@@ -142,6 +142,82 @@ class FloatingConstraints(ExplicitComponent):
         trans2cg = inputs["transition_node"][2] - cg[2]
         outputs["constr_mooring_heel"] = M_heel_restore - F_turb[0] * trans2cg - M_turb[1]
 
+    def setup_partials(self):
+        members = self.options["modeling_options"]["floating"]["members"]
+        margins = ["constr_freeboard_heel_margin", "constr_draft_heel_margin"]
+        self.declare_partials(margins, ["survival_heel", "system_center_of_mass"])
+        n_ball = 0
+        for k, name in enumerate(members["name"]):
+            # The last node of a member can change, so that all of them are declared
+            size = 3 * MEMMAX
+            self.declare_partials(margins, f"member{k}_{name}:nodes_xyz", rows=np.full(size, k), cols=np.arange(size))
+            i = np.arange(members["n_ballasts"][k])
+            if i.size > 0:
+                wrt = f"member{k}_{name}:constr_ballast_capacity"
+                self.declare_partials("constr_fixed_margin", wrt, rows=n_ball + i, cols=i, val=1.0)
+            n_ball += i.size
+
+        self.declare_partials("constr_fairlead_wave", ["Hsig_wave", "fairlead"])
+        for of, wrt in (("metacentric_height_roll", "platform_Iwaterx"), ("metacentric_height_pitch", "platform_Iwatery")):
+            self.declare_partials(of, [wrt, "platform_displacement"])
+            self.declare_partials(of, "platform_center_of_buoyancy", rows=[0], cols=[2], val=1.0)
+            self.declare_partials(of, "system_center_of_mass", rows=[0], cols=[2], val=-1.0)
+        self.declare_partials("constr_mooring_surge", "max_surge_restoring_force", val=1.0)
+        self.declare_partials(["constr_mooring_surge", "constr_mooring_heel"], "turbine_F")
+        self.declare_partials(
+            "constr_mooring_heel",
+            ["turbine_M", "fairlead", "fairlead_radius", "operational_heel_restoring_force", "system_center_of_mass", "transition_node"],
+        )
+
+    def compute_partials(self, inputs, partials):
+        cg, heel = inputs["system_center_of_mass"], inputs["survival_heel"][0]
+        names = self.options["modeling_options"]["floating"]["members"]["name"]
+        slope, dcg = np.zeros((2, len(names))), np.zeros((2, len(names), 3))
+        margins = ("constr_draft_heel_margin", "constr_freeboard_heel_margin")
+        for k, name in enumerate(names):
+            xyz = inputs[f"member{k}_{name}:nodes_xyz"]
+            last = np.where(xyz[:, 0] == NULL)[0][0] - 1
+            dxyz = np.zeros((2,) + xyz.shape)
+            if xyz[0, 2] * xyz[last, 2] <= 0:
+                nodes = (0, last) if xyz[last, 2] >= xyz[0, 2] else (last, 0)
+                for j, (i, sign) in enumerate(zip(nodes, (1.0, -1.0))):  # margin = -(sign * sin * x + (cos - 1) * z) / depth
+                    arm, depth = xyz[i] - cg, xyz[i, 2]
+                    x = np.sqrt(np.sum(arm[:2] ** 2))
+                    rise = sign * np.sin(heel) * x + (np.cos(heel) - 1.0) * arm[2]
+                    slope[j, k] = -(sign * np.cos(heel) * x - np.sin(heel) * arm[2]) / depth
+                    d = -np.r_[sign * np.sin(heel) * arm[:2] / (x if x > 0 else 1.0), np.cos(heel) - 1.0] / depth
+                    dcg[j, k] = -d
+                    dxyz[j, i] = d + np.r_[0.0, 0.0, rise / depth**2]
+            for j, of in enumerate(margins):
+                partials[of, f"member{k}_{name}:nodes_xyz"] = dxyz[j].ravel()
+        for j, of in enumerate(margins):
+            partials[of, "survival_heel"], partials[of, "system_center_of_mass"] = slope[j], dcg[j]
+
+        fairlead, sign = np.abs(inputs["fairlead"][0]), np.sign(inputs["fairlead"][0])
+        partials["constr_fairlead_wave", "Hsig_wave"] = 1.1 / fairlead
+        partials["constr_fairlead_wave", "fairlead"] = -1.1 * inputs["Hsig_wave"] / fairlead**2 * sign
+
+        V = inputs["platform_displacement"]
+        for of, wrt in (("metacentric_height_roll", "platform_Iwaterx"), ("metacentric_height_pitch", "platform_Iwatery")):
+            partials[of, wrt] = 1.0 / V
+            partials[of, "platform_displacement"] = -inputs[wrt] / V**2
+
+        # Largest loads of all load cases
+        F, M = inputs["turbine_F"], inputs["turbine_M"]
+        dF, dM = np.zeros(F.shape), np.zeros(M.shape)
+        dF[0, np.argmax(F[0])] = dM[1, np.argmax(M[1])] = -1.0
+        restore = inputs["operational_heel_restoring_force"]
+        trans2cg, radius, side = inputs["transition_node"][2] - cg[2], inputs["fairlead_radius"][0], restore[:2].sum()
+        partials["constr_mooring_surge", "turbine_F"] = dF.ravel()
+        partials["constr_mooring_heel", "turbine_F"] = trans2cg * dF.ravel()
+        partials["constr_mooring_heel", "turbine_M"] = dM.ravel()
+        partials["constr_mooring_heel", "fairlead"] = sign * side
+        partials["constr_mooring_heel", "fairlead_radius"] = restore[2]
+        arm = cg[2] + fairlead
+        partials["constr_mooring_heel", "operational_heel_restoring_force"] = np.r_[arm, arm, radius, 0.0, 1.0, 0.0]
+        partials["constr_mooring_heel", "system_center_of_mass"] = np.r_[0.0, 0.0, side + F[0].max()]
+        partials["constr_mooring_heel", "transition_node"] = np.r_[0.0, 0.0, -F[0].max()]
+
 
 class RigidModes(ExplicitComponent):
     def setup(self):
@@ -211,3 +287,56 @@ class RigidModes(ExplicitComponent):
         outputs["roll_period"] = outputs["rigid_body_periods"][3]
         outputs["pitch_period"] = outputs["rigid_body_periods"][4]
         outputs["yaw_period"] = outputs["rigid_body_periods"][5]
+
+    motions = ("surge", "sway", "heave", "roll", "pitch", "yaw")
+
+    def setup_partials(self):
+        # Rows with a dependency, in rigid_body_periods and as the single periods
+        stiff = {"rho_water": [2, 3, 4], "platform_Awater": [2], "platform_displacement": [3, 4],
+                 "metacentric_height_roll": [3], "metacentric_height_pitch": [4]}  # fmt: skip
+        self._places = {k: (np.array(v), np.zeros(len(v), dtype=int)) for k, v in stiff.items()}
+        for k, v in self._places.items():
+            self.declare_partials("hydrostatic_stiffness", k, rows=v[0], cols=v[1])
+        self._places.update(
+            platform_added_mass=(np.arange(6), np.arange(6)),
+            system_mass=(np.arange(5), np.zeros(5, dtype=int)),
+            system_center_of_mass=(np.array([3, 4]), np.array([2, 2])),
+            system_I=(np.array([3, 4, 5]), np.arange(3)),
+            mooring_stiffness=(np.arange(6), 7 * np.arange(6)),
+        )
+        for k, (rows, cols) in self._places.items():
+            self.declare_partials("rigid_body_periods", k, rows=rows, cols=cols)
+            for i, j in zip(rows, cols):
+                self.declare_partials(self.motions[i] + "_period", k, rows=[0], cols=[j])
+
+    def compute_partials(self, inputs, partials):
+        rho, V, area, m = (inputs[k][0] for k in ("rho_water", "platform_displacement", "platform_Awater", "system_mass"))
+        roll, pitch = inputs["metacentric_height_roll"][0], inputs["metacentric_height_pitch"][0]
+        z = inputs["system_center_of_mass"][2]
+        dK = {
+            "rho_water": gravity * np.array([area, V * roll, V * pitch]),
+            "platform_Awater": np.array([rho * gravity]),
+            "platform_displacement": rho * gravity * np.array([roll, pitch]),
+            "metacentric_height_roll": np.array([rho * gravity * V]),
+            "metacentric_height_pitch": np.array([rho * gravity * V]),
+        }
+        for k, v in dK.items():
+            partials["hydrostatic_stiffness", k] = v
+
+        K = rho * gravity * np.array([0.0, 0.0, area, V * roll, V * pitch, 0.0]) + np.diag(inputs["mooring_stiffness"])
+        K[3:5] += np.abs(m * gravity * z)
+        M = np.r_[m * np.ones(3), inputs["system_I"][:3]] + inputs["platform_added_mass"]
+        total = np.maximum(K, 0.0) + eps
+        dT_dM = np.pi / np.sqrt(M * total)
+        dT_dK = -np.pi * np.sqrt(M / total) / total * np.where(K > 0.0, 1.0, np.where(K == 0.0, 0.5, 0.0))
+
+        lift = gravity * np.sign(m * z)  # stiffness from the height of the mass center
+        dK["system_mass"] = np.r_[np.zeros(3), lift * z, lift * z]
+        dK["system_center_of_mass"] = lift * m * np.ones(2)
+        dK["mooring_stiffness"] = np.ones(6)
+        dM = {"platform_added_mass": np.ones(6), "system_mass": np.r_[np.ones(3), 0.0, 0.0], "system_I": np.ones(3)}
+        for k, (rows, cols) in self._places.items():
+            d = dK.get(k, 0.0) * dT_dK[rows] + dM.get(k, 0.0) * dT_dM[rows]
+            partials["rigid_body_periods", k] = d
+            for i, v in zip(rows, d):
+                partials[self.motions[i] + "_period", k] = v

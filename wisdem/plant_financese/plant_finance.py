@@ -1,5 +1,6 @@
 import openmdao.api as om
 
+import wisdem.commonse.cnumpy as np
 from wisdem.commonse.component import ExplicitComponent
 
 
@@ -187,7 +188,7 @@ class PlantFinance(ExplicitComponent):
                 "WARNING: The Opex costs of the turbine are not initialized correctly and they are currently equal to 0 USD. Check the connections to Plant_FinanceSE"
             )
 
-        if inputs["plant_aep_in"] == 0:
+        if np.real(inputs["plant_aep_in"]) == 0:  # not switched by a complex step
             if turb_aep == 0:
                 print(
                     "WARNING: AEP is not computed properly or it is not connected to PlantFinanceSE. Both turbine_aep and park_aep are currently equal to 0 Wh. Check the connections to Plant_FinanceSE"
@@ -232,6 +233,69 @@ class PlantFinance(ExplicitComponent):
         outputs["roi"] = roi
         outputs["pm"] = pm
         outputs["plcoe"] = plcoe
+
+    def setup_partials(self):
+        aep = ["plant_aep_in", "turbine_aep", "wake_loss_factor"]
+        costs = ["tcc_per_kW", "offset_tcc_per_kW", "bos_per_kW", "opex_per_kW", "fixed_charge_rate"]
+        prices = ["electricity_price", "reserve_margin_price", "capacity_credit"]
+        energy = aep + ["machine_rating"]
+        self.declare_partials("plant_aep", aep)
+        self.declare_partials("capacity_factor", energy)
+        self.declare_partials("lcoe", energy + costs)
+        self.declare_partials("lvoe", energy + prices)
+        self.declare_partials("value_factor", energy + prices + ["benchmark_price"])
+        self.declare_partials(["nvoc", "nvoe", "slcoe", "bcr", "cbr", "roi", "pm", "plcoe"], energy + costs + prices)
+        self.declare_partials("slcoe", "benchmark_price", val=1.0)
+        self.declare_partials("plcoe", "benchmark_price")
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        x = {k: inputs[k][0] for k in inputs}
+        n = discrete_inputs["turbine_number"]
+        rating, price, benchmark = x["machine_rating"], x["electricity_price"], x["benchmark_price"]
+
+        # Annual energy of the plant, and with it E per installed kW
+        if x["plant_aep_in"] == 0:
+            aep = n * x["turbine_aep"] * (1.0 - x["wake_loss_factor"])
+            d_aep = {"plant_aep_in": 0.0, "turbine_aep": n * (1.0 - x["wake_loss_factor"]), "wake_loss_factor": -n * x["turbine_aep"]}
+        else:
+            aep = x["plant_aep_in"]
+            d_aep = {"plant_aep_in": 1.0, "turbine_aep": 0.0, "wake_loss_factor": 0.0}
+        for k, v in d_aep.items():
+            partials["plant_aep", k] = v
+        E = aep / (n * rating)
+        dE = {k: v / (n * rating) for k, v in d_aep.items()}
+        dE["machine_rating"] = -E / rating
+
+        # Annual cost C and value V per installed kW
+        fcr = x["fixed_charge_rate"]
+        icc = x["tcc_per_kW"] + x["offset_tcc_per_kW"] + x["bos_per_kW"]
+        C = icc * fcr + x["opex_per_kW"]
+        V = E * price + x["reserve_margin_price"] * x["capacity_credit"]
+        dC = {"tcc_per_kW": fcr, "offset_tcc_per_kW": fcr, "bos_per_kW": fcr, "opex_per_kW": 1.0, "fixed_charge_rate": icc}
+        dV = {k: v * price for k, v in dE.items()}
+        dV.update(electricity_price=E, reserve_margin_price=x["capacity_credit"], capacity_credit=x["reserve_margin_price"])
+
+        # Derivatives of the metrics by C, V and E
+        d_metrics = {
+            "capacity_factor": (0.0, 0.0, 1.0 / 8760.0),
+            "lcoe": (1.0 / E, 0.0, -C / E**2),
+            "lvoe": (0.0, 1.0 / E, -V / E**2),
+            "value_factor": (0.0, 1.0 / (E * benchmark), -V / (E**2 * benchmark)),
+            "nvoc": (-1.0, 1.0, 0.0),
+            "nvoe": (-1.0 / E, 1.0 / E, (C - V) / E**2),
+            "slcoe": (1.0 / E, -1.0 / E, (V - C) / E**2),
+            "bcr": (-V / C**2, 1.0 / C, 0.0),
+            "cbr": (1.0 / V, -C / V**2, 0.0),
+            "roi": (-V / C**2, 1.0 / C, 0.0),
+            "pm": (-1.0 / V, C / V**2, 0.0),
+            "plcoe": (benchmark / V, -C / V**2 * benchmark, 0.0),
+        }
+        for metric, (by_C, by_V, by_E) in d_metrics.items():
+            for k in {**dE, **dC, **dV}:
+                if (metric, k) in partials:
+                    partials[metric, k] = by_C * dC.get(k, 0.0) + by_V * dV.get(k, 0.0) + by_E * dE.get(k, 0.0)
+        partials["value_factor", "benchmark_price"] = -V / E / benchmark**2
+        partials["plcoe", "benchmark_price"] = C / V
 
 
 # OpenMDAO group to execute the plant finance SE model as a standalone

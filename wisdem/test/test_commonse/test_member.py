@@ -3,10 +3,12 @@ import unittest
 import numpy as np
 import openmdao.api as om
 import numpy.testing as npt
+from openmdao.utils.assert_utils import assert_check_partials
 
 import wisdem.commonse.utilities as util
 import wisdem.commonse.cylinder_member as member
 from wisdem.commonse import gravity as g
+from wisdem.commonse.cross_sections import Tube
 
 NULL = member.NULL
 NHEIGHT = 6
@@ -133,6 +135,11 @@ class TestInputs(unittest.TestCase):
         myobj.compute(self.inputs, outputs, self.discrete_inputs, self.discrete_outputs)
 
         npt.assert_equal(outputs["s"], np.array([0.0, 0.1, 0.5, 0.75, 1.0]))
+
+        self.inputs["s_const1"] = 0.0
+        self.inputs["s_const2"] = 0.9
+        myobj.compute(self.inputs, outputs, self.discrete_inputs, self.discrete_outputs)
+        npt.assert_equal(outputs["s"], np.array([0.0, 0.25, 0.5, 0.9, 1.0]))
 
 
 class TestFullDiscretization(unittest.TestCase):
@@ -1029,6 +1036,166 @@ class TestGlobal2Member(unittest.TestCase):
         npt.assert_almost_equal(outputs["Py"], Py)
         npt.assert_almost_equal(outputs["Pz"], Pz)
         npt.assert_almost_equal(outputs["qdyn"], qdyn)
+
+
+class TestPartials(unittest.TestCase):
+    """Partials of all components against complex steps of compute, which also finds pairs that are not declared."""
+
+    def check(self, comp, tol=1e-7, **inputs):
+        prob = om.Problem(reports=False)
+        prob.model.add_subsystem("comp", comp, promotes=["*"])
+        prob.setup(force_alloc_complex=True)
+        for k, v in inputs.items():
+            prob.set_val(k, v)
+        prob.run_model()
+        assert_check_partials(prob.check_partials(out_stream=None, method="cs"), atol=tol, rtol=tol)
+        return prob
+
+    def testYAML(self):
+        rng = np.random.default_rng(1)
+        n, n_mat = 6, 3
+        opt = dict(n_height=[n], n_layers=[2], n_ballasts=[3])
+        inputs = {k + "_mat": rng.uniform(1.0, 2.0, (n_mat, 3)) for k in ("E", "G", "sigma_ult")}
+        inputs.update({k + "_mat": rng.uniform(1.0, 2.0, n_mat) for k in ("sigma_y", "wohler_exp", "wohler_A", "rho", "unit_cost")})
+        inputs.update(
+            s_in=[0.0, 0.15, 0.4, 0.6, 0.9, 1.0], joint1=[1.0, 2.0, -30.0], joint2=[4.0, -3.0, 20.0], rho_water=1025.0, outfitting_factor_in=1.1,
+            layer_thickness=rng.uniform(0.02, 0.05, (2, n)), layer_materials=["steel", "glass"], material_names=["glass", "sand", "steel"],
+            ballast_materials=["sand", "seawater", ""],
+        )  # fmt: skip
+        circular, rectangular = dict(outer_diameter_in=np.linspace(8.0, 5.0, n)), dict(
+            side_length_a_in=np.linspace(8.0, 5.0, n), side_length_b_in=np.linspace(6.0, 7.1, n)
+        )  # no square section, where the formula of the shear area changes
+        for shape, sides in (("circular", circular), ("rectangular", rectangular)):
+            for more in ({}, dict(s_const1=0.2, s_const2=0.8), dict(E_user=3.0), dict(wohler_A_mat=[0.0, 1.2, 1.7])):
+                comp = member.DiscretizationYAML(options=opt, idx=0, n_mat=n_mat, shape=shape)
+                self.check(comp, **{**inputs, **sides, **more})
+            comp = member.DiscretizationYAML(options=opt, idx=0, n_mat=n_mat, shape=shape)
+            prob = self.check(comp, **{**inputs, **sides})  # without fatigue data
+            prob.set_val("wohler_A_mat", np.zeros(n_mat))
+            prob.run_model()
+            npt.assert_array_equal(prob["wohler_A"], 0.0)
+            self.assertTrue(all(np.all(np.isfinite(v)) for v in prob.compute_totals(["wohler_A"], ["wohler_A_mat", "layer_thickness"]).values()))
+
+        # Two nodes, and a horizontal member of isotropic material
+        opt = dict(n_height=[2], n_layers=[2], n_ballasts=[0])
+        inputs.update(s_in=[0.0, 1.0], layer_thickness=0.03 * np.ones((2, 2)), joint2=[4.0, -3.0, -30.0], sigma_ult_mat=np.ones((n_mat, 3)))
+        inputs.pop("ballast_materials")
+        self.check(member.DiscretizationYAML(options=opt, idx=0, n_mat=n_mat, shape="circular"), outer_diameter_in=[5.0, 6.0], **inputs)
+
+    def testDiscretization(self):
+        rng = np.random.default_rng(2)
+        n = 4
+        inputs = {k: rng.uniform(1.0, 2.0, n - 1) for k in ("wall_thickness", "E", "G", "sigma_y", "rho", "unit_cost", "outfitting_factor")}
+        inputs.update(s=[0.0, 0.2, 0.7, 1.0], height=50.0, joint1=[1.0, 2.0, -30.0], joint2=[4.0, -3.0, 20.0])
+        for shapes in (["outer_diameter", "ca_usr_grid"], ["side_length_a", "side_length_b", "cd_usr_grid"]):
+            for n_refine in (1, 3):
+                values = {k: rng.uniform(4.0, 6.0, n) for k in shapes}
+                self.check(member.MemberDiscretization(n_height=n, n_refine=n_refine, member_shape_variables=shapes), **inputs, **values)
+
+    def testShell(self):
+        rng = np.random.default_rng(3)
+        n = 6
+        inputs = {k + "_full": rng.uniform(1.0, 2.0, n - 1) for k in ("E", "G", "sigma_y", "outfitting", "unit_cost")}
+        s = np.array([0.0, 0.2, 0.35, 0.6, 0.8, 1.0])
+        inputs.update(s_full=s, z_full=60.0 * s - 5.0, t_full=rng.uniform(0.03, 0.06, n - 1), rho_full=rng.uniform(7e3, 8e3, n - 1))
+        inputs.update(outer_diameter_full=[8.0, 8.0, 7.0, 7.5, 6.0, 5.0], labor_cost_rate=1.5, painting_cost_rate=20.0)
+        for ghosts in ({}, dict(s_ghost1=0.25, s_ghost2=0.7)):
+            for mass in (0.0, 5e5):
+                self.check(member.ShellMassCost(n_full=n), shell_mass_user=mass, **inputs, **ghosts)
+
+    def testComplex(self):
+        """Complex steps against finite differences, with bulkheads and ballast that end at nodes of the shell."""
+        n = 5
+        opt = dict(n_height=[n], n_layers=[1], n_bulkheads=[3], n_ballasts=[2], n_axial_joints=[2])
+        s = np.linspace(0.0, 1.0, n)
+        rng = np.random.default_rng(6)
+        inputs = dict(
+            joint1=[20.0, 10.0, -30.0], joint2=[25.0, 10.0, 15.0], height=50.0, s_full=s, z_full=50.0 * s, t_full=[0.05, 0.045, 0.04, 0.035],
+            E_full=2e11 * rng.uniform(0.9, 1.1, 4), G_full=8e10 * rng.uniform(0.9, 1.1, 4), sigma_y_full=3e8 * rng.uniform(0.9, 1.1, 4),
+            rho_full=7800.0 * rng.uniform(0.9, 1.1, 4), unit_cost_full=[1.0, 1.1, 1.2, 1.3], outfitting_full=[1.05, 1.06, 1.07, 1.08],
+            labor_cost_rate=1.5, painting_cost_rate=20.0, grid_axial_joints=[0.44, 0.7], bulkhead_grid=[0.25, 0.5, 0.9],
+            bulkhead_thickness=[0.05, 0.06, 0.04], ballast_grid=[[0.0, 0.25], [0.25, 0.5]], ballast_density=[2600.0, 1025.0],
+            ballast_volume=[100.0, 0.0], ballast_unit_cost=[0.1, 0.0],
+        )  # fmt: skip
+        ring = dict(web_height=0.5, web_thickness=0.02, flange_width=0.4, flange_thickness=0.03, spacing=0.13)  # no ring at a bulkhead
+        circular = {"ring_stiffener_" + k: v for k, v in ring.items()}
+        circular.update(outer_diameter_full=np.linspace(10.0, 8.0, n))
+        rectangular = dict(side_length_a_full=np.linspace(10.0, 8.0, n), side_length_b_full=np.linspace(6.0, 7.0, n))
+        for shape, sides in (("circular", circular), ("rectangular", rectangular)):
+            for ghosts in ({}, dict(s_ghost1=0.05, s_ghost2=0.95)):
+                comp = member.MemberComplex(options={**opt, "outer_shape": [shape]}, idx=0)
+                prob = self.check(comp, **inputs, **sides, **ghosts)
+                nodes = np.sum(prob["s_all"] != NULL)
+                before = {k: prob[k].copy() for k in comp._var_rel_names["output"]}
+                prob.model.run_linearize()
+                for wrt in comp._var_rel_names["input"]:
+                    if wrt in ("s_full", "bulkhead_grid", "ballast_grid", "s_ghost1", "s_ghost2", "total_mass_user"):
+                        continue  # kinks, and jumps where nodes would change places
+                    x = prob[wrt].copy()
+                    change = 1e-6 * x * rng.uniform(0.5, 1.0, x.shape)
+                    after = []
+                    for sign in (1.0, -1.0):
+                        prob[wrt] = x + sign * change
+                        prob.run_model()
+                        after.append({k: prob[k].copy() for k in before})
+                    prob[wrt] = x
+                    self.assertEqual(np.sum(after[0]["s_all"] != NULL), nodes)
+                    comp._dresiduals.set_val(0.0)
+                    comp._dinputs.set_val(0.0)
+                    comp._dinputs[wrt] = change
+                    prob.run_model()
+                    prob.model.run_linearize()
+                    comp.run_apply_linear("fwd")
+                    for of, v in before.items():
+                        difference = 0.5 * (after[0][of] - after[1][of])
+                        size = np.max(np.abs(v[v != NULL]), initial=1e-3)
+                        npt.assert_allclose(comp._dresiduals[of], difference, atol=1e-9 * size, err_msg=f"{of} {wrt}")
+
+    def testHydro(self):
+        n = 5
+        s = np.array([0.0, 0.3, 0.5, 0.8, 1.0])
+        joint1 = np.array([10.0, 5.0, -30.0])
+        for top in (15.0, -10.0):  # through the water surface and below
+            for ghosts in ({}, dict(s_ghost1=0.1, s_ghost2=0.9)):
+                joint2 = np.array([14.0, 3.0, top])
+                xyz = joint1 + np.outer(s, joint2 - joint1)
+                inputs = dict(joint1=joint1, joint2=joint2, nodes_xyz=xyz, s_full=s, z_full=40.0 * s, rho_water=1025.0, **ghosts)
+                self.check(member.MemberHydro(n_full=n), outer_diameter_full=np.linspace(8.0, 6.0, n), **inputs)
+                sides = dict(side_length_a_full=np.linspace(8.0, 6.0, n), side_length_b_full=np.linspace(5.0, 7.0, n))
+                self.check(member.RectangularMemberHydro(n_full=n), **sides, **inputs)
+        xyz = xyz + np.array([0.0, 0.0, 50.0])
+        inputs.update(joint1=xyz[0], joint2=xyz[-1], nodes_xyz=xyz)
+        self.check(member.MemberHydro(n_full=n), outer_diameter_full=np.linspace(8.0, 6.0, n), **inputs)  # above the water
+
+    def testLoads(self):
+        rng = np.random.default_rng(4)
+        n = 4
+        s_all = NULL * np.ones(member.MEMMAX)
+        s_all[:7] = [0.0, 0.1, 0.3, 0.45, 0.6, 0.9, 1.0]
+        loads = {k + "_global": rng.uniform(-1e3, 1e3, n) for k in ("Px", "Py", "Pz", "qdyn")}
+        for joint2 in ([4.0, -3.0, 20.0], [9.0, 2.0, -30.0], [-9.0, 2.1, -30.0]):  # any direction, along x, and close to -x
+            inputs = dict(joint1=[1.0, 2.0, -30.0], joint2=joint2, s_full=[0.0, 0.3, 0.7, 1.0], **loads)
+            self.check(member.Global2MemberLoads(n_full=n, memmax=True), s_all=s_all, **inputs)
+            self.check(member.Global2MemberLoads(n_full=n), **inputs)
+        for n_dlc in (1, 2):
+            self.check(member.LoadMux(n_full=n, n_dlc=n_dlc))
+
+    def testPostFrame(self):
+        rng = np.random.default_rng(5)
+        n, n_dlc = 7, 2
+        d, t = np.linspace(8.0, 5.0, n), np.linspace(0.05, 0.03, n - 1)
+        tube = Tube(0.5 * (d[:-1] + d[1:]), t)
+        inputs = dict(outer_diameter_full=d, t_full=t, z_full=np.linspace(0.0, 90.0, n) + rng.uniform(-3.0, 3.0, n), bending_height=90.0)
+        inputs.update({"section_" + k: getattr(tube, k) for k in ("Asx", "Asy", "Ixx", "Iyy", "J0")}, section_A=tube.Area)
+        inputs.update(E_full=2e11 * np.ones(n - 1), G_full=7.9e10 * np.ones(n - 1), sigma_y_full=np.linspace(3.5e8, 3.4e8, n - 1))
+        for k, size in dict(Fz=-1e7, Vx=1e6, Vy=2e5, Mxx=1e7, Myy=8e7, Mzz=5e6).items():
+            inputs["cylinder_" + k] = size * rng.uniform(0.5, 1.5, (n - 1, n_dlc))
+        inputs["qdyn"] = rng.uniform(500.0, 1500.0, (n, n_dlc))
+        for method in ("eurocode", "dnvgl"):
+            opt = dict(buckling_method=method, buckling_length=30.0, gamma_f=1.35, gamma_m=1.3, gamma_n=1.0, gamma_b=1.1)
+            for scale in (1.0, 30.0):  # the second one has no buckling strength left in the DNV method
+                values = {k: v * scale if k.startswith("cylinder_M") else v for k, v in inputs.items()}
+                self.check(member.CylinderPostFrame(modeling_options=opt, n_dlc=n_dlc, n_full=n), tol=1e-6, **values)
 
 
 class TestGroup(unittest.TestCase):

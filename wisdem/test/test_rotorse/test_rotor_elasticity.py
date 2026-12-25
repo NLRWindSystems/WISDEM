@@ -10,6 +10,7 @@ from wisdem.commonse.cross_sections import Tube
 from wisdem.rotorse.rotor_elasticity import generate_KI, KI_to_Elastic
 import wisdem.precomp.properties as prop
 import wisdem.precomp.precomp_to_beamdyn as pc2bd
+from wisdem.test.test_rotorse.test_rotor_structure import assert_partials
 
 try:
    import cPickle as pickle
@@ -384,5 +385,98 @@ class TestRE(unittest.TestCase):
                         npt.assert_almost_equal(np.abs(GJ-GJ_back)/GJ, 0.0, decimal=6)
 
         
+
+    def airfoil(self, thickness, camber, te_gap, n_xy):
+        """Coordinates from the trailing edge along the suction side to the leading edge and back"""
+        half = n_xy // 2
+        x = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, half + 1)))
+        shape = 5 * (0.2969 * np.sqrt(x) - 0.126 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1036 * x**4)
+        middle = 4 * camber * x * (1 - x)
+        y = [middle + sign * (thickness * shape + 0.5 * te_gap * x) for sign in (1, -1)]
+        return np.c_[np.r_[x, x[-2::-1]], np.r_[y[0], y[1][-2::-1]]]
+
+    def precomp(self, te_gap):
+        """RunPreComp for a small blade with skin, spar caps, cores, reinforcement and two webs, and its inputs"""
+        n, n_xy = 5, 61
+        names = ["skin", "cap_ss", "cap_ps", "te_ss", "te_ps", "core_ss", "core_ps", "web1", "web2"]
+        mats = ["triax", "uni", "uni", "uni", "uni", "foam", "foam", "biax", "biax"]
+        rotorse = dict(n_span=n, n_webs=2, n_layers=len(names), n_xy=n_xy, te_ss="te_ss", te_ps="te_ps", spar_cap_ss="cap_ss",
+                       spar_cap_ps="cap_ps", layer_name=names, layer_mat=mats)  # fmt: skip
+        options = {"WISDEM": {"RotorSE": rotorse}, "materials": {"n_mat": 4}, "General": {"verbosity": False}}
+        s = np.linspace(0, 1, n)
+        rows = lambda *values: np.array([v * np.ones(n) for v in values])
+        start = rows(0.0, 0.25, 0.65, 0.0, 0.93, 0.08, 0.76, 0.0, 0.0)
+        end = rows(1.0, 0.35, 0.75, 0.07, 1.0, 0.24, 0.92, 0.0, 0.0)
+        inputs = dict(
+            r=2.0 + 58 * s + s * (1 - s), theta=15 * (1 - s) ** 2, chord=4.0 - 3 * s, section_offset_y=1.4 - s,
+            coord_xy_interp=np.array([self.airfoil(0.4 - 0.2 * v, 0.02 + 0.01 * v, te_gap, n_xy) for v in s]),
+            web_start_nd=rows(0.26, 0.34), web_end_nd=rows(0.74, 0.66), layer_start_nd=start, layer_end_nd=end,
+            layer_thickness=np.outer([0.004, 0.05, 0.045, 0.01, 0.012, 0.03, 0.025, 0.006, 0.005], 1.2 - 0.7 * s),
+            fiber_orientation=np.outer([5.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 20.0, 0.0], np.ones(n)),
+            E=np.array([[2.9e10, 1.4e10, 1.4e10], [4.5e10, 1.6e10, 1.6e10], [1.2e8, 1.1e8, 1.2e8], [1.1e10, 1.2e10, 1.1e10]]),
+            G=np.array([[9.4e9] * 3, [3.3e9] * 3, [4.9e7] * 3, [1.3e10] * 3]),
+            nu=np.array([[0.5] * 3, [0.26] * 3, [0.18] * 3, [0.5] * 3]), rho=np.array([1940.0, 1940.0, 130.0, 1940.0]),
+            joint_position=0.5, joint_mass=1000.0,
+        )  # fmt: skip
+        discrete = dict(build_layer=np.array([0, 1, 1, 1, 1, 1, 1, -1, -2]), mat_name=["triax", "uni", "foam", "biax"])
+        return rel.RunPreComp(modeling_options=options, opt_options={}), inputs, discrete
+
+    def test_partials_precomp(self):
+        for te_gap in (0.0, 0.01):  # sharp trailing edge, and flatback with a web there
+            with self.subTest(te_gap=te_gap):
+                comp, inputs, discrete = self.precomp(te_gap)
+                prob = assert_partials(comp, inputs, discrete)
+
+                # and with finite differences of real numbers, for chord and thickness together with the airfoils
+                change = {k: 0.1 * inputs[k] for k in ("chord", "layer_thickness")}
+                change["coord_xy_interp"] = inputs["coord_xy_interp"] * [0.0, 0.1]
+                d = comp.directional_derivative({k: comp._inputs[k].copy() for k in comp._inputs}, change)
+                results = []
+                for h in (1e-4, -1e-4):
+                    for k, v in change.items():
+                        prob["c." + k] = inputs[k] + h * v
+                    prob.run_model()
+                    results.append({k: comp._outputs[k].copy() for k in d})
+                for k in ("EA", "EIxx", "EIyy", "GJ", "rhoA", "A", "xu_spar", "yl_te"):
+                    fd = (results[0][k] - results[1][k]) / 2e-4
+                    npt.assert_allclose(d[k], fd, rtol=1e-4, atol=1e-6 * np.abs(results[0][k]).max())
+
+    def test_partials_matrices(self):
+        n = 5
+        options = {"WISDEM": {"RotorSE": {"n_span": n}}}
+        comp, inputs, discrete = self.precomp(0.01)
+        prob = assert_partials(comp, inputs, discrete)
+        values = {k: prob["c." + k] for k in rel.generate_KI.STIFFNESS + rel.generate_KI.INERTIA}
+        prob = assert_partials(generate_KI(modeling_options=options), values)
+        matrices = dict(K=prob["c.K"], I=prob["c.I"], theta=values["theta"])
+
+        # Back to the inertia of the section, whatever the orientation of the principal axes
+        back = om.Problem(reports=False)
+        back.model.add_subsystem("c", KI_to_Elastic(modeling_options=options))
+        back.setup()
+        for angle in (-40.0, -5.0, 0.0, 5.0, 40.0):
+            prob["c.Tw_iner"] = values["theta"] + angle
+            prob.run_model()
+            back["c.K"], back["c.I"], back["c.theta"] = prob["c.K"], prob["c.I"], values["theta"]
+            back.run_model()
+            for k in ("rhoA", "edge_iner", "flap_iner", "x_cg", "y_cg"):
+                npt.assert_allclose(back["c." + k], values[k], rtol=1e-6, atol=1e-9 * np.abs(values[k]).max(), err_msg=k)
+            npt.assert_allclose(back["c.Tw_iner"], values["theta"] + angle, atol=1e-6)
+
+        rng = np.random.default_rng(0)
+        noise = lambda: rng.uniform(-1, 1, (n, 6, 6))
+        matrices["K"] = matrices["K"] + 1e-2 * np.abs(matrices["K"]).max() * noise()
+        matrices["I"] = matrices["I"] + 1e-2 * np.abs(matrices["I"]).max() * noise()
+        assert_partials(KI_to_Elastic(modeling_options=options), matrices)
+
+        comp = rel.assemble_KI(modeling_options=options)
+        names = ["K%d%d" % (i, j) for i in range(1, 7) for j in range(i, 7)]
+        names += ["mass", "cm_x", "cm_y", "i_edge", "i_flap", "i_plr", "i_cp"]
+        assert_partials(comp, {k: rng.uniform(1, 2, n) for k in names})
+
+        comp = rel.TotalBladeProperties(modeling_options=options, opt_options={})
+        assert_partials(comp, dict(r=inputs["r"], rhoA=values["rhoA"]))
+
+
 if __name__ == "__main__":
     unittest.main()

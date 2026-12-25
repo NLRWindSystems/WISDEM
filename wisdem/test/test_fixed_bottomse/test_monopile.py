@@ -10,7 +10,105 @@ from wisdem.commonse import gravity as g
 
 npts = 100
 myones = np.ones((npts,))
-RIGID = mon.RIGID
+
+
+def run_component(comp, inputs):
+    p = om.Problem(reports=False)
+    p.model.add_subsystem("comp", comp)
+    p.setup(force_alloc_complex=True)
+    for k, v in inputs.items():
+        p.set_val("comp." + k, v)
+    p.run_model()
+    return p
+
+
+def check_partials(comp):
+    """Compare compute_partials with the complex step of compute, for a random change of each input, at the current point."""
+    comp.run_linearize()
+    rng = np.random.default_rng(0)
+    x = {k: comp._inputs[k].copy() for k in comp._inputs}
+    for k, v in x.items():
+        dx = rng.uniform(-1, 1, v.shape) * np.maximum(np.abs(v), 1e-3)
+        ref = comp.directional_derivative(x, {k: dx})
+        comp._dinputs.set_val(0.0)
+        comp._dresiduals.set_val(0.0)
+        comp._dinputs[k] = dx
+        comp.run_apply_linear("fwd")
+        for of, r in ref.items():
+            if r.size:
+                tol = 1e-6 * np.max(np.abs(r)) + 1e-11 * np.max(np.abs(comp._outputs[of])) + 1e-20  # the second for rounding errors
+                npt.assert_allclose(comp._dresiduals[of], r, atol=tol, rtol=0, err_msg=of + " " + k)
+
+
+def frame_inputs(n_full, n_full_tow, nLC, n_refine, soil):
+    """A monopile of 60 m, with 20 m below the sea floor, and a tower of 80 m if n_full_tow is not zero."""
+    rng = np.random.default_rng(1)
+    x = {"suctionpile_depth": 20.0}
+    z = np.r_[np.linspace(-50.0, -30.0, n_refine + 1), np.linspace(-30.0, 10.0, n_full - n_refine)[1:]]
+    parts = [("nodes_xyz", "section_", "", z)]
+    if n_full_tow > 0:
+        parts.append(("tower_xyz", "tower_", "tower_", np.linspace(10.0, 90.0, n_full_tow)))
+    for xyz, section, load, z in parts:
+        n = len(z)
+        x[xyz] = np.c_[np.zeros((n, 2)), z]
+        d, t = np.linspace(8.0, 7.0, n - 1), 0.07 * rng.uniform(0.9, 1.1, n - 1)
+        inertia = np.pi / 8 * d**3 * t
+        values = dict(A=np.pi * d * t, Asx=np.pi * d * t / 2, Asy=np.pi * d * t / 2, Ixx=inertia, Iyy=inertia, J0=2 * inertia)
+        values.update(E=2e11, G=8e10, rho=7850.0)
+        x.update({section + k: v for k, v in values.items()})
+        for k, size in (("Px", -1e2), ("Py", 5e2), ("Pz", -5e3)):
+            x[load + k] = size * rng.uniform(0.5, 1.0, (n, nLC))
+        pre = "" if section == "section_" else "tower_"
+        x.update({pre + k: rng.uniform(1.0, 2.0, n - i) for i, k in enumerate(("outer_diameter_full", "t_full"))})
+        x[pre + "sigma_y_full"], x[pre + "qdyn"] = 3e8 * rng.uniform(1.0, 2.0, n - 1), rng.uniform(1.0, 2.0, (n, nLC))
+        x[pre + "bending_height"] = 40.0
+    top = "rna_" if n_full_tow > 0 else "turbine_"
+    x.update({top + "mass": 5e5, top + "cg": [-4.0, 0.2, 3.0], top + "I": [2e8, 1.5e8, 1.2e8, 1e5, 1e6, 1e4]})
+    x[top + "F"] = np.array([[1.5e6], [1e5], [-5e6]]) * rng.uniform(0.7, 1.0, (3, nLC))
+    x[top + "M"] = np.array([[1e7], [2e7], [3e6]]) * rng.uniform(0.7, 1.0, (3, nLC))
+    x.update(transition_piece_mass=1e5, transition_piece_I=[1e6, 1e6, 2e6, 0.0, 0.0, 0.0])
+    x.update(gravity_foundation_mass=1e5, gravity_foundation_I=[1e6, 1e6, 2e6, 0.0, 0.0, 0.0])
+    if soil:
+        x.update(k_soil_lateral=np.linspace(4e8, 1e8, 2 * n_refine).reshape(n_refine, 2), k_soil_z=5e9, k_soil_phi=1e11)
+    return x
+
+
+class TestPartials(unittest.TestCase):
+    def testMass(self):
+        x = dict(monopile_height=60.0, tower_foundation_height=10.0, monopile_foundation_height=-50.0, tower_base_diameter=7.0)
+        comp = mon.PreDiscretization()
+        run_component(comp, {**x, "monopile_top_diameter": 8.0, "water_depth": 30.0})
+        check_partials(comp)
+        x = dict(cylinder_mass=1e6, cylinder_cost=1e6, cylinder_z_cg=-20.0, cylinder_I_base=1e9 * np.arange(1, 7))
+        x.update(transition_piece_mass=1e5, transition_piece_cost=1e5, gravity_foundation_mass=2e5, tower_mass=5e5, tower_cost=1e6)
+        comp = mon.MonopileMass(npts=5)
+        run_component(comp, {**x, "z_full": np.linspace(-50, 10, 5), "outer_diameter_full": np.linspace(9, 7, 5)})
+        check_partials(comp)
+
+    def testFrame(self):
+        """With all kinds of supports, with and without the tower, and with two load cases."""
+        opt = dict(n_refine=3, n_full=7, nLC=2, frame3dd_opt=dict(shear=True, geom=True))
+        for n_tow in (0, 7):
+            for soil, gravity in ((True, False), (False, False), (False, True)):
+                with self.subTest(n_tow=n_tow, soil=soil, gravity=gravity):
+                    comp = mon.MonopileFrame(n_full_tow=n_tow, soil_springs=soil, gravity_foundation=gravity, **opt)
+                    run_component(comp, frame_inputs(7, n_tow, 2, 3, soil))
+                    check_partials(comp)
+
+    def testTowerLoads(self):
+        """The base of the structure carries the loads along the monopile and along the tower, each on its own nodes."""
+        x = frame_inputs(7, 7, 1, 3, False)
+        x["tower_Pz"] = -np.linspace(10.0, 90.0, 7)[:, np.newaxis] ** 2  # local z-axes point against the global x-axis
+        comp = mon.MonopileFrame(n_full=7, n_full_tow=7, nLC=1, frame3dd_opt=dict(shear=True, geom=False), gravity_foundation=True)
+        run_component(comp, x)
+        integral = lambda load, xyz: np.sum(0.5 * (x[load][1:, 0] + x[load][:-1, 0]) * np.diff(x[xyz][:, 2]))
+        total = x["rna_F"][0, 0] - integral("Pz", "nodes_xyz") - integral("tower_Pz", "tower_xyz")
+        npt.assert_allclose(-comp.frame.static(0).reactions[0, 0], total, rtol=1e-9)
+
+    def testPileSection(self):
+        x = {**frame_inputs(7, 0, 1, 3, False), "suctionpile_depth": 35.0}
+        with self.assertRaisesRegex(ValueError, "pile below the sea floor needs one section with 4 nodes"):
+            run_component(mon.MonopileFrame(n_full=7, n_full_tow=0, nLC=1, frame3dd_opt=dict(shear=True, geom=True)), x)
 
 
 class TestPreDiscretization(unittest.TestCase):
@@ -125,13 +223,32 @@ class TestMonopileSE(unittest.TestCase):
         self.modeling_options["WISDEM"]["FixedBottomSE"]["frame3dd"] = {}
         self.modeling_options["WISDEM"]["FixedBottomSE"]["frame3dd"]["shear"] = True
         self.modeling_options["WISDEM"]["FixedBottomSE"]["frame3dd"]["geom"] = True
-        self.modeling_options["WISDEM"]["FixedBottomSE"]["frame3dd"]["modal_method"] = 1
         self.modeling_options["WISDEM"]["FixedBottomSE"]["frame3dd"]["tol"] = 1e-9
 
         self.modeling_options["flags"] = {}
         self.modeling_options["flags"]["tower"] = False
         self.modeling_options["WISDEM"]["TowerSE"] = {}
         self.modeling_options["WISDEM"]["TowerSE"]["n_height"] = 0
+
+    def checkMassesAndLoads(self, prob, m_grav):
+        """Turbine and transition piece at the top node, gravity foundation at the bottom, and only the turbine without weight."""
+        frame = prob.model.perf.monopile.frame
+        self.assertEqual(frame.n_nodes, 7)
+        cg = 10.0 * np.ones(3)
+        I_turb = 20.0 * np.ones(6)  # is too small to be about the node, and so is taken about the mass centre
+        shell = np.r_[0.5, 0.5, 1.0, np.zeros(3)]
+        npt.assert_allclose(
+            frame.get("point_mass"),
+            [np.r_[1e5, cg, I_turb], np.r_[1e2, np.zeros(3), 1e2 * 25 * shell], np.r_[m_grav, np.zeros(3), m_grav * 25 * 0.5 * shell]],
+        )
+        force = frame.get("case0.node_force")
+        npt.assert_equal(force[:-1], 0.0)
+        weight = np.array([0.0, 0.0, 1e5 * g])  # is part of the loads, and must not count twice
+        npt.assert_allclose(force[-1], np.r_[np.array([2e3, 3e3, 4e3]) + weight, np.array([2e4, 3e4, 4e4]) + np.cross(cg, weight)])
+        npt.assert_equal(frame.get("case0.gravity"), [0.0, 0.0, -g])
+        # The reactions carry the weight of the pile, the transition piece and the gravity foundation, but not the turbine
+        total = frame.mass - 1e5
+        npt.assert_allclose(total, prob["monopile_mass"][0], rtol=1e-9)
 
     def testProblemFixedPile(self):
         self.modeling_options["WISDEM"]["FixedBottomSE"]["n_height"] = 3
@@ -199,35 +316,15 @@ class TestMonopileSE(unittest.TestCase):
 
         # Springs along the pile sideways, and at its tip vertically and against twist
         frame = prob.model.perf.monopile.frame
-        npt.assert_equal(frame.rnode, [1])
-        for k in (frame.rKx, frame.rKy, frame.rKtx, frame.rKty):
-            npt.assert_equal(k, [0.0])
-        npt.assert_allclose(frame.rKz, 4 * 1e7 * 5.0 / 0.5 * (1 + 0.6 * 0.5 * 15.0 / 5.0))
-        npt.assert_allclose(frame.rKtz, 16 * 1e7 * 5.0**3 / 3)
-        expect = np.zeros((6, 2, 3))
+        self.assertFalse(np.any(frame.fixed))
+        K = np.zeros((6, 6))
+        K[2, 2] = 4 * 1e7 * 5.0 / 0.5 * (1 + 0.6 * 0.5 * 15.0 / 5.0)
+        K[5, 5] = 16 * 1e7 * 5.0**3 / 3
+        npt.assert_allclose(frame.get("node_matrix"), [np.r_[np.zeros(3), K.ravel(), np.zeros(36)]])  # no offset and no mass
+        expect = np.zeros((6, 2, 6))
         expect[:3, :, :2] = 2.0 * 2 * 1e7 * 1.5  # factor times Young's modulus
-        npt.assert_allclose(frame.foundation, expect)
-
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMnode, np.array([7, 7, 1], dtype=np.int_))
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMmass, np.array([1e5, 1e2, 0]))
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMrhox, np.r_[10.0, 0, 0])
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMrhoy, np.r_[10.0, 0, 0])
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMrhoz, np.r_[10.0, 0, 0])
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIxx, np.array([20, 1e2 * 25 * 0.5, 0.0]))
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIyy, np.array([20, 1e2 * 25 * 0.5, 0.0]))
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIzz, np.array([20, 1e2 * 25, 0.0]))
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIxy, np.r_[20.0, 0, 0])
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIxz, np.r_[20.0, 0, 0])
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIyz, np.r_[20.0, 0, 0])
-        self.assertEqual(prob.model.perf.monopile.frame.addGravityLoadForExtraNodeMass, [False, True, True])
-
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].NF, np.array([7], dtype=np.int_))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Fx, np.array([2e3]))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Fy, np.array([3e3]))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Fz, np.array([4e3]))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Mxx, np.array([2e4]))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Myy, np.array([3e4]))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Mzz, np.array([4e4]))
+        npt.assert_allclose(frame.get("foundation"), expect)
+        self.checkMassesAndLoads(prob, 0.0)
 
         # npt.assert_almost_equal(prob["monopile.mudline_F"], [4.61183362e04, 1.59353875e03, -2.94077236e07], 0)
         # npt.assert_almost_equal(prob["monopile.mudline_M"], [-248566.38259147, -3286049.81237828, 40000.0], 0)
@@ -293,34 +390,10 @@ class TestMonopileSE(unittest.TestCase):
         npt.assert_equal(prob["z_param"], np.array([-45.0, -30.0, 0.0]))
         npt.assert_almost_equal(prob["monopile_mass"], mass_dens * 45.0 + 1e2 + 1e4)
 
-        npt.assert_equal(prob.model.perf.monopile.frame.rnode, np.array([1], dtype=np.int_))
-        npt.assert_equal(prob.model.perf.monopile.frame.rKx, np.array([RIGID]))
-        npt.assert_equal(prob.model.perf.monopile.frame.rKy, np.array([RIGID]))
-        npt.assert_equal(prob.model.perf.monopile.frame.rKz, np.array([RIGID]))
-        npt.assert_equal(prob.model.perf.monopile.frame.rKtx, np.array([RIGID]))
-        npt.assert_equal(prob.model.perf.monopile.frame.rKty, np.array([RIGID]))
-        npt.assert_equal(prob.model.perf.monopile.frame.rKtz, np.array([RIGID]))
-
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMnode, np.array([7, 7, 1], dtype=np.int_))
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMmass, np.array([1e5, 1e2, 1e4]))
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMrhox, np.r_[10.0, 0, 0])
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMrhoy, np.r_[10.0, 0, 0])
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMrhoz, np.r_[10.0, 0, 0])
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIxx, np.array([20, 1e2 * 25 * 0.5, 1e4 * 25 * 0.25]))
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIyy, np.array([20, 1e2 * 25 * 0.5, 1e4 * 25 * 0.25]))
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIzz, np.array([20, 1e2 * 25, 1e4 * 25 * 0.5]))
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIxy, np.r_[20.0, 0, 0])
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIxz, np.r_[20.0, 0, 0])
-        npt.assert_equal(prob.model.perf.monopile.frame.ENMIyz, np.r_[20.0, 0, 0])
-        self.assertEqual(prob.model.perf.monopile.frame.addGravityLoadForExtraNodeMass, [False, True, True])
-
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].NF, np.array([7], dtype=np.int_))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Fx, np.array([2e3]))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Fy, np.array([3e3]))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Fz, np.array([4e3]))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Mxx, np.array([2e4]))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Myy, np.array([3e4]))
-        npt.assert_equal(prob.model.perf.monopile.frame.loadCases[0].Mzz, np.array([4e4]))
+        fixed = prob.model.perf.monopile.frame.fixed
+        npt.assert_equal(np.flatnonzero(fixed.any(axis=1)), [0])
+        self.assertTrue(np.all(fixed[0]))
+        self.checkMassesAndLoads(prob, 1e4)
 
         # npt.assert_almost_equal(prob["monopile.mudline_F"], [3.74393291e04, 1.84264671e03, -3.39826364e07], 0)
         # npt.assert_almost_equal(prob["monopile.mudline_M"], [-294477.83027742, -2732413.3684215, 40000.0], 0)
@@ -688,6 +761,7 @@ class TestMonopileSE(unittest.TestCase):
 
 def suite():
     suite = [
+        unittest.TestLoader().loadTestsFromTestCase(TestPartials),
         unittest.TestLoader().loadTestsFromTestCase(TestPreDiscretization),
         unittest.TestLoader().loadTestsFromTestCase(TestMass),
         unittest.TestLoader().loadTestsFromTestCase(TestMonopileSE),

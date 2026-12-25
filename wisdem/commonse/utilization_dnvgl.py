@@ -67,6 +67,7 @@ class CylinderBuckling:
         self.sigma_y = sigma_y
         self.gamma = gamma
         self.mod_length = mod_length
+        self.length = self._l.sum() - mod_length  # of the whole member, for column buckling
 
         self.A = kwargs.get("A", np.zeros(len(self.t)))
         self.I = kwargs.get("I", np.zeros(len(self.t)))
@@ -304,14 +305,17 @@ class CylinderBuckling:
         """
 
         # Axial stress contributions
-        sigma_a = Fz / (2 * np.pi * self.r * self.te)
-        sigma_m = M * self.r / self.Ic
+        sigma_a, sigma_m = self.axial_stresses(Fz, M)
 
         shell_utilization = self.utilization_shell(sigma_a, sigma_m, sigma_h, sigma_t)
         fak = self.get_fak(sigma_a, sigma_m, sigma_h, sigma_t)
         global_utilization = self.utilization_global(sigma_a, sigma_m, fak)
 
         return {"Shell": shell_utilization, "Global": global_utilization}
+
+    def axial_stresses(self, Fz, M):
+        """Stresses from the axial force and from bending"""
+        return Fz / (2 * np.pi * self.r * self.te), M * self.r / self.Ic
 
     def utilization_shell(self, _axial, _bending, _hoop, _shear):
         # Set Positive Stresses Equal to 0. See 3.2.4 - 3.2.6
@@ -340,13 +344,16 @@ class CylinderBuckling:
         return shell_util
 
     def get_fak(self, axial, bending, hoop, shear):
-        # Find the maximum axial stress where shell buckling occurs (according the DNV standard) given the current bending, hoop, shear
-
         # Using mean here instead of min for more stable performance in an optimization
-        hoop_m    = np.mean(hoop)
-        bending_m = np.mean(bending)
-        shear_m   = np.mean(shear)
-        
+        return self.mean_limit(self.axial_limit(np.mean(bending), np.mean(hoop), np.mean(shear)))
+
+    def mean_limit(self, fak):
+        # Using mean instead of min here for more stable performance in optimization
+        return np.maximum(np.abs(fak).mean(), 0.01 * np.mean(self.sigma_y))
+
+    def axial_limit(self, bending_m, hoop_m, shear_m):
+        """Axial stress where shell buckling occurs in each section (according the DNV standard) given the bending, hoop, shear"""
+
         # DNV's analytical solution for simple cases is our starting point
         a = 1 + (self.sigma_y / self.fea)**2
         b = hoop_m * (2 * self.sigma_y**2 / self.fea / self.feh - 1.0)
@@ -357,10 +364,7 @@ class CylinderBuckling:
         fak = newton(margin, -axial_max0)
 
         # The other stresses alone may be too large already, and then nothing is left for the axial stress
-        fak = np.where(np.real(margin(np.zeros(axial_max0.shape))) >= 0.0, 0.0, fak)
-
-        # Using mean instead of min here for more stable performance in optimization
-        return np.maximum(np.abs(fak).mean(), 0.01 * np.mean(self.sigma_y))
+        return np.where(np.real(margin(np.zeros(axial_max0.shape))) >= 0.0, 0.0, fak)
 
     def _fak_wrapper(self, axial, *data):
         bending, hoop, shear = data
@@ -377,7 +381,7 @@ class CylinderBuckling:
 
         # Euler buckling strength
         k = 2.0  # Fixed-free
-        L = self._l.sum() - self.mod_length
+        L = self.length
 
         fE = (np.pi**2 * self.E * self.Ic) / ((k * L) ** 2 * self.Ac)
 

@@ -6,6 +6,27 @@ import openmdao.api as om
 import wisdem.drivetrainse.hub as hub
 
 
+def check_partials(test, comp, noise=1e-12):
+    """Compare all partial derivatives, also those that are not declared, with complex steps of compute along random directions.
+
+    noise is the error, relative to the size of the output, that is allowed where a derivative is nearly zero.
+    """
+    rng = np.random.default_rng(0)
+    comp.run_linearize()
+    inputs = {k: comp._inputs[k].copy() for k in comp._inputs}
+    for wrt, x in inputs.items():
+        direction = rng.uniform(-1, 1, x.shape) * np.maximum(np.abs(x), 1e-3 * np.max(np.abs(x)) + 1e-9)
+        expected = comp.directional_derivative(inputs, {wrt: direction})
+        for vector in (comp._dinputs, comp._doutputs, comp._dresiduals):
+            vector.set_val(0.0)
+        comp._dinputs[wrt] = direction
+        comp.run_apply_linear("fwd")
+        for of, d in expected.items():
+            limit = 1e-6 * np.max(np.abs(d)) + noise * np.max(np.abs(comp._outputs[of])) + 1e-14
+            error = np.max(np.abs(comp._dresiduals[of] - d))
+            test.assertLessEqual(error, limit, "{}: {} with respect to {}".format(type(comp).__name__, of, wrt))
+
+
 class TestHub(unittest.TestCase):
     def testMaxTorque(self):
         torq = hub.FindMaxTorque()
@@ -192,6 +213,58 @@ class TestHub(unittest.TestCase):
         self.assertAlmostEqual(hub_prob["adder.hub_system_cost"][0], 245930.62509112115)  # 247647.63291378756)
         self.assertAlmostEqual(hub_prob["adder.hub_system_cm"][0], 2.872109568415645)  # 2.8729866151188928)
         self.assertAlmostEqual(hub_prob["adder.hub_system_I"][0], 587071.4472964063)  # 589792.50695335)
+
+    def testAdderOverrides(self):
+        inputs = {
+            "pitch_mass": 1e3, "hub_mass": 3e3, "spinner_mass": 1e3, "pitch_cost": 0.0, "hub_cost": 5.0, "spinner_cost": 6.0,
+            "hub_cm": 2.0, "spinner_cm": 3.0, "hub_system_mass_user": 1e4, "hub_system_cm_user": 0.0,
+        }  # fmt: skip
+        inputs = {k: np.array([v]) for k, v in inputs.items()}
+        for k in ("pitch_I", "hub_I", "spinner_I", "hub_system_I_user"):
+            inputs[k] = np.zeros(6)
+        adder, outputs = hub.Hub_Adder(), {}
+
+        # The mass is scaled, which does not move its centre
+        adder.compute(inputs, outputs)
+        self.assertAlmostEqual(outputs["hub_system_mass"], 1e4)
+        self.assertAlmostEqual(outputs["hub_system_cm"], 2.2)
+        np.testing.assert_almost_equal(outputs["hub_system_I"], 2 * (4e3 * 0.2**2 + 1e3 * 0.8**2) * np.r_[0, 1, 1, 0, 0, 0])
+
+        inputs["hub_system_cm_user"] = np.array([2.5])
+        adder.compute(inputs, outputs)
+        self.assertAlmostEqual(outputs["hub_system_cm"], 2.5)
+        np.testing.assert_almost_equal(outputs["hub_system_I"], 2 * 5e3 * 0.5**2 * np.r_[0, 1, 1, 0, 0, 0])
+
+        inputs["hub_system_I_user"] = np.arange(1.0, 7.0)
+        adder.compute(inputs, outputs)
+        np.testing.assert_almost_equal(outputs["hub_system_I"], np.arange(1.0, 7.0))
+
+    def testPartials(self):
+        values = {
+            "blades_I": 1e6 * np.arange(1.0, 7.0), "rated_rpm": 10.0, "stop_time": 5.0, "flange_t2shell_t": 4.0,
+            "flange_OD2hub_D": 0.5, "flange_ID2flange_OD": 0.8, "hub_in2out_circ": 1.2, "hub_stress_concentration": 2.5,
+            "clearance_hub_spinner": 0.5, "spin_hole_incr": 1.2, "blade_root_diameter": 4.5, "hub_diameter": 6.2,
+            "spinner_gust_ws": 70.0, "composite_Xt": 60.0e6, "composite_rho": 1600.0, "Xy": 225.0e6, "metal_rho": 7850.0,
+            "composite_cost": 7.0, "metal_cost": 3.0, "max_torque": 1.9e8, "rho": 7200.0, "blade_mass": 17000.0,
+            "pitch_system_scaling_factor": 0.54, "BRFM": -1.0e8, "pitch_mass": 6e3, "hub_mass": 8e4, "spinner_mass": 1.4e3,
+            "pitch_cost": 10.0, "hub_cost": 2e5, "spinner_cost": 7e3, "hub_cm": 2.9, "spinner_cm": 3.1,
+            "pitch_I": 1e4 * np.arange(1.0, 7.0), "hub_I": 2e4 * np.arange(1.0, 7.0), "spinner_I": 3e3 * np.arange(1.0, 7.0),
+            "n_blades": 3, "n_front_brackets": 3, "n_rear_brackets": 3,
+        }  # fmt: skip
+        users = {
+            "hub_shell_mass_user": 1e4, "spinner_mass_user": 1e3, "pitch_system_mass_user": 5e3, "hub_system_mass_user": 1e5,
+            "hub_system_cm_user": 2.5, "hub_system_I_user": 1e5 * np.arange(1.0, 7.0),
+        }  # fmt: skip
+        for given in [()] + [(k,) for k in users] + [("hub_system_mass_user", "hub_system_cm_user")]:
+            for component in (hub.FindMaxTorque, hub.HubShell, hub.Spinner, hub.PitchSystem, hub.Hub_Adder):
+                p = om.Problem(reports=False)
+                comp = p.model.add_subsystem("comp", component())
+                p.setup(force_alloc_complex=True)
+                for k in list(comp._var_rel_names["input"]) + list(comp._discrete_inputs):
+                    if k in values or k in given:
+                        p["comp." + k] = users[k] if k in given else values[k]
+                p.run_model()
+                check_partials(self, comp)
 
 
 if __name__ == "__main__":

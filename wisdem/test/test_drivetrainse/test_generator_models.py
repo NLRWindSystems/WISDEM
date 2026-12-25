@@ -2,6 +2,7 @@ import unittest
 
 import numpy as np
 import numpy.testing as npt
+import openmdao.api as om
 
 import wisdem.drivetrainse.generator_models as gm
 
@@ -57,6 +58,40 @@ class TestGenerators(unittest.TestCase):
         self.inputs["y_tau_pr"] = 10.0 / 12
         for k in self.inputs:
             self.inputs[k] = np.array( [self.inputs[k]] )
+
+    def check_partials(self, component):
+        """Partial derivatives against central differences, with and without a mass from the user."""
+        prob = om.Problem(reports=False)
+        prob.model.add_subsystem("c", component, promotes=["*"])
+        prob.setup(force_alloc_complex=True)
+        for k in self.inputs:
+            if k in component._var_rel_names["input"]:
+                prob[k] = self.inputs[k]
+        for k, v in self.discrete_inputs.items():
+            prob[k] = v
+        # Whole numbers, for which there are no small changes in this design
+        whole = ["p", "b", "c"] if isinstance(component, gm.PMSG_Outer) else []
+        for mass in (1e5, 0.0):
+            prob["generator_mass_user"] = mass
+            prob.run_model()
+            component.run_linearize()
+            inputs = {k: component._inputs[k].copy() for k in component._inputs}
+            y = component._evaluate(inputs, {})
+            for wrt in component._inputs:
+                if wrt in whole or (wrt == "generator_mass_user" and mass == 0.0):
+                    continue
+                x = inputs[wrt]
+                size = np.abs(x).max() or 1e-3
+                d = np.linspace(0.5, 1.0, x.size)
+                above, below = [component._evaluate({**inputs, wrt: x + s * 1e-6 * size * d}, {}) for s in (1, -1)]
+                component._dinputs.set_val(0.0)
+                component._dresiduals.set_val(0.0)
+                component._dinputs[wrt] = size * d
+                component.run_apply_linear("fwd")
+                for of in y:
+                    fd = (above[of] - below[of]).real / 2e-6
+                    scale = max(np.abs(fd).max(), 1e-3 * np.abs(y[of]).max(), 1e-14)
+                    npt.assert_allclose(component._dresiduals[of] / scale, fd / scale, atol=1e-4, err_msg=of + " wrt " + wrt)
 
     def testPMSG_Outer(self):
         myobj = gm.PMSG_Outer(n_pc=20)
@@ -136,6 +171,7 @@ class TestGenerators(unittest.TestCase):
         self.inputs["generator_mass_user"] = 1e5 * np.ones(1)
         myobj.compute(self.inputs, self.outputs, self.discrete_inputs, self.discrete_outputs)
         npt.assert_almost_equal(self.outputs["generator_mass"], 1e5)
+        self.check_partials(gm.PMSG_Outer(n_pc=20))
         
         
     def testPMSG_Arms(self):
@@ -201,6 +237,7 @@ class TestGenerators(unittest.TestCase):
         self.inputs["generator_mass_user"] = 1e5 * np.ones(1)
         myobj.compute(self.inputs, self.outputs, self.discrete_inputs, self.discrete_outputs)
         npt.assert_almost_equal(self.outputs["generator_mass"], 1e5)
+        self.check_partials(gm.PMSG_Arms(n_pc=20))
 
     def testPMSG_disc(self):
         myobj = gm.PMSG_Disc(n_pc=20)
@@ -261,6 +298,7 @@ class TestGenerators(unittest.TestCase):
         self.inputs["generator_mass_user"] = 1e5 * np.ones(1)
         myobj.compute(self.inputs, self.outputs, self.discrete_inputs, self.discrete_outputs)
         npt.assert_almost_equal(self.outputs["generator_mass"], 1e5)
+        self.check_partials(gm.PMSG_Disc(n_pc=20))
 
     def testEESG(self):
         myobj = gm.EESG(n_pc=20)
@@ -319,6 +357,7 @@ class TestGenerators(unittest.TestCase):
         self.inputs["generator_mass_user"] = 1e5 * np.ones(1)
         myobj.compute(self.inputs, self.outputs, self.discrete_inputs, self.discrete_outputs)
         npt.assert_almost_equal(self.outputs["generator_mass"], 1e5)
+        self.check_partials(gm.EESG(n_pc=20))
 
     def testSCIG(self):
         myobj = gm.SCIG(n_pc=20)
@@ -383,6 +422,7 @@ class TestGenerators(unittest.TestCase):
         self.inputs["generator_mass_user"] = 1e5 * np.ones(1)
         myobj.compute(self.inputs, self.outputs, self.discrete_inputs, self.discrete_outputs)
         npt.assert_almost_equal(self.outputs["generator_mass"], 1e5)
+        self.check_partials(gm.SCIG(n_pc=20))
 
     def testDFIG(self):
         myobj = gm.DFIG(n_pc=20)
@@ -453,6 +493,7 @@ class TestGenerators(unittest.TestCase):
         self.inputs["generator_mass_user"] = 1e5 * np.ones(1)
         myobj.compute(self.inputs, self.outputs, self.discrete_inputs, self.discrete_outputs)
         npt.assert_almost_equal(self.outputs["generator_mass"], 1e5)
+        self.check_partials(gm.DFIG(n_pc=20))
 
 if __name__ == "__main__":
     unittest.main()

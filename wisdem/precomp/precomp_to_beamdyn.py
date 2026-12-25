@@ -2,34 +2,47 @@ import wisdem.commonse.cnumpy as np
 
 # --------------------------------------------------------------------------------}
 # --- Tools to roto-translate 6x6 stiffness and mass matrix
+# --- All of them also take arrays with a value for each station, and return arrays (stations, 6, 6)
 # --------------------------------------------------------------------------------{
+def _matrices(entries):
+    """Matrix from nested lists of numbers or arrays, with rows and columns as the last dimensions"""
+    values = np.broadcast_arrays(*(v for row in entries for v in row))
+    return np.stack(values, axis=-1).reshape(values[0].shape + (len(entries), -1))
+
+
+def _congruence(T, M):
+    return np.swapaxes(T, -1, -2) @ M @ T
+
+
 class TransformCrossSectionMatrix(object):
 
     def CrossSectionTranslationMatrix(self, x, y):
-        T = np.eye(6)
-        T[0,5] = y
-        T[1,5] = -x
-        T[2,3] = -y
-        T[2,4] = x
+        T = np.zeros(np.broadcast_shapes(np.shape(x), np.shape(y)) + (6, 6), dtype=np.result_type(x, y, float))
+        T[..., np.arange(6), np.arange(6)] = 1.0
+        T[..., 0, 5] = y
+        T[..., 1, 5] = -x
+        T[..., 2, 3] = -y
+        T[..., 2, 4] = x
         return T
 
     def CrossSectionRotationMatrix(self, alpha):
         c=np.cos(alpha)
         s=np.sin(alpha)
-        R1=[[c,s,0],
-            [-s,c,0],
-            [0,0,1]]
-        R=np.vstack((np.hstack((R1, np.zeros((3,3)))),
-           np.hstack((np.zeros((3,3)), R1))))
+        R = np.zeros(np.shape(alpha) + (6, 6), dtype=np.result_type(alpha, float))
+        for k in (0, 3):
+            R[..., k, k] = R[..., k + 1, k + 1] = c
+            R[..., k, k + 1] = s
+            R[..., k + 1, k] = -s
+            R[..., k + 2, k + 2] = 1.0
         return R
 
     def CrossSectionRotoTranslationMatrix(self, M1, x, y, alpha):
         # Rotation
         R = self.CrossSectionRotationMatrix(alpha)
-        M2 = R.T @ M1 @ R
+        M2 = _congruence(R, M1)
         # Translation
         T = self.CrossSectionTranslationMatrix(x, y)
-        M3 = T.T @ M2 @ T
+        M3 = _congruence(T, M2)
         return M3
 
 def pc2bd_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, GJ, rhoJ, edge_iner, flap_iner, x_tc, y_tc, kxs = 1., kys = 0.6):
@@ -74,7 +87,7 @@ def pc2bd_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, GJ,
     # Stiffness matrix built at the elastic center by PreComp. 
     # Note that shear terms A_est_xx and A_est_yy are flipped 
     # as they match better with the real values from ANBA
-    K_sc = np.array([
+    K_sc = _matrices([
         [G_est*A_est_yy  , 0.          , 0.      , 0.      , 0.      , 0.     ],
         [0.           , G_est*A_est_xx , 0.      , 0.      , 0.      , 0.     ],
         [0.           , 0.              , EA      , EA_EIxx , EA_EIyy , EA_GJ  ],
@@ -86,7 +99,7 @@ def pc2bd_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, GJ,
     # Translate matrix back to origin
     transform = TransformCrossSectionMatrix()
     T = transform.CrossSectionTranslationMatrix(-x_tc, -y_tc)
-    K_ref = T.T @ K_sc @ T 
+    K_ref = _congruence(T, K_sc) 
 
     return K_ref
 
@@ -113,7 +126,7 @@ def pc2bd_I(rhoA, edge_iner, flap_iner, rhoJ, x_cg, y_cg, Tw_iner, aero_twist):
     
     # Inertia matrix built at the mass center by PreComp
 
-    I_cg = np.array([
+    I_cg = _matrices([
         [rhoA , 0.   , 0.   , 0.        , 0.        , 0. ],
         [0.   , rhoA , 0.   , 0.        , 0.        , 0. ],
         [0.   , 0.   , rhoA , 0.        , 0.        , 0. ],
@@ -131,11 +144,11 @@ def pc2bd_I(rhoA, edge_iner, flap_iner, rhoJ, x_cg, y_cg, Tw_iner, aero_twist):
         )
     
     # Zero out some terms that must be exactly zero in BeamDyn
-    I_ref[0,1] = 0.
-    I_ref[0,2] = 0.
-    I_ref[1,0] = 0.
-    I_ref[1,2] = 0.
-    I_ref[2,0] = 0.
-    I_ref[2,1] = 0.
+    I_ref[..., 0, 1] = 0.
+    I_ref[..., 0, 2] = 0.
+    I_ref[..., 1, 0] = 0.
+    I_ref[..., 1, 2] = 0.
+    I_ref[..., 2, 0] = 0.
+    I_ref[..., 2, 1] = 0.
 
     return I_ref

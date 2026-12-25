@@ -5,11 +5,11 @@ import numpy.testing as npt
 import openmdao.api as om
 
 import wisdem.commonse.cnumpy as cnp
-from wisdem.commonse.component import NULL, ExplicitComponent
+from wisdem.commonse.component import NULL, ExplicitComponent, MatrixFreeComponent
 from wisdem.commonse.solvers import bracketed_newton, brentq, newton
 
 
-class Example(ExplicitComponent):
+class Example(MatrixFreeComponent):
     def setup(self):
         self.add_input("a", np.array([1.0, -2.0, 3.0]), units="m")
         self.add_input("b", 2.0)
@@ -17,6 +17,9 @@ class Example(ExplicitComponent):
         self.add_output("y", np.zeros((3, 2)))
         self.add_output("z", 0.0, units="m")
         self.calls = 0
+
+    def setup_partials(self):
+        self.declare_partials("*", "*")
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         self.calls += 1
@@ -41,8 +44,20 @@ class NotAnalytic(ExplicitComponent):
         self.add_input("a", 1.0)
         self.add_output("y", 1.0)
 
+    def setup_partials(self):
+        self.declare_partials("*", "*", method="cs")
+
     def compute(self, inputs, outputs):
         outputs["y"] = float(inputs["a"][0]) ** 2
+
+
+class NotDeclared(ExplicitComponent):
+    def setup(self):
+        self.add_input("a", 1.0)
+        self.add_output("y", 1.0)
+
+    def compute(self, inputs, outputs):
+        outputs["y"] = 2.0 * inputs["a"]
 
 
 def problem(component, mode="fwd"):
@@ -106,6 +121,23 @@ class TestComponent(unittest.TestCase):
         p = problem(NotAnalytic())
         with self.assertRaisesRegex(Exception, "does not work with complex numbers"):
             p.compute_totals(of=["y"], wrt=["a"])
+
+
+    def testNotDeclared(self):
+        """Derivatives that nobody declared are zero for OpenMDAO."""
+        with self.assertRaisesRegex(Exception, "define setup_partials"):
+            problem(NotDeclared())
+
+    def testColumns(self):
+        """Finite differences of slow models serve all design variables."""
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("x", om.ExecComp("b = q + 2 * r + 3 * s"), promotes=["*"])
+        c = p.model.add_subsystem("c", ExampleFD(), promotes=["*"])
+        p.setup(mode="fwd")
+        p.run_model()
+        c.calls = 0
+        p.compute_totals(of=["y", "z"], wrt=["q", "r", "s"])
+        self.assertEqual(c.calls, 2)
 
 
 class TestSolvers(unittest.TestCase):

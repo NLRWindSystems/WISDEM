@@ -165,6 +165,27 @@ class Layout(ExplicitComponent):
         self.add_output("D_shaft_mb1", 0.0, units="m")
         self.add_output("D_shaft_mb2", 0.0, units="m")
 
+    def setup_partials(self):
+        """Dependencies that are the same with and without a gearbox.
+
+        The coordinates along the shaft are linear in the lengths.  The masses and the geometry of the bedplate are long
+        formulas with few inputs, for which the complex step method is fast enough.
+        """
+        self.declare_partials("L_lss", ["L_12", "L_h1"], val=1.0)
+        self.declare_partials("H_bedplate", "drive_height", val=1.0)
+        self.declare_partials("constr_height", "drive_height", val=1.0)
+        self.declare_partials(["H_bedplate", "constr_height"], self.lengths + ["hub_diameter", "tilt"], method="cs")
+        shaft = self.lengths + ["lss_diameter", "lss_wall_thickness"]
+        self.declare_partials("lss_mass", shaft + ["lss_rho", "lss_mass_user"], method="cs")
+        self.declare_partials("lss_I", shaft + ["lss_rho"], method="cs")
+
+    def declare_coordinates(self, outputs, wrt, rate):
+        """Constant derivatives of coordinates {output: rows of s_drive} for d s_drive / d wrt = rate."""
+        for of, rows in outputs.items():
+            val = rate[rows]
+            if np.any(val):
+                self.declare_partials(of, wrt, val=val.reshape(-1, 1))
+
 
 class DirectLayout(Layout):
     """
@@ -250,6 +271,53 @@ class DirectLayout(Layout):
         self.add_output("t_bedplate", val=np.zeros(12), units="m")
         self.add_output("constr_access", np.zeros((2, 2)), units="m")
         self.add_output("constr_ecc", 0.0, units="m")
+
+    lengths = ["L_12", "L_h1", "L_generator"]
+
+    def setup_partials(self):
+        super().setup_partials()
+
+        # Positions s_drive from the lengths between bedplate and bearing 2, the bearings, and bearing 1 and hub
+        L_2n = np.array([0.0, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0])
+        L_12 = np.array([0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0])
+        L_h1 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0])
+        coordinates = {
+            "L_drive": [6], "s_rotor": [5], "s_stator": [1], "s_mb1": [4], "s_mb2": [2],
+            "s_nose": np.arange(5), "s_lss": np.arange(2, 7), "L_nose": [4],
+        }  # fmt: skip
+        for wrt, rate in (("L_12", L_12 - 2.0 * L_2n), ("L_h1", L_h1 - L_2n), ("L_generator", 2.0 * L_2n)):
+            self.declare_coordinates(coordinates, wrt, rate)
+            self.declare_partials("s_generator", wrt, val=0.5 * (rate[1] + rate[5]))
+
+        # D_top limits the length of the bedplate if the overhang is too small
+        length = self.lengths + ["overhang", "hub_diameter", "tilt", "D_top"]
+        height = self.lengths + ["drive_height", "hub_diameter", "tilt"]
+        both = length + ["drive_height"]
+        self.declare_partials(["L_bedplate", "x_bedplate", "constr_length"], length, method="cs")
+        self.declare_partials("constr_ecc", both, method="cs")
+        self.declare_partials(["x_bedplate_inner", "x_bedplate_outer"], length, method="cs")
+        self.declare_partials("z_bedplate", height, method="cs")
+        self.declare_partials(["z_bedplate_inner", "z_bedplate_outer"], height + ["nose_diameter"], method="cs")
+        self.declare_partials("D_bedplate", ["D_top", "nose_diameter"], method="cs")
+        self.declare_partials("t_bedplate", "bedplate_wall_thickness", method="cs")
+        section = both + ["nose_diameter", "bedplate_wall_thickness"]
+        self.declare_partials(["bedplate_mass", "bedplate_I"], section + ["bedplate_rho", "bedplate_mass_user"], method="cs")
+        self.declare_partials("bedplate_cm", section, method="cs")  # the density cancels
+
+        self.declare_partials("constr_access", "lss_diameter", rows=[0, 2], cols=[0, 1], val=1.0)
+        self.declare_partials("constr_access", "lss_wall_thickness", rows=[0, 2], cols=[0, 1], val=-2.0)
+        self.declare_partials("constr_access", "nose_diameter", rows=[0, 1, 2, 3], cols=[0, 0, 1, 1], val=[-1.0, 1.0, -1.0, 1.0])
+        self.declare_partials("constr_access", "nose_wall_thickness", rows=[1, 3], cols=[0, 1], val=-2.0)
+        self.declare_partials("constr_access", "access_diameter", val=[[-0.25], [-1.0], [-0.25], [-1.0]])
+
+        nose = self.lengths + ["nose_diameter", "nose_wall_thickness"]
+        self.declare_partials(["nose_mass", "nose_I"], nose + ["bedplate_rho"], method="cs")
+        self.declare_partials("nose_cm", nose, method="cs")
+        self.declare_partials("lss_cm", self.lengths + ["lss_diameter", "lss_wall_thickness"], method="cs")
+        self.declare_partials(
+            ["D_bearing1", "D_bearing2"], self.lengths + ["lss_diameter", "lss_wall_thickness", "nose_diameter"], method="cs"
+        )
+        self.declare_partials(["D_shaft_mb1", "D_shaft_mb2"], self.lengths + ["nose_diameter"], method="cs")
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         # Unpack inputs
@@ -393,7 +461,7 @@ class DirectLayout(Layout):
         x_outer -= x_c[0]
         x_c -= x_c[0]
 
-        coef_user = 1.0 if bedplate_mass_user == 0.0 else bedplate_mass_user / mass_tot
+        coef_user = 1.0 if np.real(bedplate_mass_user) == 0.0 else bedplate_mass_user / mass_tot
         outputs["bedplate_mass"] = coef_user * mass_tot
         outputs["bedplate_cm"] = cm
         outputs["bedplate_I"] = coef_user * util.unassembleI(I_bed)
@@ -423,7 +491,7 @@ class DirectLayout(Layout):
         outputs["nose_I"] = I_nose
 
         m_lss, cm_lss, I_lss, Ds_lss, ts_lss = rod_prop(s_lss, D_lss, t_lss, lss_rho)
-        if lss_mass_user > 0.0:
+        if np.real(lss_mass_user) > 0.0:
             m_lss = lss_mass_user
         outputs["lss_mass"] = m_lss
         outputs["lss_cm"] = cm_lss
@@ -508,6 +576,54 @@ class GearedLayout(Layout):
         self.add_output("s_hss", val=np.zeros(3), units="m")
         self.add_output("bedplate_web_height", val=0.0, units="m")
 
+    lengths = ["L_12", "L_h1", "L_hss", "L_gearbox", "L_generator"]
+
+    def setup_partials(self):
+        super().setup_partials()
+
+        # Positions before the shift that puts the tower at zero, which subtracts the length of the drivetrain
+        half = np.array([0.5, 0.5])
+        steps = {
+            "L_generator": np.r_[0.0, half, np.zeros(9)],
+            "L_hss": np.r_[np.zeros(3), half, np.zeros(7)],
+            "L_gearbox": np.r_[np.zeros(5), half, np.zeros(5)],
+            "L_12": np.r_[np.zeros(8), half, np.zeros(2)],
+            "L_h1": np.r_[np.zeros(10), half],
+        }
+        coordinates = {
+            "s_drive": np.arange(12), "s_stator": [0], "s_rotor": [1], "s_gearbox": [5], "s_mb1": [9], "s_mb2": [7],
+            "s_hss": np.arange(2, 5), "s_lss": [6, 7, 8, 9, 11],
+        }  # fmt: skip
+        self.declare_partials("L_drive", self.lengths, val=1.0)
+        for wrt, step in steps.items():
+            rate = np.cumsum(step) - 1.0
+            self.declare_coordinates(coordinates, wrt, rate)
+            self.declare_partials("s_generator", wrt, val=0.5 * (rate[0] + rate[1]))
+        positions = list(coordinates) + ["s_generator"]
+        self.declare_partials(positions, "hub_diameter", val=-0.5)
+        self.declare_partials(positions, ["overhang", "tilt"], method="cs")
+
+        place = ["hub_diameter", "overhang", "tilt"]
+        for shaft in ("lss", "hss"):
+            wrt = self.lengths + place + [shaft + "_diameter", shaft + "_wall_thickness"]
+            self.declare_partials(shaft + "_cm", wrt, method="cs")
+        wrt = self.lengths + ["hss_diameter", "hss_wall_thickness", "hss_rho"]
+        self.declare_partials("hss_mass", wrt + ["hss_mass_user"], method="cs")
+        self.declare_partials("hss_I", wrt, method="cs")
+        self.declare_partials(["D_shaft_mb1", "D_shaft_mb2"], self.lengths + ["lss_diameter"], method="cs")
+
+        length = self.lengths + ["hub_diameter", "tilt"]
+        height = length + ["drive_height", "bedplate_flange_thickness"]
+        self.declare_partials("L_bedplate", length, method="cs")
+        self.declare_partials("constr_length", length, method="cs")
+        self.declare_partials("constr_length", "overhang", val=-1.0)
+        self.declare_partials("constr_length", "D_top", val=-0.5)
+        self.declare_partials("bedplate_web_height", height, method="cs")
+        self.declare_partials("bedplate_cm", height + ["overhang"], method="cs")
+        section = height + ["bedplate_flange_width", "bedplate_web_thickness", "bedplate_rho", "bedplate_mass_user"]
+        self.declare_partials("bedplate_mass", section, method="cs")
+        self.declare_partials("bedplate_I", section + ["D_top"], method="cs")
+
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         # Unpack inputs
         upwind = discrete_inputs["upwind"]
@@ -582,7 +698,7 @@ class GearedLayout(Layout):
         # ------- hss, lss, and bearing properties ----------------
         # Compute center of mass based on area
         m_hss, cm_hss, I_hss, _, _ = rod_prop(s_hss, np.flip(D_hss), np.flip(t_hss), hss_rho)
-        if hss_mass_user > 0.0:
+        if np.real(hss_mass_user) > 0.0:
             m_hss = hss_mass_user
         outputs["hss_mass"] = m_hss
         outputs["hss_cm"] = cm_hss
@@ -590,7 +706,7 @@ class GearedLayout(Layout):
         outputs["s_hss"] = s_hss
 
         m_lss, cm_lss, I_lss, Ds_lss, ts_lss = rod_prop(s_lss, np.flip(D_lss), np.flip(t_lss), lss_rho)
-        if lss_mass_user > 0.0:
+        if np.real(lss_mass_user) > 0.0:
             m_lss = lss_mass_user
         outputs["lss_mass"] = m_lss
         outputs["lss_cm"] = cm_lss
@@ -617,7 +733,7 @@ class GearedLayout(Layout):
             + m_bedplate * L_bedplate**2 / 12.0 * np.r_[0.0, 1.0, 1.0]
             + m_bedplate * yoff**2 * np.r_[1.0, 0.0, 1.0]
         )
-        coef_user = 1.0 if bedplate_mass_user == 0.0 else bedplate_mass_user / (2 * m_bedplate)
+        coef_user = 1.0 if np.real(bedplate_mass_user) == 0.0 else bedplate_mass_user / (2 * m_bedplate)
         outputs["bedplate_web_height"] = bed_h_web
         outputs["bedplate_mass"] = coef_user * 2 * m_bedplate
         outputs["bedplate_cm"] = cg_bedplate

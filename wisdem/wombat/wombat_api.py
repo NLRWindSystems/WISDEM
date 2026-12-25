@@ -2,7 +2,7 @@
 
 import openmdao.api as om
 
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import MatrixFreeComponent
 from wombat import Simulation
 from wombat.core.library import DEFAULT_DATA, load_yaml, load_weather
 
@@ -34,7 +34,7 @@ class Wombat(om.Group):
         )
 
 
-class WombatWisdem(ExplicitComponent):
+class WombatWisdem(MatrixFreeComponent):
     """WOMBAT-WISDEM Fixed Substructure API."""
 
     derivative_method = "fd"  # the model rounds and works with tables, so that complex step is not possible
@@ -956,6 +956,9 @@ class WombatWisdem(ExplicitComponent):
                 ] = val
 
         return config
+
+    def setup_partials(self):
+        self.declare_partials("*", "*")  # by finite differences, see MatrixFreeComponent
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         """Creates and runs the project, then gathers the results."""

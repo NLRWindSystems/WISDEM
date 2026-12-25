@@ -7,6 +7,7 @@ import openmdao.api as om
 import numpy.testing as npt
 
 import wisdem.rotorse.rotor_power as rp
+from wisdem.test.test_ccblade.test_om_gradients import assert_partials
 
 # Load in airfoil and blade shape inputs for NREL 5MW
 ARCHIVE = os.path.dirname(os.path.abspath(__file__)) + os.path.sep + "debug.npz"
@@ -649,9 +650,9 @@ class TestServo(unittest.TestCase):
         npt.assert_allclose(prob["rated_T"], 0.5 * T_peak, rtol=1e-8)
         npt.assert_array_less(prob["T"], (1 + 1e-8) * 0.5 * T_peak)
 
-    def powercurve(self, **values):
+    def powercurve(self, region3=True, **values):
         (n_span, n_aoa, n_Re) = NPZFILE["airfoils_cl"].shape
-        options = dict(n_span=n_span, n_aoa=n_aoa, n_Re=n_Re, regulation_reg_III=True, fix_pitch_regI12=False, n_pc=20, n_pc_spline=20)
+        options = dict(n_span=n_span, n_aoa=n_aoa, n_Re=n_Re, regulation_reg_III=region3, fix_pitch_regI12=False, n_pc=20, n_pc_spline=20)
         prob = om.Problem(reports=False)
         prob.model.add_subsystem("c", rp.ComputePowerCurve(modeling_options={"WISDEM": {"RotorSE": options}}), promotes=["*"])
         prob = fillprob(prob, 20, n_span)
@@ -701,6 +702,68 @@ class TestServo(unittest.TestCase):
                 for k in ("V", "Omega", "pitch", "P", "T", "Q", "rated_V", "rated_pitch", "rated_T", "Cp_regII", "ax_induct_rotor"):
                     fd = (out[0][k] - out[1][k]) / 2e-5
                     npt.assert_allclose(d[k], fd, atol=1e-4 * max(np.max(np.abs(fd)), 1e-3 * np.max(np.abs(out[0][k]))), err_msg=k)
+
+    def testPartialsPowerCurve(self):
+        """Derivatives for all inputs, with the pitch angles and rated conditions from each kind of equation."""
+        cases = {
+            "region 3": {},
+            "no region 3": dict(region3=False),
+            "thrust limit": dict(peak_thrust_shaving=0.8),
+            "table of efficiency from the power": dict(lss_rpm=np.zeros(20)),
+            "no limit on the tip speed": dict(max_allowable_blade_tip_speed=0.0, omega_max=11.0),
+        }
+        for name, values in cases.items():
+            with self.subTest(name):
+                # errors are relative to the change of an output, and solutions are exact to about 1e-9 of their values
+                assert_partials(self.powercurve(**values).model.c, tol=1e-5)
+
+    def testPartialsNotRated(self):
+        comp = self.powercurve(rated_power=1e12).model.c
+        x = {k: comp._inputs[k].copy() for k in comp._inputs}
+        # not rated_power: it has no effect, except for noise
+        assert_partials(comp, [{k: 0.1 * x[k]} for k in ("chord", "theta", "Rtip", "v_max", "airfoils_cl", "airfoils_cd")], tol=1e-5)
+
+    def testPartialsSplines(self):
+        curve = self.powercurve().model.c
+        options = {"WISDEM": {"RotorSE": dict(n_pc=20, n_pc_spline=200)}}
+        prob = om.Problem(reports=False)
+        prob.model.add_subsystem("c", rp.ComputeSplines(modeling_options=options), promotes=["*"])
+        prob.setup(force_alloc_complex=True)
+        prob["v_min"], prob["v_max"] = 4.0, 25.0
+        for k in ("V", "P", "Omega"):
+            prob[k] = curve._outputs[k]
+        prob.run_model()
+        # the splines have kinks where the data is flat, so use changes of the power curve that a design can have
+        x = {k: curve._inputs[k].copy() for k in curve._inputs}
+        directions = [{"v_min": np.ones(1)}, {"v_max": np.ones(1)}]
+        for k in ("rated_power", "chord", "max_allowable_blade_tip_speed", "omega_min"):
+            d = curve.directional_derivative(x, {k: 0.1 * x[k]})
+            directions.append({k: d[k] for k in ("V", "P", "Omega")})
+        assert_partials(prob.model.c, directions)
+
+    def testPartialsStall(self):
+        (n_span, n_aoa, n_Re) = NPZFILE["airfoils_cl"].shape
+        options = {"WISDEM": {"RotorSE": dict(n_span=n_span, n_aoa=n_aoa, n_Re=n_Re)}}
+        prob = om.Problem(reports=False)
+        prob.model.add_subsystem("c", rp.NoStallConstraint(modeling_options=options), promotes=["*"])
+        prob.setup(force_alloc_complex=True)
+        for k in ("airfoils_cl", "airfoils_cd", "airfoils_cm", "airfoils_aoa"):
+            prob[k] = NPZFILE[k]
+        prob["s"], prob["aoa_along_span"] = np.linspace(0.0, 1.0, n_span), np.linspace(9.0, 5.0, n_span)
+        prob.run_model()
+        assert_partials(prob.model.c)
+
+    def testPartialsGustAEP(self):
+        prob = om.Problem(reports=False)
+        prob.model.add_subsystem("gust", rp.GustETM(std=2.5))
+        prob.model.add_subsystem("aep", rp.AEP(nspline=30))
+        prob.setup(force_alloc_complex=True)
+        prob["gust.V_mean"], prob["gust.V_hub"], prob["gust.turbulence_class"] = 10.0, 15.0, "b"
+        v = np.linspace(0.0, 1.0, 30)
+        prob["aep.CDF_V"], prob["aep.P"], prob["aep.lossFactor"] = v**2, 5e6 * np.minimum(1.0, 2 * v) ** 3, 0.85
+        prob.run_model()
+        assert_partials(prob.model.gust)
+        assert_partials(prob.model.aep)
 
     def testRegulationTrajectory_reindex(self):
         prob = om.Problem(reports=False)

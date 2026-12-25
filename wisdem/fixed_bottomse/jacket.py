@@ -9,13 +9,14 @@ Accessible via: https://wes.copernicus.org/articles/3/553/2018/
 import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
-import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
 import wisdem.commonse.manufacturing as manu
 import wisdem.commonse.cross_sections as cs
 import wisdem.commonse.utilization_dnvgl as util_dnvgl
 import wisdem.commonse.utilization_constraints as util_con
-from wisdem.commonse import NFREQ, RIGID, gravity
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse import NFREQ, gravity
+from wisdem.commonse.component import STEP, ExplicitComponent
+from wisdem.commonse.frame import SECTION, Links, frame_model, mass_about_node
+from wisdem.fixed_bottomse.monopile import FORCES, lateral_partials
 
 
 class PreDiscretization(ExplicitComponent):
@@ -71,6 +72,17 @@ class PreDiscretization(ExplicitComponent):
         I_trans = m_trans * r_trans**2.0 * np.r_[0.5, 0.5, 1.0, np.zeros(3)]  # shell
         outputs["transition_piece_I"] = I_trans
 
+    def setup_partials(self):
+        self.declare_partials("transition_piece_height", "tower_foundation_height", val=1.0)
+        self.declare_partials("transition_node", "tower_foundation_height", rows=[2], cols=[0], val=1.0)
+        self.declare_partials("transition_piece_I", ["transition_piece_mass", "tower_base_diameter"], rows=[0, 1, 2], cols=[0, 0, 0])
+
+    def compute_partials(self, inputs, partials):
+        m, d = inputs["transition_piece_mass"], inputs["tower_base_diameter"]
+        shell = np.array([0.125, 0.125, 0.25])  # inertia over m d**2
+        partials["transition_piece_I", "transition_piece_mass"] = d**2 * shell
+        partials["transition_piece_I", "tower_base_diameter"] = 2 * m * d * shell
+
 
 class ComputeJacketNodes(ExplicitComponent):
     """"""
@@ -121,22 +133,54 @@ class ComputeJacketNodes(ExplicitComponent):
 
         outputs["constr_diam_consistency"] = inputs["tower_base_diameter"] / r_head
 
+    def setup_partials(self):
+        mod_opt = self.options["modeling_options"]
+        n_legs = mod_opt["WISDEM"]["FixedBottomSE"]["n_legs"]
+        n_bays = mod_opt["WISDEM"]["FixedBottomSE"]["n_bays"]
+        self.declare_partials("r_foot", ["r_head", "foot_head_ratio"])
+        self.declare_partials(["leg_nodes", "bay_nodes"], ["r_head", "foot_head_ratio", "height"])
+        n = n_legs * (n_bays + 1)
+        self.declare_partials("bay_nodes", "bay_spacing", rows=np.arange(3 * n), cols=np.tile(np.repeat(np.arange(n_bays + 1), 3), n_legs))
+        self.declare_partials("constr_diam_consistency", ["tower_base_diameter", "r_head"])
+
+    def compute_partials(self, inputs, partials):
+        mod_opt = self.options["modeling_options"]
+        n_legs = mod_opt["WISDEM"]["FixedBottomSE"]["n_legs"]
+        n_bays = mod_opt["WISDEM"]["FixedBottomSE"]["n_bays"]
+        r_head, ratio, height = inputs["r_head"][0], inputs["foot_head_ratio"][0], inputs["height"][0]
+        partials["r_foot", "r_head"], partials["r_foot", "foot_head_ratio"] = ratio, r_head
+
+        # Nodes are at x_leg * outward + z_leg * up
+        angle = 2 * np.pi * np.arange(n_legs) / n_legs
+        outward = np.stack((np.cos(angle), np.sin(angle), np.zeros(n_legs)), axis=1)[:, np.newaxis, :]
+        up = np.array([0.0, 0.0, 1.0])
+        spacing = {"leg_nodes": np.linspace(0, 1.0, n_bays + 2), "bay_nodes": inputs["bay_spacing"]}
+        for of, s in spacing.items():
+            s = s[:, np.newaxis]
+            partials[of, "r_head"] = ((s + (1.0 - s) * ratio) * outward).reshape(-1, 1)
+            partials[of, "foot_head_ratio"] = ((1.0 - s) * r_head * outward).reshape(-1, 1)
+            partials[of, "height"] = np.tile((s * up).ravel(), n_legs)[:, np.newaxis]
+        along = np.broadcast_to(r_head * (1.0 - ratio) * outward + height * up, (n_legs, n_bays + 1, 3))
+        partials["bay_nodes", "bay_spacing"] = along.ravel()
+
+        partials["constr_diam_consistency", "tower_base_diameter"] = 1.0 / r_head
+        partials["constr_diam_consistency", "r_head"] = -inputs["tower_base_diameter"] / r_head**2
+
 
 class ComputeFrame3DD(ExplicitComponent):
     """
-    Now that we have modal information of the jacket structure, we construct the
-    Frame3DD problem to solve for the structural properties of the jacket under
-    the designated loading conditions.
+    Static and modal analysis of the jacket with gradframe, under the loads of the tower.
 
-    This is a lengthy process that requires creating a singular nodal array,
-    member information for each brace and leg segment, and bringing in the
-    loading from the tower.
+    The nodes of the frame are those of the legs, those of the bays, the crossings
+    of the braces, and the ghost node, in this order.
 
     There are n_legs "ghost" members at the top of the jacket structure to connect
     to a ghost node that receives the turbine F and M values. These members are
     rigid and are needed to transmit the loads, but are not included in the mass,
     stress, and buckling calculations.
     """
+
+    GHOST = {"E": 1.0e8, "G": 1.0e8, "sigma_y": 1.0e6}  # factors on the material of the ghost members
 
     def initialize(self):
         self.options.declare("modeling_options")
@@ -218,326 +262,320 @@ class ComputeFrame3DD(ExplicitComponent):
         self.add_output("top_deflection", np.zeros(n_dlc), units="m")
 
         self.idx = 0
+        self._connect(n_legs, n_bays, x_mb)
+
+    def _connect(self, n_legs, n_bays, x_mb):
+        """Nodes of the elements, counted from 0, and their tubes: 0 for the legs, then one for the braces of each bay, and the
+        last one for the ghost members."""
+        self._leg = leg = np.arange(n_legs * (n_bays + 2)).reshape(n_legs, n_bays + 2)
+        self._bay = bay = leg.size + np.arange(n_legs * (n_bays + 1)).reshape(n_legs, n_bays + 1)
+        cross = leg.size + bay.size + np.arange(n_legs * n_bays).reshape(n_legs, n_bays)
+        ghost = leg.size + bay.size + cross.size
+        conn, tube = [], []
+        for j in range(n_bays + 1):
+            for i in range(n_legs):
+                conn += [(leg[i, j], bay[i, j]), (bay[i, j], leg[i, j + 1])]
+                tube += 2 * [0]
+        for j in range(n_bays):
+            for i in range(n_legs):
+                k = (i + 1) % n_legs
+                conn += [(bay[i, j], cross[i, j]), (cross[i, j], bay[k, j + 1])]
+                conn += [(bay[k, j], cross[i, j]), (cross[i, j], bay[i, j + 1])]
+                tube += 4 * [j + 1]
+        if x_mb:
+            conn += [(bay[i, 0], bay[(i + 1) % n_legs, 0]) for i in range(n_legs)]
+            tube += n_legs * [1]
+        conn += [(leg[i, -1], ghost) for i in range(n_legs)]
+        tube += n_legs * [n_bays + 1]
+        self._conn, self._tube = np.array(conn), np.array(tube)
+
+    def setup_partials(self):
+        opt = self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]
+        n_legs, n_bays = opt["n_legs"], opt["n_bays"]
+        n_node, n_elem = 3 * n_legs * (n_bays + 1) + 1, len(self._tube)
+        nodes = ["leg_nodes", "bay_nodes"]
+
+        # Nodes of legs and bays are copied, the ghost node is above the mean of the tops of the legs, and each crossing depends on
+        # four nodes of the bays
+        n_leg, n_bay = self._leg.size, self._bay.size
+        top = 3 * self._leg[:, -1:] + np.arange(3)
+        rows = np.r_[np.arange(3 * n_leg), np.tile(3 * (n_node - 1) + np.arange(3), n_legs)]
+        val = np.r_[np.ones(3 * n_leg), np.full(3 * n_legs, 1.0 / n_legs)]
+        self._leg_links = rows, np.r_[np.arange(3 * n_leg), top.ravel()], val
+        self.declare_partials("jacket_nodes", "leg_nodes", rows=rows, cols=self._leg_links[1], val=val)
+        cross = n_leg + n_bay + np.arange(n_legs * n_bays)
+        near = self._around().transpose(1, 2, 0).reshape(-1, 4) - n_leg  # four nodes of the bays for each crossing
+        rows, cols = np.broadcast_arrays(
+            3 * cross[:, None, None, None] + np.arange(3)[:, None, None], 3 * near[:, None, :, None] + np.arange(3)
+        )
+        self._bay_links = np.r_[3 * n_leg + np.arange(3 * n_bay), rows.ravel()], np.r_[np.arange(3 * n_bay), cols.ravel()]
+        self.declare_partials("jacket_nodes", "bay_nodes", rows=self._bay_links[0], cols=self._bay_links[1])
+
+        # Elements that a diameter or thickness belongs to, and its position in the input
+        braces = np.flatnonzero((self._tube > 0) & (self._tube <= n_bays))
+        legs = np.flatnonzero(self._tube == 0)
+        self._tubes = {"leg": (legs, np.zeros(legs.size, dtype=int)), "brace": (braces, self._tube[braces] - 1)}
+        self._sizes = [("leg_diameter", "leg", "D"), ("leg_thickness", "leg", "t")]
+        self._sizes += [("brace_diameters", "brace", "D"), ("brace_thicknesses", "brace", "t")]
+        for wrt, member, x in self._sizes:
+            rows, cols = self._tubes[member]
+            self.declare_partials("jacket_elem_" + x, wrt, rows=rows, cols=cols, val=1.0)
+            self.declare_partials(["jacket_elem_" + k for k in ("A", "Asx", "Asy", "Ixx", "Iyy", "J0")], wrt, rows=rows, cols=cols)
+        materials = {"E": "E_mat", "G": "G_mat", "rho": "rho_mat", "sigma_y": "sigma_y_mat"}
+        for of, wrt in materials.items():  # which material it is, is only known later
+            self.declare_partials("jacket_elem_" + of, wrt)
+        self.declare_partials("jacket_elem_L", nodes)
+        sizes = [wrt for wrt, _, _ in self._sizes]
+        self.declare_partials(["jacket_mass", "structural_mass"], nodes + sizes + ["rho_mat", "jacket_mass_user"])
+        self.declare_partials("structural_mass", "tower_mass", val=1.0)
+
+        self._wrt = nodes + sizes + ["E_mat", "G_mat", "rho_mat"]
+        self._wrt += ["turbine_" + k for k in ("F", "M", "mass", "cg", "I")]
+        self._wrt += ["transition_piece_mass", "transition_piece_I", "gravity_foundation_mass", "gravity_foundation_I"]
+        of = ["f1", "f2", "structural_frequencies", "jacket_deflection", "top_deflection", "jacket_base_F", "jacket_base_M"]
+        self.declare_partials(of + ["jacket_" + name for name in FORCES], self._wrt)
+
+    def _around(self):
+        """Nodes at the ends of the two braces of each crossing, (4, legs, bays): one brace from the first to the second, the
+        other from the third to the fourth."""
+        bay, after = self._bay, np.roll(self._bay, -1, axis=0)
+        return np.stack((bay[:, :-1], after[:, 1:], after[:, :-1], bay[:, 1:]))
+
+    def _crossings(self, bay_nodes):
+        """Positions of the crossings (legs, bays, 3), and their derivatives with respect to the four nodes of _around, in an
+        array (legs, bays, 3, 4, 3)."""
+        n1, n2, n3, n4 = bay_nodes.reshape(-1, 3)[self._around() - self._leg.size]
+        dot = lambda a, b: np.sum(a * b, axis=-1)[..., np.newaxis]
+        # n4 + alpha * (n3 - n4) = n2 + alpha * (n1 - n2) in all three directions
+        across = (n1 - n2) - (n3 - n4)
+        size = dot(across, across)
+        alpha = dot(n4 - n2, across) / size
+        q, w = (n4 - n2 - 2 * alpha * across) / size, across / size
+        slope = np.stack((q, -q - w, -q, q + w), axis=-2)  # of alpha
+        share = np.stack((0 * alpha, 0 * alpha, alpha, 1 - alpha), axis=-2)
+        J = (n3 - n4)[..., :, None, None] * slope[..., None, :, :] + np.eye(3)[:, None, :] * share[..., None, :, :]
+        return n4 + alpha * (n3 - n4), J
+
+    def _elements(self, inputs, discrete_inputs):
+        """Positions of all nodes, and properties of all elements by name."""
+        opt = self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]
+        n_legs = opt["n_legs"]
+        leg_nodes, bay_nodes = inputs["leg_nodes"], inputs["bay_nodes"]
+        ghost = np.mean(leg_nodes[:, -1, :], axis=0) + np.array([0.0, 0.0, 2.0])  # two meters above the legs
+        cross = self._crossings(bay_nodes)[0]
+        xyz = np.vstack((leg_nodes.reshape(-1, 3), bay_nodes.reshape(-1, 3), cross.reshape(-1, 3), ghost))
+
+        D = np.r_[inputs["leg_diameter"], inputs["brace_diameters"], 1.0e-2][self._tube]
+        t = np.r_[inputs["leg_thickness"], inputs["brace_thicknesses"], 1.0e-3][self._tube]
+        tube = cs.Tube(D, t)
+        e = {"D": D, "t": t, "A": tube.Area}
+        e.update({k: getattr(tube, k) for k in ("Asx", "Asy", "Ixx", "Iyy", "J0")})
+        e["L"] = np.sqrt(np.sum((xyz[self._conn[:, 1]] - xyz[self._conn[:, 0]]) ** 2, axis=1))
+
+        # Grab material information; generally steel will be used.  The ghost members are rigid and light
+        imat = discrete_inputs["material_names"].index(opt["material"])
+        ones = np.ones(len(D))
+        e["E"], e["G"] = np.mean(inputs["E_mat"][imat]) * ones, np.mean(inputs["G_mat"][imat]) * ones
+        e["rho"], e["sigma_y"] = inputs["rho_mat"][imat] * ones, inputs["sigma_y_mat"][imat] * ones
+        for k, factor in self.GHOST.items():
+            e[k][-n_legs:] *= factor
+        e["rho"][-n_legs:] = 1.0e-2
+        return xyz, e
+
+    def model(self, inputs, xyz, e):
+        """The model of gradframe, with the feet of the legs fixed."""
+        opt = self.options["modeling_options"]["WISDEM"]
+        n = len(xyz)
+        section = np.stack([e[k] for k in ("A", "Asy", "Asx", "J0", "Iyy", "Ixx", "E", "G", "rho")], axis=1)
+
+        # The weight of the turbine is in its loads.  The other masses have weight
+        mass, cg = inputs["turbine_mass"][0], inputs["turbine_cg"]
+        masses = np.zeros((3, 10))
+        masses[0, :], self._turbine_partials = mass_about_node(mass, cg, inputs["turbine_I"])
+        for i, name in ((1, "transition_piece_"), (2, "gravity_foundation_")):
+            masses[i, 0], masses[i, 4:] = inputs[name + "mass"][0], inputs[name + "I"]
+        weight = np.array([0.0, 0.0, gravity]) * mass
+
+        cases = []
+        for k in range(opt["n_dlc"]):
+            force = np.zeros((n, 6))
+            force[-1, :3] = inputs["turbine_F"][:, k] + weight
+            force[-1, 3:] = inputs["turbine_M"][:, k] + np.cross(cg, weight)
+            cases.append(dict(gravity=np.array([0.0, 0.0, -gravity]), node_force=force))
+
+        frame3dd_opt = opt["FixedBottomSE"]["frame3dd"]
+        return frame_model(
+            xyz, self._conn, section, {int(i): "all" for i in self._leg[:, 0]}, masses=([n - 1, n - 1, 0], masses), cases=cases,
+            shear=bool(frame3dd_opt["shear"]), geometric=bool(frame3dd_opt["geom"]),
+        )  # fmt: skip
+
+    def draw(self, xyz):
+        """Save a figure of the frame."""
+        import matplotlib.pyplot as plt
+
+        fig = plt.figure()
+        ax = fig.add_subplot(111, projection="3d")
+        for ends in xyz[self._conn]:
+            ax.plot(*ends.T, "b-")
+        ax.plot(*xyz.T, ".k", markersize=10)
+        fig.savefig("frame3dd_{}.png".format(self.idx))
+        plt.close(fig)
+        self.idx += 1
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
-        mod_opt = self.options["modeling_options"]
-        n_dlc = mod_opt["WISDEM"]["n_dlc"]
-        n_legs = mod_opt["WISDEM"]["FixedBottomSE"]["n_legs"]
-        n_bays = mod_opt["WISDEM"]["FixedBottomSE"]["n_bays"]
-        x_mb = mod_opt["WISDEM"]["FixedBottomSE"]["mud_brace"]
-        material_name = mod_opt["WISDEM"]["FixedBottomSE"]["material"]
-
-        leg_nodes = inputs["leg_nodes"]
-        bay_nodes = inputs["bay_nodes"]
-
-        # Add center of x joint nodes, in between bay members.
-        x_nodes = np.zeros((n_legs, n_bays, 3))
-        for jdx in range(n_bays):
-            for idx in range(n_legs):
-                n1 = bay_nodes[idx, jdx]
-                n2 = bay_nodes[(idx + 1) % n_legs, (jdx + 1) % (n_bays + 1)]
-
-                n3 = bay_nodes[(idx + 1) % n_legs, jdx]
-                n4 = bay_nodes[idx, (jdx + 1) % (n_bays + 1)]
-
-                # n4 + alpha * (n3 - n4) = n2 + alpha * (n1 - n2) in all three directions
-                across = (n1 - n2) - (n3 - n4)
-                alpha = np.dot(n4 - n2, across) / np.dot(across, across)
-                new_node = n4 + alpha * (n3 - n4)
-                x_nodes[idx, jdx, :] = new_node
-
-        # Add ghost node for transition piece
-        ghost_nodes = np.mean(leg_nodes[:, -1, :], axis=0)
-        ghost_nodes[2] += 2.0  # add two meters in the z-direction
-        ghost_nodes = ghost_nodes.reshape(1, 1, 3)
-
-        # Concatenate all nodal information together
-        xyz = np.vstack(
-            (leg_nodes.reshape(-1, 3), bay_nodes.reshape(-1, 3), x_nodes.reshape(-1, 3), ghost_nodes.reshape(-1, 3))
-        )
-        n = xyz.shape[0]
-        node_indices = np.arange(1, n + 1)
-        r = np.zeros(n)
-        nodes = pyframe3dd.NodeData(node_indices, xyz[:, 0], xyz[:, 1], xyz[:, 2], r)
+        opt = self.options["modeling_options"]["WISDEM"]
+        n_legs = opt["FixedBottomSE"]["n_legs"]
+        xyz, e = self._elements(inputs, discrete_inputs)
         outputs["jacket_nodes"] = xyz
-
-        # Create arrays to later reference the indices for each node. Needed because
-        # Frame3DD expects a singular nodal array but we want to keep information
-        # about which nodes belong to the legs, bays, or ghost nodes.
-        leg_indices = node_indices[: leg_nodes.size // 3].reshape((n_legs, n_bays + 2))
-        bay_indices = node_indices[leg_nodes.size // 3 : leg_nodes.size // 3 + bay_nodes.size // 3].reshape(
-            (n_legs, n_bays + 1)
-        )
-        x_indices = node_indices[leg_nodes.size // 3 + bay_nodes.size // 3 : -1].reshape((n_legs, n_bays))
-        ghost_indices = np.atleast_2d(node_indices[-1])
-
-        rnode = np.array(leg_indices[:, 0], dtype=np.int_)
-        kx = ky = kz = ktx = kty = ktz = np.array([RIGID] * len(rnode))
-        reactions = pyframe3dd.ReactionData(rnode, kx, ky, kz, ktx, kty, ktz, rigid=RIGID)
-        outputs["leg_indices"] = rnode
-        # ------ frame element data ------------
-
-        self.num_elements = 0
-        self.N1 = []
-        self.N2 = []
-        self.L = []
-        self.D = []
-        self.t = []
-        self.Area = []
-        self.Asx = []
-        self.Asy = []
-        self.J0 = []
-        self.Ixx = []
-        self.Iyy = []
-        self.vol = []
-
-        # Helper function to add an element to all relevant lists.
-        def add_element(n1_nodes, n1_indices, n2_nodes, n2_indices, itube, idx1, idx2, idx3, idx4):
-            n1 = n1_nodes[idx1, idx2]
-            n2 = n2_nodes[idx3, idx4]
-            self.N1.append(n1_indices[idx1, idx2])
-            self.N2.append(n2_indices[idx3, idx4])
-            length = np.linalg.norm(n2 - n1)
-            self.L.append(length)
-            self.D.append(itube.D)
-            self.t.append(itube.t)
-            self.Area.append(itube.Area)
-            self.Asx.append(itube.Asx)
-            self.Asy.append(itube.Asy)
-            self.J0.append(itube.J0)
-            self.Ixx.append(itube.Ixx)
-            self.Iyy.append(itube.Iyy)
-            self.vol.append(itube.Area * length)
-            self.num_elements += 1
-
-        # Naive for loops to make sure we get indexing right.
-        # Could vectorize later as needed.
-
-        # Add leg members.
-        for jdx in range(n_bays + 1):
-            itube = cs.Tube(np.scalar(inputs["leg_diameter"][0]), np.scalar(inputs["leg_thickness"][0]))
-            for idx in range(n_legs):
-                add_element(leg_nodes, leg_indices, bay_nodes, bay_indices, itube, idx, jdx, idx, jdx)
-                add_element(bay_nodes, bay_indices, leg_nodes, leg_indices, itube, idx, jdx, idx, jdx + 1)
-
-        # Add brace (x-joint) members
-        for jdx in range(n_bays):
-            itube = cs.Tube(inputs["brace_diameters"][jdx], inputs["brace_thicknesses"][jdx])
-            for idx in range(n_legs):
-                add_element(bay_nodes, bay_indices, x_nodes, x_indices, itube, idx, jdx, idx, jdx)
-                add_element(
-                    x_nodes,
-                    x_indices,
-                    bay_nodes,
-                    bay_indices,
-                    itube,
-                    idx,
-                    jdx,
-                    (idx + 1) % n_legs,
-                    (jdx + 1) % (n_bays + 1),
-                )
-
-                add_element(bay_nodes, bay_indices, x_nodes, x_indices, itube, (idx + 1) % n_legs, jdx, idx, jdx)
-                add_element(
-                    x_nodes,
-                    x_indices,
-                    bay_nodes,
-                    bay_indices,
-                    itube,
-                    idx,
-                    jdx,
-                    idx,
-                    (jdx + 1) % (n_bays + 1),
-                )
-
-        # Add mud brace if boolean True
-        if x_mb:
-            itube = cs.Tube(inputs["brace_diameters"][0], inputs["brace_thicknesses"][0])
-            for idx in range(n_legs):
-                add_element(bay_nodes, bay_indices, bay_nodes, bay_indices, itube, idx, 0, (idx + 1) % n_legs, 0)
-
-        # Add ghost point where we add the turbine_F and M as well as transition mass
-        itube = cs.Tube(1.0e-2, 1.0e-3)
-        for idx in range(n_legs):
-            add_element(leg_nodes, leg_indices, ghost_nodes, ghost_indices, itube, idx, -1, 0, 0)
-
-        # Grab material information; generally steel will be used
-        imat = discrete_inputs["material_names"].index(material_name)
-        E = [np.mean(inputs["E_mat"][imat])] * self.num_elements
-        G = [np.mean(inputs["G_mat"][imat])] * self.num_elements
-        rho = [inputs["rho_mat"][imat]] * self.num_elements
-
-        # Convert all lists to arrays
-        Area = np.squeeze(np.array(self.Area))
-        Asx = np.squeeze(np.array(self.Asx))
-        Asy = np.squeeze(np.array(self.Asy))
-        J0 = np.squeeze(np.array(self.J0))
-        Ixx = np.squeeze(np.array(self.Ixx))
-        Iyy = np.squeeze(np.array(self.Iyy))
-        L = np.squeeze(np.array(self.L))
-        D = np.squeeze(np.array(self.D))
-        t = np.squeeze(np.array(self.t))
-        E = np.squeeze(np.array(E))
-        G = np.squeeze(np.array(G))
-        rho = np.squeeze(np.array(rho))
-        N1 = self.N1
-        N2 = self.N2
-
-        # Modify last n_legs elements to make them rigid due to the ghost node
-        E[-n_legs:] *= 1.0e8
-        G[-n_legs:] *= 1.0e8
-        rho[-n_legs:] = 1.0e-2
-
-        outputs["jacket_elem_N"] = connect_mat = np.c_[N1, N2] - 1  # Storing as 0-indexed
-        outputs["jacket_elem_L"] = L
-        outputs["jacket_elem_D"] = D
-        outputs["jacket_elem_t"] = t
-        outputs["jacket_elem_A"] = Area
-        outputs["jacket_elem_Asx"] = Asx
-        outputs["jacket_elem_Asy"] = Asy
-        outputs["jacket_elem_Ixx"] = Ixx
-        outputs["jacket_elem_Iyy"] = Iyy
-        outputs["jacket_elem_J0"] = J0
-        outputs["jacket_elem_E"] = E
-        outputs["jacket_elem_G"] = G
-        outputs["jacket_elem_rho"] = rho
-        outputs["jacket_elem_sigma_y"] = inputs["sigma_y_mat"][imat]
+        outputs["leg_indices"] = self._leg[:, 0] + 1  # counted from 1
+        outputs["jacket_elem_N"] = self._conn  # counted from 0
+        for k, v in e.items():
+            outputs["jacket_elem_" + k] = v
         outputs["jacket_elem_qdyn"] = 1.0e2  # hardcoded value for now
-        outputs["jacket_elem_sigma_y"][-n_legs:] *= 1e6
         outputs["jacket_elem_qdyn"][-n_legs:] *= 1e4
-
-        element = np.arange(1, self.num_elements + 1)
-        roll = np.zeros(self.num_elements)
-
-        elements = pyframe3dd.ElementData(element, N1, N2, Area, Asx, Asy, J0, Ixx, Iyy, E, G, roll, rho)
 
         # Populate mass and cost outputs
         # TODO: Is there an "outfitting" factor for jackets.  Seems like it would be much smaller than monopiles
-        m_jack_user = np.scalar(inputs["jacket_mass_user"][0])
-        m_jack = np.sum(Area[:-n_legs] * rho[:-n_legs] * L[:-n_legs])
-        outputs["jacket_mass"] = m_jack_user if m_jack_user > 0.0 else m_jack
+        m_user = inputs["jacket_mass_user"][0]
+        m_jack = np.sum((e["A"] * e["rho"] * e["L"])[:-n_legs])
+        outputs["jacket_mass"] = m_user if np.real(m_user) > 0.0 else m_jack
         outputs["structural_mass"] = outputs["jacket_mass"] + inputs["tower_mass"]
 
-        # ------ options ------------
-        dx = -1.0
-        options = pyframe3dd.Options(
-            mod_opt["WISDEM"]["FixedBottomSE"]["frame3dd"]["shear"],
-            mod_opt["WISDEM"]["FixedBottomSE"]["frame3dd"]["geom"],
-            dx,
-        )
-        # -----------------------------------
+        if opt["FixedBottomSE"]["save_truss_figures"] and not self.under_approx and not np.iscomplexobj(xyz):
+            self.draw(xyz)
 
-        # initialize frame3dd object
-        self.frame = pyframe3dd.Frame(nodes, reactions, elements, options)
-
-        if mod_opt["WISDEM"]["FixedBottomSE"]["save_truss_figures"]:
-            if not self.under_approx:
-                self.frame.draw(savefig=True, fig_idx=self.idx)
-                self.idx += 1
-
-        # ------- enable dynamic analysis ----------
-        Mmethod = 1
-        lump = 0
-        shift = 0.0
-        # Run twice the number of modes to ensure that we can ignore the torsional modes and still get the desired number of fore-aft, side-side modes
-        self.frame.enableDynamics(2 * NFREQ, Mmethod, lump, 1e-4, shift)
-        # ----------------------------
-
-        # ------ static load case 1 ------------
-        # gravity in the X, Y, Z, directions (global)
-        gx = 0.0
-        gy = 0.0
-        gz = -gravity
-
-        for k in range(n_dlc):
-            load_obj = pyframe3dd.StaticLoadCase(gx, gy, gz)
-
-            # Prepare point forces at transition node
-            turb_F = inputs["turbine_F"][:, k]
-            turb_M = inputs["turbine_M"][:, k]
-            load_obj.changePointLoads(
-                np.array([n], dtype=np.int_),
-                np.array([turb_F[0]]).flatten(),
-                np.array([turb_F[1]]).flatten(),
-                np.array([turb_F[2]]).flatten(),
-                np.array([turb_M[0]]).flatten(),
-                np.array([turb_M[1]]).flatten(),
-                np.array([turb_M[2]]).flatten(),
-            )
-
-            # # trapezoidally distributed loads
-            # xx1 = xy1 = xz1 = np.zeros(ielem.size)
-            # xx2 = xy2 = xz2 = 0.99 * L  # multiply slightly less than unity b.c. of precision
-            # wx1 = inputs["jacket_elem_Px1"][:nelem, k]
-            # wx2 = inputs["jacket_elem_Px2"][:nelem, k]
-            # wy1 = inputs["jacket_elem_Py1"][:nelem, k]
-            # wy2 = inputs["jacket_elem_Py2"][:nelem, k]
-            # wz1 = inputs["jacket_elem_Pz1"][:nelem, k]
-            # wz2 = inputs["jacket_elem_Pz2"][:nelem, k]
-            # load_obj.changeTrapezoidalLoads(ielem, xx1, xx2, wx1, wx2, xy1, xy2, wy1, wy2, xz1, xz2, wz1, wz2)
-
-            # Add the load case and run
-            self.frame.addLoadCase(load_obj)
-
-        # ------ add extra mass ------------
-        # Prepare transition piece, and gravity foundation (if any applicable) for "extra node mass"
-        # Turbine mass added for modal analysis only- gravity loads accounted for in point force
-        m_trans = np.scalar(inputs["transition_piece_mass"][0])
-        I_trans = inputs["transition_piece_I"].flatten()
-        m_grav = np.scalar(inputs["gravity_foundation_mass"][0])
-        I_grav = inputs["gravity_foundation_I"].flatten()
-        m_turb = np.scalar(inputs["turbine_mass"][0])
-        cg_turb = inputs["turbine_cg"].flatten()
-        I_turb = inputs["turbine_I"].flatten()
-        midx = np.array([n, n, 1], dtype=np.int_)  # the last node is the ghost node of the transition piece
-        m_add = np.array([m_turb, m_trans, m_grav])
-        mI = np.c_[I_turb, I_trans, I_grav]
-        mrho = np.c_[cg_turb, np.zeros(3), np.zeros(3)]
-        add_gravity = [False, True, True]
-        self.frame.changeExtraNodeMass(
-            midx,
-            m_add,
-            mI[0, :],
-            mI[1, :],
-            mI[2, :],
-            mI[3, :],
-            mI[4, :],
-            mI[5, :],
-            mrho[0, :],
-            mrho[1, :],
-            mrho[2, :],
-            add_gravity,
-        )
-
-        # self.frame.write("jacket.3dd")
-        # self.frame.draw()
-        displacements, forces, reactions, internalForces, mass, modal = self.frame.run()
-
-        # natural frequncies
-        outputs["f1"] = modal.freq[0]
-        outputs["f2"] = modal.freq[1]
-        outputs["structural_frequencies"] = modal.freq[:NFREQ]
-
-        # deflections due to loading (from cylinder top and wind/wave loads)
-        outputs["jacket_deflection"] = np.sqrt(displacements.dx**2 + displacements.dy**2).T
+        self.frame = model = self.model(inputs, xyz, e)
+        for k in range(opt["n_dlc"]):
+            static = model.static(k)
+            # deflections due to loading (from cylinder top and wind/wave loads)
+            outputs["jacket_deflection"][:, k] = np.sqrt(static.disp[:, 0] ** 2 + static.disp[:, 1] ** 2)
+            base = -np.sum(static.reactions[self._leg[:, 0]], axis=0)
+            outputs["jacket_base_F"][:, k], outputs["jacket_base_M"][:, k] = base[:3], base[3:]
+            for name, (i, sign) in FORCES.items():
+                outputs["jacket_" + name][:, k] = sign * static.end_forces[:, i]
         outputs["top_deflection"] = outputs["jacket_deflection"][-1, :]
 
-        # Determine reaction forces
-        outputs["jacket_base_F"] = -np.c_[
-            reactions.Fx.sum(axis=1), reactions.Fy.sum(axis=1), reactions.Fz.sum(axis=1)
-        ].T
-        outputs["jacket_base_M"] = -np.c_[
-            reactions.Mxx.sum(axis=1), reactions.Myy.sum(axis=1), reactions.Mzz.sum(axis=1)
-        ].T
+        # Modes about the state of the last load case
+        found = model.modes(NFREQ, case=opt["n_dlc"] - 1).freq[:NFREQ]
+        freq = np.zeros(NFREQ)
+        freq[: len(found)] = found
+        outputs["structural_frequencies"] = freq
+        outputs["f1"], outputs["f2"] = freq[0], freq[1]
 
-        for ic in range(n_dlc):
-            # Forces and moments along the structure
-            outputs["jacket_Fz"][:, ic] = forces.Nx[ic, 1::2]
-            outputs["jacket_Vx"][:, ic] = -forces.Vz[ic, 1::2]
-            outputs["jacket_Vy"][:, ic] = forces.Vy[ic, 1::2]
-            outputs["jacket_Mxx"][:, ic] = -forces.Mzz[ic, 1::2]
-            outputs["jacket_Myy"][:, ic] = forces.Myy[ic, 1::2]
-            outputs["jacket_Mzz"][:, ic] = forces.Txx[ic, 1::2]
+    def links(self, model, inputs, imat, slopes, bay_values):
+        """How the arrays of the model depend on the inputs."""
+        n_dlc = self.options["modeling_options"]["WISDEM"]["n_dlc"]
+        n_legs = len(self._leg)
+        links = Links(model)
+        rows, cols, val = self._leg_links
+        links.add("xyz", (rows // 3, rows % 3), "leg_nodes", cols, val)
+        rows, cols = self._bay_links
+        links.add("xyz", (rows // 3, rows % 3), "bay_nodes", cols, bay_values)
+        names = {"A": "A", "Asy": "Asy", "Asx": "Asz", "J0": "J", "Iyy": "Iy", "Ixx": "Iz"}
+        for wrt, member, x in self._sizes:
+            elem, cols = self._tubes[member]
+            for name, column in names.items():
+                links.add("section", (elem, SECTION[column]), wrt, cols, slopes[x][name][elem])
+        elem = np.arange(len(self._conn))
+        for name in ("E", "G"):  # the mean of three directions
+            factor = np.where(elem < len(elem) - n_legs, 1.0, self.GHOST[name]) / 3
+            links.add("section", (elem[:, np.newaxis], SECTION[name]), name + "_mat", 3 * imat + np.arange(3), factor[:, np.newaxis])
+        links.add("section", (elem[:-n_legs], SECTION["rho"]), "rho_mat", imat)
+
+        for name, first, size in (("mass", 0, 1), ("cg", 1, 3), ("I", 4, 6)):
+            J = self._turbine_partials[:, first : first + size]
+            links.add("point_mass", (0, np.arange(10)[:, np.newaxis]), "turbine_" + name, np.arange(size), J)
+        for i, name in ((1, "transition_piece_"), (2, "gravity_foundation_")):
+            links.add("point_mass", (i, 0), name + "mass", 0)
+            links.add("point_mass", (i, np.arange(4, 10)), name + "I", np.arange(6))
+        weight, (x, y, _) = inputs["turbine_mass"][0] * gravity, inputs["turbine_cg"]
+        for k in range(n_dlc):
+            force = "case{}.node_force".format(k)
+            links.add(force, (-1, np.arange(3)), "turbine_F", np.arange(3) * n_dlc + k)
+            links.add(force, (-1, np.arange(3, 6)), "turbine_M", np.arange(3) * n_dlc + k)
+            links.add(force, (-1, np.arange(2, 5)), "turbine_mass", 0, gravity * np.array([1.0, y, -x]))
+            links.add(force, (-1, np.array([3, 4])), "turbine_cg", np.array([1, 0]), np.array([weight, -weight]))
+        return links
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        opt = self.options["modeling_options"]["WISDEM"]
+        n_legs, n_dlc = opt["FixedBottomSE"]["n_legs"], opt["n_dlc"]
+        imat = discrete_inputs["material_names"].index(opt["FixedBottomSE"]["material"])
+        xyz, e = self._elements(inputs, discrete_inputs)
+        n, n_elem = len(xyz), len(self._conn)
+
+        J = self._crossings(inputs["bay_nodes"])[1]
+        bay_values = np.r_[np.ones(inputs["bay_nodes"].size), J.ravel()]
+        partials["jacket_nodes", "bay_nodes"] = bay_values
+
+        # Properties of the tubes, whose formulas have no other terms than powers and quotients
+        slopes = {}
+        for x, tube in (("D", cs.Tube(e["D"] + 1j * STEP, e["t"])), ("t", cs.Tube(e["D"], e["t"] + 1j * STEP))):
+            slopes[x] = {k: np.imag(getattr(tube, k)) / STEP for k in ("Asx", "Asy", "Ixx", "Iyy", "J0")}
+            slopes[x]["A"] = np.imag(tube.Area) / STEP
+        for wrt, member, x in self._sizes:
+            for k, v in slopes[x].items():
+                partials["jacket_elem_" + k, wrt] = v[self._tubes[member][0]]
+
+        for of, wrt in (("E", "E_mat"), ("G", "G_mat"), ("sigma_y", "sigma_y_mat"), ("rho", "rho_mat")):
+            factor = np.ones(n_elem)
+            factor[-n_legs:] = self.GHOST.get(of, 0.0)
+            width = inputs[wrt].size // len(inputs["rho_mat"])
+            v = np.zeros((n_elem, inputs[wrt].size))
+            v[:, width * imat : width * (imat + 1)] = factor[:, np.newaxis] / width
+            partials["jacket_elem_" + of, wrt] = v
+
+        # Lengths, and mass
+        elem = np.arange(n_elem)
+        unit = (xyz[self._conn[:, 1]] - xyz[self._conn[:, 0]]) / e["L"][:, np.newaxis]
+        dL = np.zeros((n_elem, n, 3))
+        dL[elem, self._conn[:, 0]], dL[elem, self._conn[:, 1]] = -unit, unit
+        dL = dL.reshape(n_elem, 3 * n)
+        mass = {}
+        for wrt, rows, cols, val in (("leg_nodes", *self._leg_links), ("bay_nodes", *self._bay_links, bay_values)):
+            v = np.zeros((n_elem, inputs[wrt].size))
+            np.add.at(v.T, cols, (dL[:, rows] * val).T)
+            partials["jacket_elem_L", wrt] = v
+            mass[wrt] = (e["A"] * e["rho"])[:-n_legs] @ v[:-n_legs]
+        for wrt, member, x in self._sizes:
+            rows, cols = self._tubes[member]
+            mass[wrt] = np.zeros(inputs[wrt].size)
+            np.add.at(mass[wrt], cols, (slopes[x]["A"] * e["rho"] * e["L"])[rows])
+        mass["rho_mat"] = np.zeros(inputs["rho_mat"].size)
+        mass["rho_mat"][imat] = np.sum((e["A"] * e["L"])[:-n_legs])
+        user = inputs["jacket_mass_user"][0] > 0.0
+        for wrt, v in mass.items():
+            partials["jacket_mass", wrt] = partials["structural_mass", wrt] = 0.0 if user else v
+        partials["jacket_mass", "jacket_mass_user"] = partials["structural_mass", "jacket_mass_user"] = float(user)
+
+        model = self.model(inputs, xyz, e)
+        states = [model.static(k) for k in range(n_dlc)]
+        n_freq = min(NFREQ, len(model.modes(NFREQ, case=n_dlc - 1).freq))
+        of = ["case{}.{}".format(k, v) for k in range(n_dlc) for v in ("disp", "reactions", "end_forces")] + ["freq", "mass"]
+        J = self.links(model, inputs, imat, slopes, bay_values).jacobian(of, {k: inputs[k].size for k in inputs})
+        for wrt in self._wrt:
+            size = inputs[wrt].size
+            deflection = np.zeros((n, n_dlc, size))
+            # The sum of the reactions is that of the loads and weights, without the rounding errors of the stiff ghost members
+            dF = np.zeros((3, n_dlc, size))
+            if wrt == "turbine_F":
+                dF += np.eye(3 * n_dlc).reshape(dF.shape)
+            elif wrt != "turbine_mass":  # its weight is in the loads
+                dF[2, :, :] = -gravity * J["mass", wrt]
+            partials["jacket_base_F", wrt] = dF.reshape(-1, size)
+            for k, static in enumerate(states):
+                case = "case{}.".format(k)
+                deflection[:, k, :] = lateral_partials(static.disp, J[case + "disp", wrt])
+                reactions = J[case + "reactions", wrt].reshape(n, 6, size)[self._leg[:, 0]]
+                partials["jacket_base_M", wrt][k::n_dlc] = -np.sum(reactions[:, 3:], axis=0)
+                for name, (i, sign) in FORCES.items():
+                    partials["jacket_" + name, wrt][k::n_dlc] = sign * J[case + "end_forces", wrt][i::12]
+            partials["jacket_deflection", wrt] = deflection.reshape(-1, size)
+            partials["top_deflection", wrt] = deflection[-1]
+            freq = np.zeros((NFREQ, size))
+            freq[:n_freq] = J["freq", wrt][:n_freq]
+            partials["structural_frequencies", wrt] = freq
+            partials["f1", wrt], partials["f2", wrt] = freq[0], freq[1]
 
 
 class JacketPost(ExplicitComponent):
@@ -545,6 +583,9 @@ class JacketPost(ExplicitComponent):
     This component computes the stress and buckling utilization values
     for the jacket structure based on the loading computed by Frame3DD.
     """
+
+    SECTION = ["jacket_elem_" + k for k in ("L", "D", "t", "A", "Asx", "Iyy", "J0", "E", "G", "sigma_y")]
+    LOADS = ["jacket_elem_qdyn"] + ["jacket_" + k for k in ("Fz", "Vx", "Vy", "Mxx", "Myy", "Mzz")]
 
     def initialize(self):
         self.options.declare("modeling_options")
@@ -588,58 +629,132 @@ class JacketPost(ExplicitComponent):
         self.add_output("constr_shell_buckling", np.ones((n_elem - n_legs, n_dlc)))
         self.add_output("constr_global_buckling", np.ones((n_elem - n_legs, n_dlc)))
 
-    def compute(self, inputs, outputs):
-        # Unpack some variables
-        mod_opt = self.options["modeling_options"]
-        n_dlc = mod_opt["WISDEM"]["n_dlc"]
-        n_legs = mod_opt["WISDEM"]["FixedBottomSE"]["n_legs"]
-        gamma_f = mod_opt["WISDEM"]["FixedBottomSE"]["gamma_f"]
-        gamma_m = mod_opt["WISDEM"]["FixedBottomSE"]["gamma_m"]
-        gamma_n = mod_opt["WISDEM"]["FixedBottomSE"]["gamma_n"]
-        gamma_b = mod_opt["WISDEM"]["FixedBottomSE"]["gamma_b"]
-
-        d = inputs["jacket_elem_D"]
-        t = inputs["jacket_elem_t"]
-        h = inputs["jacket_elem_L"]
-        Az = inputs["jacket_elem_A"]
-        Asx = inputs["jacket_elem_Asx"]
-        Jz = inputs["jacket_elem_J0"]
-        Iyy = inputs["jacket_elem_Iyy"]
-        sigy = inputs["jacket_elem_sigma_y"]
-        E = inputs["jacket_elem_E"]
-        G = inputs["jacket_elem_G"]
-        qdyn = inputs["jacket_elem_qdyn"]
+    def _checks(self, inputs):
+        """Stress utilization, buckling check, and what it takes: axial force, bending moment, hoop stress and shear stress."""
+        opt = self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]
+        d, t, h, Az, Asx, Jz, Iyy, sigy, E, G = (
+            inputs["jacket_elem_" + k] for k in ("D", "t", "L", "A", "Asx", "J0", "Iyy", "sigma_y", "E", "G")
+        )
         r = 0.5 * d
 
         # Get loads from Framee3dd/OpenFAST
-        Fz = inputs["jacket_Fz"]
-        Vx = inputs["jacket_Vx"]
-        Vy = inputs["jacket_Vy"]
-        Mxx = inputs["jacket_Mxx"]
-        Myy = inputs["jacket_Myy"]
-        Mzz = inputs["jacket_Mzz"]
-
+        Fz, Vx, Vy, Mxx, Myy, Mzz = (inputs["jacket_" + k] for k in ("Fz", "Vx", "Vy", "Mxx", "Myy", "Mzz"))
         M = np.sqrt(Mxx**2 + Myy**2)
         V = np.sqrt(Vx**2 + Vy**2)
 
         # See http://svn.code.sourceforge.net/p/frame3dd/code/trunk/doc/Frame3DD-manual.html#structuralmodeling
-        # print(Fz.shape, Az.shape, M.shape, r.shape, Iyy.shape)
         axial_stress = Fz / Az[:, np.newaxis] + M * (r / Iyy)[:, np.newaxis]
         shear_stress = np.abs(Mzz) / (Jz * r)[:, np.newaxis] + V / Asx[:, np.newaxis]
-        hoop_stress = -qdyn * ((r - 0.5 * t) / t)[:, np.newaxis]  # util_con.hoopStress(d, t, qdyn)
-        outputs["constr_stress"] = util_con.TubevonMisesStressUtilization(
-            axial_stress, hoop_stress, shear_stress, gamma_f * gamma_m * gamma_n, sigy.reshape((-1, 1))
-        )[:-n_legs]
+        hoop_stress = -inputs["jacket_elem_qdyn"] * ((r - 0.5 * t) / t)[:, np.newaxis]  # util_con.hoopStress(d, t, qdyn)
+        stress = util_con.TubevonMisesStressUtilization(
+            axial_stress, hoop_stress, shear_stress, opt["gamma_f"] * opt["gamma_m"] * opt["gamma_n"], sigy.reshape((-1, 1))
+        )
 
         # Use DNV-GL CP202 Method
-        check = util_dnvgl.CylinderBuckling(h, d, t, E=E, G=G, sigma_y=sigy, gamma=gamma_f * gamma_b)
-        for k in range(n_dlc):
-            results = check.run_buckling_checks(
-                Fz[:, k], M[:, k], hoop_stress[:, k], shear_stress[:, k]
-            )
+        check = util_dnvgl.CylinderBuckling(h, d, t, E=E, G=G, sigma_y=sigy, gamma=opt["gamma_f"] * opt["gamma_b"])
+        return stress, check, (Fz, M, hoop_stress, shear_stress)
 
+    def compute(self, inputs, outputs):
+        n_legs = self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]["n_legs"]
+        stress, check, loads = self._checks(inputs)
+        outputs["constr_stress"] = stress[:-n_legs]
+        for k in range(stress.shape[1]):
+            results = check.run_buckling_checks(*(v[:, k] for v in loads))
             outputs["constr_shell_buckling"][:, k] = results["Shell"][:-n_legs]
             outputs["constr_global_buckling"][:, k] = results["Global"][:-n_legs]
+
+    def setup_partials(self):
+        opt = self.options["modeling_options"]["WISDEM"]
+        n_dlc, n_legs = opt["n_dlc"], opt["FixedBottomSE"]["n_legs"]
+        n_elem = self._var_rel2meta["jacket_elem_L"]["shape"][0]
+        # Stress and shell buckling of an element depend on this element only.  Global buckling also depends on the length and
+        # critical stress of all elements, but only in the same load case
+        own, case = np.arange((n_elem - n_legs) * n_dlc), np.arange(n_dlc)
+        elem = np.arange(n_elem)[:, np.newaxis]
+        rows, cols = np.broadcast_arrays(n_dlc * elem[: n_elem - n_legs, :, np.newaxis] + case, n_dlc * elem + case)
+        prefix = lambda names: ["jacket_elem_" + k for k in names]
+        stress, shell = prefix(["D", "t", "A", "Asx", "Iyy", "J0", "sigma_y"]), prefix(["L", "D", "t", "Asx", "J0", "E", "G", "sigma_y"])
+        self._pairs = {"constr_stress": stress + self.LOADS, "constr_shell_buckling": shell + self.LOADS}
+        for of, wrt in self._pairs.items():
+            self.declare_partials(of, [k for k in wrt if k in self.SECTION], rows=own, cols=own // n_dlc)
+            self.declare_partials(of, self.LOADS, rows=own, cols=own)
+        self.declare_partials("constr_global_buckling", shell)
+        self.declare_partials("constr_global_buckling", self.LOADS, rows=rows.ravel(), cols=cols.ravel())
+
+    def _critical_stress(self, check, sigma_m, hoop, shear):
+        """The critical stress for the check of global buckling, and how it depends on the elements.
+
+        It is the mean of the limits of all elements.  Each limit solves utilization_shell(limit, *means) = 1 with the properties of
+        the element, and with the means of the bending, hoop and shear stresses over all elements.
+
+        Returns
+        -------
+        fak : float
+        means, limits : the three means, and the array of limits
+        by_util, by_mean : derivatives of fak with respect to the shell utilizations at the limits, and to the means.  None if fak
+            is at its lower bound, which only depends on the yield stress.
+        """
+        means = np.array([np.mean(v) for v in (sigma_m, hoop, shear)])
+        limits = check.axial_limit(*means)
+        fak = check.mean_limit(limits)
+        if np.mean(np.abs(limits)) <= 0.01 * np.mean(check.sigma_y):
+            return fak, means, limits, None, None
+        util = lambda u, m: check.utilization_shell(u, *m)
+        solved = (limits != 0.0) & (np.abs(util(limits, means) - 1.0) < 1e-6)
+        slope = np.where(solved, np.imag(util(limits + 1j * STEP, means)) / STEP, 1.0)
+        by_util = np.where(solved, -np.sign(limits) / slope, 0.0) / limits.size
+        by_mean = [np.sum(by_util * np.imag(util(limits, means + 1j * STEP * e))) / STEP for e in np.eye(3)]
+        return fak, means, limits, by_util, by_mean
+
+    def compute_partials(self, inputs, partials):
+        n_legs = self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]["n_legs"]
+        x = {k: np.array(inputs[k]) for k in self.SECTION + self.LOADS}
+        _, check, loads = self._checks(x)
+        n_elem, n_dlc = loads[0].shape
+        n_out = n_elem - n_legs
+        slope = lambda y: np.imag(y) / STEP
+        length = check.length
+
+        def stresses(check, loads, k):  # axial, bending, hoop and shear
+            Fz, M, hoop, shear = (v[:, k] for v in loads)
+            return *check.axial_stresses(Fz, M), hoop, shear
+
+        cases = []
+        for k in range(n_dlc):
+            sigma = stresses(check, loads, k)
+            critical = fak, *_ = self._critical_stress(check, *sigma[1:])
+            by_fak = slope(check.utilization_global(*sigma[:2], fak + 1j * STEP))
+            check.length = length + 1j * STEP
+            by_length = slope(check.utilization_global(*sigma[:2], fak))
+            check.length = length
+            cases.append((critical, by_fak, by_length))
+
+        # A small change of an input at all elements together gives the derivatives of each element with respect to its own
+        # values, if the critical stress and the length of all elements stay the same.  The effect of these two comes on top
+        for wrt in self.SECTION + self.LOADS:
+            stress, moved, loads = self._checks({**x, wrt: x[wrt] + 1j * STEP})
+            moved.length = length
+            shell, dglobal = np.zeros((n_out, n_dlc)), np.zeros((n_out, n_elem, n_dlc))
+            for k, ((fak, means, limits, by_util, by_mean), by_fak, by_length) in enumerate(cases):
+                sigma = stresses(moved, loads, k)
+                shell[:, k] = slope(moved.utilization_shell(*sigma))[:n_out]
+                if by_util is None:
+                    dfak = 0.01 * slope(moved.sigma_y) / n_elem
+                else:
+                    dfak = by_util * slope(moved.utilization_shell(limits, *means))
+                    dfak = dfak + sum(d * slope(v) for d, v in zip(by_mean, sigma[1:])) / n_elem
+                dglobal[:, :, k] = np.outer(by_fak[:n_out], dfak)
+                if wrt == "jacket_elem_L":
+                    dglobal[:, :, k] += by_length[:n_out, np.newaxis]
+                dglobal[np.arange(n_out), np.arange(n_out), k] += slope(moved.utilization_global(*sigma[:2], fak))[:n_out]
+            if wrt in self._pairs["constr_stress"]:
+                partials["constr_stress", wrt] = slope(stress)[:n_out].ravel()
+            if wrt in self._pairs["constr_shell_buckling"]:
+                partials["constr_shell_buckling", wrt] = shell.ravel()
+                sparse = wrt in self.LOADS
+                partials["constr_global_buckling", wrt] = (
+                    dglobal.ravel() if sparse else dglobal.transpose(0, 2, 1).reshape(-1, n_elem)
+                )
 
 
 class JacketCost(ExplicitComponent):
@@ -681,85 +796,125 @@ class JacketCost(ExplicitComponent):
         self.add_output("jacket_cost", 0.0, units="USD")
         self.add_output("structural_cost", val=0.0, units="USD")
 
-    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
-        mod_opt = self.options["modeling_options"]
-        n_legs = mod_opt["WISDEM"]["FixedBottomSE"]["n_legs"]
-        material_name = mod_opt["WISDEM"]["FixedBottomSE"]["material"]
-        eps = 1e-8
+    THETA = 3  # manufacturing difficulty factor
+    E_COST = 0.064 * 15.9  # Industrial electricity rate $/kWh, times electricity usage kWh/kg for steel
+    # https://www.eia.gov/electricity/monthly/epm_table_grapher.php?t=epmt_5_6_a; 26.9 kWh/kg for stainless steel
+    PAINT = 2 * np.pi  # area painted per diameter and length: difficulty factor times pi
+    CAPITAL = 1.0 / (1.0 - 0.118)  # with the capital cost share from BLS MFP by NAICS
 
-        # Unpack inputs and ignore ghost nodes
-        c_trans = inputs["transition_piece_cost"]
-        leg_nodes = inputs["leg_nodes"]
+    def _angles(self, inputs):
+        """Leg that each element meets or -1, the cosine of the angle between them, the vectors along elements and legs, and
+        whether the element is part of a leg."""
+        n_legs = self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]["n_legs"]
+        leg_nodes, xyz = inputs["leg_nodes"], inputs["jacket_nodes"]
         connect_mat = np.int_(np.real(inputs["jacket_elem_N"][:-n_legs, :]))
-        L = inputs["jacket_elem_L"][:-n_legs]
-        D = inputs["jacket_elem_D"][:-n_legs].copy()
-        t = inputs["jacket_elem_t"][:-n_legs]
-        xyz = inputs["jacket_nodes"]
-        m_total = inputs["jacket_mass"]
-        n_edges = L.size
-        N0 = connect_mat[:, 0]
-        N1 = connect_mat[:, 1]
-
-        # Compute costs based on "Optimum Design of Steel Structures" by Farkas and Jarmai
-        imat = discrete_inputs["material_names"].index(material_name)
-        k_m = inputs["unit_cost_mat"][imat]  # 1.1 # USD / kg carbon steel plate
-        k_f = inputs["labor_cost_rate"]  # 1.0 # USD / min labor
-        k_p = inputs["painting_cost_rate"]  # USD / m^2 painting
-        k_e = 0.064  # Industrial electricity rate $/kWh https://www.eia.gov/electricity/monthly/epm_table_grapher.php?t=epmt_5_6_a
-        e_f = 15.9  # Electricity usage kWh/kg for steel
-        # e_fo = 26.9  # Electricity usage kWh/kg for stainless steel
-        theta = 3  # Manufacturing difficulty factor
-
-        # Prep vectors for elements and legs for some vector math
-        edge_vec = xyz[N0, :] - xyz[N1, :]
-        leg_vec = np.squeeze(leg_nodes[:, -1, :] - leg_nodes[:, 0, :])
+        start = xyz[connect_mat[:, 0], :]
+        edge_vec = start - xyz[connect_mat[:, 1], :]
+        leg_vec = leg_nodes[:, -1, :] - leg_nodes[:, 0, :]
         leg_L = np.linalg.norm(leg_vec, axis=1)
 
         # Get the angle of intersection between all edges (as vectors) and all legs (as vectors)
-        vec_vals = np.dot(edge_vec, leg_vec.T) / np.outer(L, leg_L)
-        leg_alpha = np.arccos(np.minimum(np.maximum(vec_vals, -1.0), 1.0))
+        cosine = np.dot(edge_vec, leg_vec.T) / np.outer(inputs["jacket_elem_L"][:-n_legs], leg_L)
         # If angle of intersection is close to 0 or 180, the edge is part of a leg
-        tol = np.deg2rad(5)
-        idx_leg = np.any((np.abs(leg_alpha) < tol) | (np.abs(leg_alpha - np.pi) < tol), axis=1)
-        D[idx_leg] = 0.0  # No double-counting time for leg elements since single piece
+        is_leg = np.any(np.abs(np.real(cosine)) > np.cos(np.deg2rad(5)), axis=1)
 
         # Now determine which angle to use based on which leg a given edge node is on
-        edge_alpha = 0.5 * np.pi * np.ones(n_edges)
+        meets = np.full(len(edge_vec), -1)
         for k in range(n_legs):
-            tol = 1e-2 * leg_L[k]
-            sec1 = np.linalg.norm(np.squeeze(leg_nodes[k, -1, :])[np.newaxis, :] - xyz[N0, :], axis=1)
-            sec2 = np.linalg.norm(xyz[N0, :] - np.squeeze(leg_nodes[k, 0, :])[np.newaxis, :], axis=1)
-            on_leg_k = np.abs(leg_L[k] - sec1 - sec2) < tol
-            edge_alpha[on_leg_k] = leg_alpha[on_leg_k, k]
-        edge_alpha = np.minimum(edge_alpha, np.pi - edge_alpha) + eps
+            sec1 = np.linalg.norm(leg_nodes[k, -1, :] - start, axis=1)
+            sec2 = np.linalg.norm(start - leg_nodes[k, 0, :], axis=1)
+            meets[np.real(np.abs(leg_L[k] - sec1 - sec2)) < 1e-2 * np.real(leg_L[k])] = k
+        cosine = np.where(meets >= 0, cosine[np.arange(len(meets)), meets], 0.0)
+        return meets, np.minimum(np.maximum(cosine, -1.0), 1.0), edge_vec, leg_vec, is_leg
 
-        # Run manufacturing time estimate functions
-        weld_L = 2 * np.pi * D / np.sin(edge_alpha)  # Multiply by 2 for both ends
-        n_pieces = n_edges - np.count_nonzero(D)
-        t_cut = 2 * manu.steel_tube_cutgrind_time(theta, 0.5 * D, t, edge_alpha)  # Multiply by 2 for both ends
-        t_weld = manu.steel_tube_welding_time(theta, n_pieces, m_total, weld_L, t)
-        t_manufacture = t_cut + t_weld
-        K_f = k_f * t_manufacture
+    def _labor(self, D, t, angle, n_pieces, m_total):
+        """Minutes to cut and weld tubes, from "Optimum Design of Steel Structures" by Farkas and Jarmai."""
+        weld_L = 2 * np.pi * D / np.sin(angle)  # Multiply by 2 for both ends
+        t_cut = 2 * manu.steel_tube_cutgrind_time(self.THETA, 0.5 * D, t, angle)  # Multiply by 2 for both ends
+        return t_cut + manu.steel_tube_welding_time(self.THETA, n_pieces, m_total, weld_L, t)
+
+    def _tubes(self, inputs):
+        """Arguments of _labor, and the results of _angles.  Ignores the ghost members."""
+        n_legs = self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]["n_legs"]
+        geometry = _, cosine, _, _, is_leg = self._angles(inputs)
+        angle = np.arccos(cosine)
+        angle = np.minimum(angle, np.pi - angle) + 1e-8
+        D = np.where(is_leg, 0.0, inputs["jacket_elem_D"][:-n_legs])  # No time for leg elements since single piece
+        n_pieces = np.count_nonzero(np.real(D) == 0.0)
+        return (D, inputs["jacket_elem_t"][:-n_legs], angle, n_pieces, inputs["jacket_mass"][0]), geometry
+
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
+        opt = self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]
+        imat = discrete_inputs["material_names"].index(opt["material"])
+        tubes, _ = self._tubes(inputs)
+        D, m_total = tubes[0], inputs["jacket_mass"]
+        t_manufacture = self._labor(*tubes)
         outputs["labor_hours"] = t_manufacture / 60.0
-        
-        # Cost step 5) Painting by surface area
-        theta_p = 2
-        K_p = k_p * theta_p * np.pi * np.sum(D[:-n_legs] * L[:-n_legs])
 
-        # Material cost with waste fraction, but without outfitting,
-        K_m = 1.21 * np.sum(k_m * m_total)
+        K_f = inputs["labor_cost_rate"] * t_manufacture
+        K_p = inputs["painting_cost_rate"] * self.PAINT * np.sum(D * inputs["jacket_elem_L"][: D.size])
+        # Material cost with waste fraction, but without outfitting, and electricity
+        K_m = 1.21 * inputs["unit_cost_mat"][imat] * m_total
+        K_e = self.E_COST * m_total
 
-        # Electricity usage
-        K_e = k_e * (e_f * m_total)  # + e_fo * (coeff - 1.0) * m_total
-
-        # Assemble all costs for now
-        tempSum = K_m + K_e + K_p + K_f
-
-        # Capital cost share from BLS MFP by NAICS
-        K_c = 0.118 * tempSum / (1.0 - 0.118)
-
-        outputs["jacket_cost"] = K_c + tempSum + c_trans
+        outputs["jacket_cost"] = self.CAPITAL * (K_m + K_e + K_p + K_f) + inputs["transition_piece_cost"]
         outputs["structural_cost"] = outputs["jacket_cost"] + inputs["tower_cost"]
+
+    def setup_partials(self):
+        tubes = ["leg_nodes", "jacket_nodes", "jacket_elem_L", "jacket_elem_D", "jacket_elem_t", "jacket_mass"]
+        self.declare_partials("labor_hours", tubes)
+        costs = ["jacket_cost", "structural_cost"]
+        self.declare_partials(costs, tubes + ["unit_cost_mat", "labor_cost_rate", "painting_cost_rate"])
+        self.declare_partials(costs, "transition_piece_cost", val=1.0)
+        self.declare_partials("structural_cost", "tower_cost", val=1.0)
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        opt = self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]
+        imat = discrete_inputs["material_names"].index(opt["material"])
+        tubes, (meets, cosine, edge_vec, leg_vec, is_leg) = self._tubes(inputs)
+        D, t, angle, n_pieces, m_total = tubes
+        n = D.size
+        L = inputs["jacket_elem_L"][:n]
+
+        # Labor of each tube, which only depends on its own diameter, thickness and angle
+        slope = lambda *args: np.imag(self._labor(*args)) / STEP
+        h = 1j * STEP
+        by_D, by_t, by_angle = np.zeros((3, n))
+        for i in np.flatnonzero(~is_leg):
+            by_D[i] = slope(D[i] + h, t[i], angle[i], 0, 0.0)
+            by_t[i] = slope(D[i], t[i] + h, angle[i], 0, 0.0)
+            by_angle[i] = slope(D[i], t[i], angle[i] + h, 0, 0.0)
+        labor = {k: np.zeros(inputs[k].shape) for k in ("leg_nodes", "jacket_nodes", "jacket_elem_L", "jacket_elem_D", "jacket_elem_t")}
+        labor["jacket_elem_D"][:n], labor["jacket_elem_t"][:n] = by_D, by_t
+        labor["jacket_mass"] = slope(D, t, angle, n_pieces, m_total + h)
+
+        # Angles between the tubes and the legs.  The smaller one of the two counts, which has a positive cosine
+        i = np.flatnonzero((meets >= 0) & ~is_leg)
+        k, c = meets[i], cosine[i]
+        by_cosine = -by_angle[i] * np.sign(c) / np.sqrt(1.0 - c**2)
+        leg_L = np.sqrt(np.sum(leg_vec[k] ** 2, axis=1))
+        by_edge = (by_cosine / (L[i] * leg_L))[:, np.newaxis] * leg_vec[k]
+        by_leg = by_cosine[:, np.newaxis] * (edge_vec[i] / (L[i] * leg_L)[:, np.newaxis] - (c / leg_L**2)[:, np.newaxis] * leg_vec[k])
+        ends = np.int_(inputs["jacket_elem_N"][i])
+        np.add.at(labor["jacket_nodes"], ends[:, 0], by_edge)
+        np.add.at(labor["jacket_nodes"], ends[:, 1], -by_edge)
+        np.add.at(labor["leg_nodes"], (k, -1), by_leg)
+        np.add.at(labor["leg_nodes"], (k, 0), -by_leg)
+        labor["jacket_elem_L"][i] = -by_cosine * c / L[i]
+
+        rate, paint = inputs["labor_cost_rate"][0], inputs["painting_cost_rate"][0] * self.PAINT
+        cost = {wrt: rate * v for wrt, v in labor.items()}
+        cost["jacket_elem_D"][:n] += paint * L * ~is_leg
+        cost["jacket_elem_L"][:n] += paint * D
+        cost["jacket_mass"] = cost["jacket_mass"] + 1.21 * inputs["unit_cost_mat"][imat] + self.E_COST
+        cost["unit_cost_mat"] = np.zeros(inputs["unit_cost_mat"].size)
+        cost["unit_cost_mat"][imat] = 1.21 * m_total
+        cost["labor_cost_rate"] = self._labor(*tubes)
+        cost["painting_cost_rate"] = self.PAINT * np.sum(D * L)
+        for wrt, v in labor.items():
+            partials["labor_hours", wrt] = np.reshape(v, (1, -1)) / 60.0
+        for wrt, v in cost.items():
+            partials["jacket_cost", wrt] = partials["structural_cost", wrt] = self.CAPITAL * np.reshape(v, (1, -1))
 
 
 # Assemble the system together in an OpenMDAO Group

@@ -1,7 +1,11 @@
 import unittest
 
 import numpy as np
+import openmdao.api as om
 from openmdao.api import Problem
+from openmdao.utils.assert_utils import assert_check_partials
+
+import wisdem.nrelcsm.nrel_csm_cost_2015 as csm
 
 from wisdem.nrelcsm.nrel_csm_cost_2015 import Turbine_CostsSE_2015
 
@@ -44,6 +48,35 @@ class TestNewAssembly(unittest.TestCase):
         self.assertEqual(np.round(self.prob["generator_cost"][0], 2), 207078.14)
         self.assertEqual(np.round(self.prob["transformer_cost"][0], 2), 18800.00)
         self.assertEqual(np.round(self.prob["turbine_cost"][0], 2), 4316627.09)
+
+
+class TestPartials(unittest.TestCase):
+    def check(self, component, discrete=None, **values):
+        """Compare the partials with complex steps at random inputs, some of which can be given."""
+        rng = np.random.default_rng(1)
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("comp", component, promotes=["*"])
+        p.setup(force_alloc_complex=True)
+        p.final_setup()
+        for k in list(component._inputs):
+            p.set_val(k, values.get(k, rng.uniform(1.0, 3.0)))
+        for k, v in (discrete or {}).items():
+            p.set_val(k, v)
+        p.run_model()
+        assert_check_partials(p.check_partials(method="cs", out_stream=None), atol=1e-8, rtol=1e-8)
+
+    def test_all(self):
+        for name, component in vars(csm).items():
+            if isinstance(component, type) and name.endswith(("2015", "2020")) and not issubclass(component, om.Group):
+                with self.subTest(name):
+                    self.check(component())
+
+    def test_branches(self):
+        self.check(csm.PlatformsMainframeCost2015(), dict(crane=True), platforms_mass=5e3)
+        self.check(csm.BladeCost2015(), blade_cost_external=0.5)
+        self.check(csm.GeneratorCost2015(), generator_cost_external=0.5)
+        self.check(csm.TowerCost2015(), tower_cost_external=0.5)
+        self.check(csm.ConverterCost2015(), converter_cost_external=0.0)
 
 
 if __name__ == "__main__":

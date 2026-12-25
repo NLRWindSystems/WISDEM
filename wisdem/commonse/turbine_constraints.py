@@ -65,6 +65,18 @@ class TowerModes(ExplicitComponent):
             [min([oneP - (2 - gamma) * f, gamma * f - oneP]) for f in freq_struct]
         ).flatten()
 
+    def setup_partials(self):
+        self.declare_partials("*", "*")
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        f, gamma = inputs["tower_freq"][0], self.options["gamma"]
+        for name, n in (("constr_tower_f_NPmargin", discrete_inputs["blade_number"]), ("constr_tower_f_1Pmargin", 1)):
+            per_omega = n / 60.0
+            nP = per_omega * inputs["rated_Omega"][0]
+            above = nP - (2 - gamma) * f <= gamma * f - nP
+            partials[name, "rated_Omega"] = per_omega if above else -per_omega
+            partials[name, "tower_freq"] = gamma - 2 if above else gamma
+
 
 class TipDeflectionConstraint(ExplicitComponent):
     """
@@ -164,7 +176,7 @@ class TipDeflectionConstraint(ExplicitComponent):
         # Find the radius of tower where blade passes
         z_interp = z_tower[-1] + tt2hub + blade_yaw.z
 
-        if np.mean(d_tower) == 0.0:
+        if np.mean(np.real(d_tower)) == 0.0:
             print(
                 "Warning: turbine_constraints.py : TipDeflectionConstraint.compute : No tower data for blade tip tower clearnace calculation.  Assuming 0m for tower radius, tip clearance estimates will be too conservative."
             )
@@ -174,9 +186,6 @@ class TipDeflectionConstraint(ExplicitComponent):
                 z_interp, z_tower, d_tower
             )
             r_interp = 0.5 * d_interp
-            drinterp_dzinterp = 0.5 * ddinterp_dzinterp
-            drinterp_dtowerz = 0.5 * ddinterp_dtowerz
-            drinterp_dtowerd = 0.5 * ddinterp_dtowerd
 
         # Max deflection before strike
         if discrete_inputs["rotor_orientation"] == "upwind":
@@ -185,6 +194,53 @@ class TipDeflectionConstraint(ExplicitComponent):
             parked_margin = overhang + blade_yaw.x - r_interp
         outputs["blade_tip_tower_clearance"] = parked_margin
         outputs["tip_deflection_ratio"] = delta * inputs["max_allowable_td_ratio"] / parked_margin
+
+    def setup_partials(self):
+        self.declare_partials("*", ["precone", "tilt", "overhang", "Rtip", "outer_diameter_full"])
+        n_span = self.options["modeling_options"]["WISDEM"]["RotorSE"]["n_span"]
+        n_height_tow = self.options["modeling_options"]["WISDEM"]["TowerSE"]["n_height_tower"]
+        self.declare_partials("*", "ref_axis_blade", rows=[0], cols=[3 * (n_span - 1)])  # only the prebend at the tip
+        self.declare_partials("*", "ref_axis_tower", rows=np.zeros(n_height_tow, dtype=int), cols=3 * np.arange(n_height_tow) + 2)
+        self.declare_partials("tip_deflection_ratio", ["tip_deflection", "max_allowable_td_ratio"])
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        z_tower, d_tower = inputs["ref_axis_tower"][:, 2], inputs["outer_diameter_full"]
+        overhang, R, prebend = inputs["overhang"][0], inputs["Rtip"][0], inputs["ref_axis_blade"][-1, 0]
+        tilt = np.radians(inputs["tilt"][0])
+        rad = np.pi / 180.0
+        side = 1.0 if discrete_inputs["rotor_orientation"] == "upwind" else -1.0
+
+        # Blade tip in the yaw c.s., with the blade pointing down
+        angle = side * (np.radians(inputs["precone"][0]) + tilt)
+        s, c = np.sin(angle), np.cos(angle)
+        x, z = prebend * c - R * s, -R * c - prebend * s
+
+        # Radius of the tower at the height of the tip
+        radius, slope, dr_dz, dr_dd = 0.0, 0.0, np.zeros(z_tower.size), np.zeros(z_tower.size)
+        if np.mean(d_tower) != 0.0:
+            d, dd_dtip, dd_dz, dd_dd = util.interp_with_deriv(
+                z_tower[-1] + overhang * np.sin(tilt) + z, z_tower, d_tower
+            )
+            radius, slope, dr_dz, dr_dd = 0.5 * d, 0.5 * dd_dtip[0, 0], 0.5 * dd_dz[0], 0.5 * dd_dd[0]
+            dr_dz[-1] += slope
+
+        dangle = -side * z + slope * x  # dx/dangle = z and dz/dangle = -x
+        margin = {
+            "precone": dangle * side * rad,
+            "tilt": (dangle * side - slope * overhang * np.cos(tilt)) * rad,
+            "overhang": 1.0 - slope * np.sin(tilt),
+            "Rtip": side * s + slope * c,
+            "ref_axis_blade": -side * c + slope * s,
+            "ref_axis_tower": -dr_dz,
+            "outer_diameter_full": -dr_dd,
+        }
+        clearance = overhang - side * x - radius
+        delta, factor = inputs["tip_deflection"][0], inputs["max_allowable_td_ratio"][0]
+        for name, v in margin.items():
+            partials["blade_tip_tower_clearance", name] = v
+            partials["tip_deflection_ratio", name] = -delta * factor / clearance**2 * v
+        partials["tip_deflection_ratio", "tip_deflection"] = factor / clearance
+        partials["tip_deflection_ratio", "max_allowable_td_ratio"] = delta / clearance
 
 
 class TurbineConstraints(om.Group):

@@ -82,6 +82,9 @@ class Convergence_Trends_Opt(ExplicitComponent):
                                 f"Warning: Design of experiments plot not printed for {dv} and {resp} as they are array values. Plot generation currently only works for scalar values."
                             )
 
+    def setup_partials(self):
+        """There are no inputs and outputs and so no derivatives."""
+
 
 class Outputs_2_Screen(ExplicitComponent):
     # Class to print outputs on screen
@@ -111,6 +114,9 @@ class Outputs_2_Screen(ExplicitComponent):
             print("LCOE:        {:8.10f} USD/MWh".format(inputs["lcoe"][0]))
             print("Tip Defl.:   {:8.10f} m".format(inputs["tip_deflection"][0]))
             print("########################################")
+
+    def setup_partials(self):
+        """There are no outputs and so no derivatives."""
 
 
 class PlotRecorder(om.Group):

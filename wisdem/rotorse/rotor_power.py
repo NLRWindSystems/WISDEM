@@ -12,8 +12,20 @@ import wisdem.commonse.cnumpy as np
 from openmdao.api import Group
 from wisdem.commonse.cnumpy import PchipInterpolator
 
-from wisdem.ccblade.Polar import Polar
-from wisdem.ccblade.ccblade_component import make_rotor
+from wisdem.ccblade.Polar import Polar, _find_alpha0
+from wisdem.ccblade.ccblade_component import ROTOR_SCALARS, ROTOR_TABLES, make_rotor
+from wisdem.ccblade.derivatives import (
+    Dual,
+    Inputs,
+    RotorDerivatives,
+    SparseJacobianComponent,
+    choose,
+    concatenate,
+    interp,
+    maximum,
+    minimum,
+    pchip_jacobian,
+)
 from wisdem.commonse.utilities import smooth_abs, smooth_min
 from wisdem.commonse.distribution import WeibullWithMeanCDF
 from wisdem.commonse.component import ExplicitComponent
@@ -123,6 +135,16 @@ class GustETM(ExplicitComponent):
         V_gust = V_hub + std * sigma
         outputs["V_gust"] = V_gust
 
+    def setup_partials(self):
+        self.declare_partials("V_gust", ["V_mean", "V_hub"])
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        c = 2.0
+        Iref = {"A": 0.16, "B": 0.14, "C": 0.12}[discrete_inputs["turbulence_class"].upper()]
+        slope = self.options["std"] * c * Iref * 0.072 / c
+        partials["V_gust", "V_mean"] = slope * (inputs["V_hub"] / c - 4)
+        partials["V_gust", "V_hub"] = 1.0 + slope * (inputs["V_mean"] / c + 3)
+
 
 class RegulatedPowerCurve(Group):
     def initialize(self):
@@ -136,9 +158,13 @@ class RegulatedPowerCurve(Group):
         self.add_subsystem("compute_splines", ComputeSplines(modeling_options=modeling_options), promotes=["*"])
 
 
-class ComputePowerCurve(ExplicitComponent):
+class ComputePowerCurve(SparseJacobianComponent):
     """
     Iteratively call CCBlade to compute the power curve.
+
+    The derivatives are analytic.  Those of the pitch angles and of the rated wind speed follow from the equations that
+    define them.  With the airfoil tables the Jacobian has about 470 x 84000 entries, too many for a dense matrix, but few
+    of them are not zero.
     """
 
     def initialize(self):
@@ -285,6 +311,67 @@ class ComputePowerCurve(ExplicitComponent):
         self.add_output("rated_efficiency", val=1.0, desc="Efficiency at rated conditions")
 
 
+    def _grid(self):
+        """Wind speeds between 0 and 1, closer together in the middle of the range."""
+        grid0 = np.cumsum(np.abs(np.diff(np.cos(np.linspace(-np.pi / 4.0, np.pi / 2.0, self.n_pc)))))
+        return (grid0 - grid0[0]) / (grid0[-1] - grid0[0])
+
+    def _regulation(self, inputs, discrete_inputs):
+        """Wind speeds, rotor speed as a function of the wind speed, and drivetrain efficiency as a function of the rotor speed."""
+        one = lambda name: inputs[name][0]
+
+        U = self._grid() * (one("v_max") - one("v_min")) + one("v_min")
+
+        # Rtip is passed without cone to CCBlade, which multiplies it by the cos(cone) internally,
+        # but it is also multiplied by cos(cone) to be used correctly in this script
+        Rtip_cone = one("Rtip") * np.cos(np.deg2rad(one("precone")))
+        tsr = one("tsr_operational")
+
+        # Maximum rotor speed (rad/s)- either by TS or by control input
+        limits = []
+        if np.real(one("max_allowable_blade_tip_speed")) > 0.0:
+            limits.append(one("max_allowable_blade_tip_speed") / Rtip_cone)
+        if np.real(one("omega_max")) > 0.0:
+            limits.append(one("omega_max") * np.pi / 30.0)
+        Omega_max = functools.reduce(np.minimum, limits) if limits else np.inf
+        Omega_min = one("omega_min") * np.pi / 30.0
+        U_limit = Omega_max * Rtip_cone / tsr  # wind speed where the rotor reaches its maximum speed
+
+        # Rotor speed (rpm) from the tip speed ratio within the limits
+        def speed(U):
+            return np.maximum(np.minimum(U * tsr / Rtip_cone, Omega_max), Omega_min) * 30.0 / np.pi
+
+        # Drivetrain efficiency as function of the rotor speed
+        lss_rpm = inputs["lss_rpm"]
+        gen_eff = inputs["generator_efficiency"]
+        if not np.any(lss_rpm):
+            lss_rpm = np.linspace(np.maximum(0.1, speed(U[0])), speed(U[-1]), self.n_pc - 1)
+            _, gen_eff = compute_P_and_eff(
+                one("rated_power") * lss_rpm / lss_rpm[-1],
+                one("rated_power"),
+                np.zeros(self.n_pc - 1),
+                discrete_inputs["drivetrainType"],
+                np.zeros((self.n_pc - 1, 2)),
+            )
+        driveEta = one("gearbox_efficiency") * gen_eff
+        return U, U_limit, speed, lss_rpm, driveEta, Rtip_cone
+
+    def _operating_points(self, inputs, discrete_inputs, ccblade, U, U_limit, speed, lss_rpm, driveEta):
+        """Pitch angles and rated conditions, and the object that finds them.
+
+        They are found with real numbers, and kept because derivatives are asked for at the same inputs many times.
+        """
+        key = [np.real(inputs[k]).ravel() for k in inputs] + [[hash(str(sorted(dict(discrete_inputs).items())))]]
+        key = np.concatenate(key)
+        if self._solution is None or not np.array_equal(key, self._solution[0]):
+            real = {k: np.real(inputs[k]) for k in inputs}
+            ccblade = make_rotor(real, discrete_inputs) if np.iscomplexobj(U) else ccblade
+            search = _PowerCurve(ccblade.rotor, np.real(lss_rpm), np.real(driveEta), real)
+            search.speed = lambda U: np.real(speed(U))
+            search.U_limit = np.real(U_limit)
+            self._solution = key, search.find(np.real(U), self.fix_pitch_regI12, self.regulation_reg_III), search
+        return self._solution[1:]
+
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         # Saving out inputs for easy debugging of troublesome cases
         if self.options["debug"]:
@@ -327,57 +414,11 @@ class ComputePowerCurve(ExplicitComponent):
             )
         self.ccblade = make_rotor(inputs, discrete_inputs)
         one = lambda name: inputs[name][0]
-
-        # Wind speeds, closer together in the middle of the range
-        grid0 = np.cumsum(np.abs(np.diff(np.cos(np.linspace(-np.pi / 4.0, np.pi / 2.0, self.n_pc)))))
-        grid1 = (grid0 - grid0[0]) / (grid0[-1] - grid0[0])
-        U = grid1 * (one("v_max") - one("v_min")) + one("v_min")
-
-        # Rtip is passed without cone to CCBlade, which multiplies it by the cos(cone) internally,
-        # but it is also multiplied by cos(cone) to be used correctly in this script
-        Rtip_cone = one("Rtip") * np.cos(np.deg2rad(one("precone")))
+        U, U_limit, speed, lss_rpm, driveEta, Rtip_cone = self._regulation(inputs, discrete_inputs)
         tsr = one("tsr_operational")
-
-        # Maximum rotor speed (rad/s)- either by TS or by control input
-        limits = []
-        if one("max_allowable_blade_tip_speed") > 0.0:
-            limits.append(one("max_allowable_blade_tip_speed") / Rtip_cone)
-        if one("omega_max") > 0.0:
-            limits.append(one("omega_max") * np.pi / 30.0)
-        Omega_max = functools.reduce(np.minimum, limits, np.inf)
-        Omega_min = one("omega_min") * np.pi / 30.0
-        U_limit = Omega_max * Rtip_cone / tsr  # wind speed where the rotor reaches its maximum speed
-
-        # Rotor speed (rpm) from the tip speed ratio within the limits
-        def speed(U):
-            return np.maximum(np.minimum(U * tsr / Rtip_cone, Omega_max), Omega_min) * 30.0 / np.pi
-
-        # Drivetrain efficiency as function of the rotor speed
-        lss_rpm = inputs["lss_rpm"]
-        gen_eff = inputs["generator_efficiency"]
-        if not np.any(lss_rpm):
-            lss_rpm = np.linspace(np.maximum(0.1, speed(U[0])), speed(U[-1]), self.n_pc - 1)
-            _, gen_eff = compute_P_and_eff(
-                one("rated_power") * lss_rpm / lss_rpm[-1],
-                one("rated_power"),
-                np.zeros(self.n_pc - 1),
-                discrete_inputs["drivetrainType"],
-                np.zeros((self.n_pc - 1, 2)),
-            )
-        driveEta = one("gearbox_efficiency") * gen_eff
-
-        # The operating points are found with real numbers.  They are kept because derivatives are asked for at the same
-        # inputs many times.
-        key = [np.real(inputs[k]).ravel() for k in inputs] + [[hash(str(sorted(dict(discrete_inputs).items())))]]
-        key = np.concatenate(key)
-        if self._solution is None or not np.array_equal(key, self._solution[0]):
-            real = {k: np.real(inputs[k]) for k in inputs}
-            ccblade = make_rotor(real, discrete_inputs) if np.iscomplexobj(U) else self.ccblade
-            search = _PowerCurve(ccblade.rotor, np.real(lss_rpm), np.real(driveEta), real)
-            search.speed = lambda U: np.real(speed(U))
-            search.U_limit = np.real(U_limit)
-            self._solution = key, search.find(np.real(U), self.fix_pitch_regI12, self.regulation_reg_III), search
-        _, points, search = self._solution
+        points, search = self._operating_points(
+            inputs, discrete_inputs, self.ccblade, U, U_limit, speed, lss_rpm, driveEta
+        )
 
         found, i_rated = points["rated"] is not None, points["i_rated"]
         P_rated = one("rated_power")
@@ -470,6 +511,120 @@ class ComputePowerCurve(ExplicitComponent):
         outputs["L_D"] = loads.cl[i] / loads.cd[i]
         outputs["Cp_regII"] = Cp_aero[i]
         outputs["Ct_regII"] = Ct_aero[i]
+
+    def setup_partials(self):
+        limits = ["omega_max", "max_allowable_blade_tip_speed", "tsr_operational", "Rtip", "precone"]
+        control = ["v_min", "v_max", "rated_power", "omega_min", "control_pitch", "peak_thrust_shaving"]
+        drivetrain = ["gearbox_efficiency", "generator_efficiency", "lss_rpm"]
+        blade = ["r", "chord", "theta", "precurve", "presweep", "presweepTip"] + ROTOR_SCALARS + ROTOR_TABLES
+        everything = list(dict.fromkeys(limits + control + drivetrain + blade))
+        outputs = [k for k in self._var_rel_names["output"] if k != "V_R25"]
+        self.declare_partials("V_R25", limits)
+        self.declare_partials(outputs, everything)
+
+    def derivatives(self, inputs, discrete_inputs):
+        ccblade = make_rotor(inputs, discrete_inputs)
+        regulation = self._regulation(inputs, discrete_inputs)
+        points, search = self._operating_points(inputs, discrete_inputs, ccblade, *regulation[:5])
+        if "slope" not in points:
+            search.find_slopes(points)
+        found, i_rated = points["rated"] is not None, points["i_rated"]
+
+        # ---- the same steps as in compute, with derivatives ----
+        # Values are taken from there, because rounding decides on which side of a kink they are.  The rotor speed is often
+        # exactly at the end of the table of the efficiency.
+        x, n_pc = Inputs(inputs), self.n_pc
+        tsr, P_rated = x["tsr_operational"], x["rated_power"]
+        cone, deg = x["precone"], np.pi / 180.0
+        U = self._grid() * (x["v_max"] - x["v_min"]) + x["v_min"]
+        R = x["Rtip"] * cone.map(np.cos(cone.v * deg), -np.sin(cone.v * deg) * deg)
+        limits = []
+        if inputs["max_allowable_blade_tip_speed"][0] > 0.0:
+            limits.append(x["max_allowable_blade_tip_speed"] / R)
+        if inputs["omega_max"][0] > 0.0:
+            limits.append(x["omega_max"] * (np.pi / 30.0))
+        Omega_max = functools.reduce(minimum, limits) if limits else None
+        U_limit = Dual(regulation[1], (Omega_max * R / tsr).d) if limits else U.constant(np.inf)
+
+        def speed(U):
+            Omega = U * tsr / R
+            Omega = minimum(Omega, Omega_max) if limits else Omega
+            Omega = maximum(Omega, x["omega_min"] * (np.pi / 30.0)) * (30.0 / np.pi)
+            return Dual(regulation[2](U.v), Omega.d)
+
+        if np.any(inputs["lss_rpm"]):
+            lss_rpm, gen_eff = x["lss_rpm"], x["generator_efficiency"]
+        else:
+            low, high = maximum(U.constant(0.1), speed(U[0])), speed(U[-1])
+            lss_rpm = low + np.linspace(0.0, 1.0, n_pc - 1) * (high - low)
+            load, none = lss_rpm / lss_rpm[-1], np.zeros(n_pc - 1)
+            with np.complex_step():
+                _, eff = compute_P_and_eff(
+                    load.v + 1e-30j, 1.0, none, discrete_inputs["drivetrainType"], np.zeros((n_pc - 1, 2))
+                )
+            gen_eff = load.map(eff.real, eff.imag / 1e-30)
+        lss_rpm, driveEta = Dual(regulation[3], lss_rpm.d), Dual(regulation[4], (x["gearbox_efficiency"] * gen_eff).d)
+
+        curve = _PowerCurveDerivatives(RotorDerivatives(ccblade, x), lss_rpm, driveEta, P_rated, x["control_pitch"], speed, U_limit)
+        max_T = None
+        if points["unshaved"] is not None:
+            U_rated, pitch_rated = curve.rated(points["unshaved"], None)
+            max_T = x["peak_thrust_shaving"] * curve.run(U_rated, speed(U_rated), pitch_rated)["T"]
+        if found:
+            U_rated, pitch_rated = curve.rated(points["rated"], max_T)
+        else:
+            U_rated = U[-1] + 1e-6
+        Omega_rated = speed(U_rated if found else U[-1])
+
+        Uhub = concatenate((U[:i_rated], U_rated, U[i_rated:]))
+        Omega_rpm = concatenate((speed(U[:i_rated]), Omega_rated[np.zeros(n_pc - i_rated, dtype=int)]))
+        pitch = curve.pitch(Uhub, Omega_rpm, points["pitch"], points["kind"], points["slope"], max_T)
+        all_points = np.arange(n_pc)
+        if found:
+            pitch = choose(all_points == i_rated, pitch_rated, pitch)
+
+        # ---- evaluate all points ----
+        keys = ["T", "Q", "Mb", "P", "CP", "CT", "CQ", "CMb"]
+        out = curve.rotor.evaluate(Uhub, Omega_rpm, pitch, keys, coefficients="turbine")
+        eff = interp(Omega_rpm, lss_rpm, driveEta)
+        T, Q, M, P_aero, Cp_aero, Ct_aero, Cq_aero, Cm_aero = [out[k] for k in keys]
+        P, Cp = P_aero * eff, Cp_aero * eff
+        if not found:  # a repeated point
+            i = np.minimum(all_points, n_pc - 2)
+            T, Q, M, P_aero, P = (y[i] for y in (T, Q, M, P_aero, P))
+            Cp, Cp_aero, Ct_aero, Cq_aero, Cm_aero = (y[i] for y in (Cp, Cp_aero, Ct_aero, Cq_aero, Cm_aero))
+        if found and not self.regulation_reg_III:
+            below = all_points <= i_rated
+            wind = 0.5 * np.pi * x["rho"] * R * R * Uhub * Uhub * Uhub
+            zero = U.constant(0.0)
+            P, P_aero = choose(below, P, P_rated), choose(below, P_aero, P_aero[i_rated])
+            Q = choose(below, Q, P_rated / (Omega_rpm * (np.pi / 30.0)))
+            Cp, Cp_aero = choose(below, Cp, P_rated / wind), choose(below, Cp_aero, P_aero / wind)
+            T, M, pitch, Ct_aero, Cq_aero, Cm_aero = (choose(below, y, zero) for y in (T, M, pitch, Ct_aero, Cq_aero, Cm_aero))
+
+        results = dict(V=Uhub, Omega=Omega_rpm, pitch=pitch, T=T, Q=Q, M=M, P=P, Cp=Cp, P_aero=P_aero)
+        results.update(Cp_aero=Cp_aero, Ct_aero=Ct_aero, Cq_aero=Cq_aero, Cm_aero=Cm_aero)
+        if U_limit.v[0] < U.v[-1]:
+            results["V_R25"] = U_limit
+        results.update(rated_V=U_rated, rated_Omega=Omega_rated, rated_pitch=pitch[i_rated], rated_T=T[i_rated])
+        results.update(rated_Q=Q[i_rated], rated_mech=P_aero[i_rated], rated_efficiency=eff[i_rated])
+
+        # Flow along the blade: the mean induction is an integral of a * r over r
+        n, r = self.n_span, inputs["r"]
+        ar = curve.rotor.loads(Uhub, Omega_rpm, pitch, U.constant(0.0), ["a"])["a"] * x["r"][np.tile(np.arange(n), n_pc)]
+        mean = 0.5 * (ar.v.reshape(n_pc, n)[:, 1:] + ar.v.reshape(n_pc, n)[:, :-1])
+        width = 0.5 * (np.r_[np.diff(r), 0.0] + np.r_[0.0, np.diff(r)])
+        weights = np.repeat(np.arange(n_pc), n) == np.arange(n_pc)[:, None]
+        integral = ar.apply(weights * np.tile(width, n_pc))
+        integral.d = integral.d + x["r"].apply(np.c_[np.zeros(n_pc), mean] - np.c_[mean, np.zeros(n_pc)]).d
+        results["ax_induct_rotor"] = 2.0 * integral / (x["r"][-1] * x["r"][-1])
+
+        i = np.argmin(np.round(np.abs(Omega_rpm.v / 30.0 * np.pi * regulation[5] / Uhub.v - tsr.v), 8))
+        flow = curve.rotor.loads(Uhub[i], Omega_rpm[i], pitch[i], U.constant(0.0), ["a", "ap", "alpha", "cl", "cd"])
+        results.update(ax_induct_regII=flow["a"], tang_induct_regII=flow["ap"], aoa_regII=flow["alpha"])
+        results.update(cl_regII=flow["cl"], cd_regII=flow["cd"], L_D=flow["cl"] / flow["cd"])
+        results.update(Cp_regII=Cp_aero[i], Ct_regII=Ct_aero[i])
+        return results
 
 
 class _PowerCurve:
@@ -759,6 +914,55 @@ class _PowerCurve:
         return U, at(U)
 
 
+class _PowerCurveDerivatives:
+    """Derivatives of the solutions of _PowerCurve for all inputs, from the implicit function theorem.
+
+    The same steps as _PowerCurve.differentiate_pitch and differentiate_rated, which do it for one direction.
+    """
+
+    def __init__(self, rotor, lss_rpm, efficiency, P_rated, min_pitch, speed, U_limit):
+        self.rotor, self.lss_rpm, self.efficiency, self.P_rated = rotor, lss_rpm, efficiency, P_rated
+        self.min_pitch, self.speed, self.U_limit = min_pitch, speed, U_limit
+
+    def run(self, U, rpm, pitch):
+        """Electrical power relative to rated power, and thrust."""
+        res = self.rotor.evaluate(U, rpm, pitch, ["P", "T"])
+        res["P"] = res["P"] * interp(rpm, self.lss_rpm, self.efficiency) / self.P_rated
+        return res
+
+    def pitch(self, U, rpm, pitch, kind, slope, max_T):
+        """Pitch angles whose derivatives keep their equations at zero."""
+        pitch, slope = np.real(pitch), np.real(slope)  # complex arrays, if they were found during a complex step
+        H = _PowerCurve.H
+        out = choose(kind == "fixed", self.min_pitch, U.constant(pitch))
+        best, other = np.flatnonzero(kind == "best"), np.flatnonzero((kind == "power") | (kind == "thrust"))
+        i, n = np.r_[best, best, other], len(best)
+        if len(i) == 0:
+            return out
+        res = self.run(U[i], rpm[i], U.constant(np.r_[pitch[best] - H, pitch[best] + H, pitch[other]]))
+        change = (res["P"][n : 2 * n] - res["P"][:n]) * (1 / (2 * H))
+        if len(other) > 0:
+            P, T = res["P"][2 * n :], res["T"][2 * n :]
+            change = concatenate((change, P if max_T is None else choose(kind[other] == "power", P, T / max_T)))
+        at = np.r_[best, other]
+        change = change * (-1 / slope[at])
+        row = np.zeros(len(pitch), dtype=int)
+        row[at] = np.arange(len(at))
+        solved = Dual(pitch, change.d[row])
+        return choose(np.isin(np.arange(len(pitch)), at), solved, out)
+
+    def rated(self, rated, max_T):
+        """Rated wind speed and its pitch angle."""
+        x, kind = np.array([rated["pitch"]]), np.array([rated["kind"]])
+        at = lambda u: self.pitch(u, self.speed(u), x, kind, rated["slope"], max_T)
+        U = self.min_pitch.constant(np.real(rated["U"]))
+        if rated["jump"] == "limit":
+            U = self.U_limit
+        elif rated["jump"] is None:
+            U = Dual(U.v, (self.run(U, self.speed(U), at(U))["P"] * (-1 / np.real(rated["slope_U"]))).d)
+        return U, at(U)
+
+
 class ComputeSplines(ExplicitComponent):
     """
     Compute splined quantities for V, P, and Omega.
@@ -795,12 +999,30 @@ class ComputeSplines(ExplicitComponent):
         outputs["P_spline"] = P_spline.flatten()
         outputs["Omega_spline"] = Omega_spline.flatten()
 
+    def setup_partials(self):
+        t = np.linspace(0.0, 1.0, self.n_pc_spline)[:, None]
+        self.declare_partials("V_spline", "v_min", val=1.0 - t)
+        self.declare_partials("V_spline", "v_max", val=t)
+        self.declare_partials("P_spline", ["v_min", "v_max", "V", "P"])
+        self.declare_partials("Omega_spline", ["v_min", "v_max", "V", "Omega"])
+
+    def compute_partials(self, inputs, partials):
+        t = np.linspace(0.0, 1.0, self.n_pc_spline)
+        V_spline = np.linspace(inputs["v_min"][0], inputs["v_max"][0], self.n_pc_spline)
+        _, dx, dy, dq = pchip_jacobian(inputs["V"], np.c_[inputs["P"], inputs["Omega"]], V_spline)
+        for i, k in enumerate(("P", "Omega")):
+            partials[k + "_spline", "V"] = dx[:, i]
+            partials[k + "_spline", k] = dy[:, i]
+            partials[k + "_spline", "v_min"] = dq[:, i] * (1.0 - t)
+            partials[k + "_spline", "v_max"] = dq[:, i] * t
+
 
 # Class to define a constraint so that the blade cannot operate in stall conditions
 class NoStallConstraint(ExplicitComponent):
     def initialize(self):
         self.options.declare("modeling_options")
         self._stall_angles = {}
+        self._stall_slopes = {}
 
     def stall_angle(self, *polar):
         """Stall angle of a polar.  Values are kept, because most polars do not change with most design variables."""
@@ -811,6 +1033,13 @@ class NoStallConstraint(ExplicitComponent):
         if key not in self._stall_angles:
             self._stall_angles[key] = eval_unsteady(*polar)["alpha1"]
         return self._stall_angles[key]
+
+    def stall_slope(self, alpha, cl, cd, cm):
+        """Derivatives of the stall angle in alpha, cl and cd, kept in the same way."""
+        key = b"".join(x.tobytes() for x in (alpha, cl, cd, cm))
+        if key not in self._stall_slopes:
+            self._stall_slopes[key] = stall_angle_derivatives(alpha, cl, cd, self.stall_angle(alpha, cl, cd, cm))
+        return self._stall_slopes[key]
 
     def setup(self):
         modeling_options = self.options["modeling_options"]
@@ -870,6 +1099,34 @@ class NoStallConstraint(ExplicitComponent):
                 "Blade is violating the minimum margin to stall at span location %.2f %%" % (np.real(inputs["s"][i]) * 100.0)
             )
 
+    def setup_partials(self):
+        i, outputs = np.arange(self.n_span), ["no_stall_constraint", "stall_angle_along_span"]
+        self.declare_partials("no_stall_constraint", "aoa_along_span", rows=i, cols=i)
+        self.declare_partials("no_stall_constraint", "stall_margin")
+        self.declare_partials(outputs, "airfoils_aoa")
+        # the stall angle of a station comes from its own table at the first Reynolds number
+        cols = np.arange(self.n_span * self.n_aoa) * self.n_Re
+        self.declare_partials(outputs, ["airfoils_cl", "airfoils_cd"], rows=np.repeat(i, self.n_aoa), cols=cols)
+
+    def compute_partials(self, inputs, partials):
+        if len(self._stall_slopes) > 20 * self.n_span:
+            self._stall_slopes.clear()
+        polars = [
+            (inputs["airfoils_aoa"], *(inputs["airfoils_" + c][i, :, 0] for c in ("cl", "cd", "cm"))) for i in range(self.n_span)
+        ]
+        stall = np.array([self.stall_angle(*polar) for polar in polars])
+        slopes = np.array([self.stall_slope(*polar) for polar in polars])  # stations, (alpha, cl, cd), angles of attack
+        stall[stall == 0] = 1e-6
+        i_min = np.argmin(np.abs(inputs["min_s"] - inputs["s"]))
+        active = (np.arange(self.n_span) >= i_min) & (stall > 1.0e-6)
+        partials["no_stall_constraint", "aoa_along_span"] = active / stall
+        partials["no_stall_constraint", "stall_margin"] = active / stall
+        change = -(inputs["aoa_along_span"] + inputs["stall_margin"]) * active / stall**2
+        for of, factor in (("stall_angle_along_span", np.ones(self.n_span)), ("no_stall_constraint", change)):
+            partials[of, "airfoils_aoa"] = factor[:, None] * slopes[:, 0]
+            partials[of, "airfoils_cl"] = (factor[:, None] * slopes[:, 1]).ravel()
+            partials[of, "airfoils_cd"] = (factor[:, None] * slopes[:, 2]).ravel()
+
 
 class AEP(ExplicitComponent):
     def initialize(self):
@@ -905,6 +1162,18 @@ class AEP(ExplicitComponent):
             outputs["AEP"] = factor * np.trapezoid(P, CDF_V)  # in kWh
         except AttributeError:
             outputs["AEP"] = factor * np.trapz(P, CDF_V)  # in kWh
+
+    def setup_partials(self):
+        self.declare_partials("AEP", ["CDF_V", "P", "lossFactor"])
+
+    def compute_partials(self, inputs, partials):
+        P, step = inputs["P"], np.diff(inputs["CDF_V"])
+        hours = 365.0 * 24.0 / 1e3
+        factor = inputs["lossFactor"][0] * hours
+        mean = 0.5 * (P[1:] + P[:-1])
+        partials["AEP", "P"] = factor * 0.5 * (np.r_[step, 0.0] + np.r_[0.0, step])
+        partials["AEP", "CDF_V"] = factor * (np.r_[0.0, mean] - np.r_[mean, 0.0])
+        partials["AEP", "lossFactor"] = hours * np.sum(mean * step)
 
 
 def compute_P_and_eff(aeroPower, ratedPower, Omega_rpm, drivetrainType, drivetrainEff):
@@ -1000,3 +1269,55 @@ def eval_unsteady(alpha, cl, cd, cm):
     unsteady["Cm"] = cm
 
     return unsteady
+
+
+def stall_angle_derivatives(alpha, cl, cd, stall):
+    """Derivatives of the angle alpha1 of eval_unsteady, given as stall, in alpha (deg), cl and cd: an array with three rows.
+
+    Follows Polar.unsteadyParams.  With the slope of the normal force coefficient, fitted around the angle without normal
+    force, the stall angle is where the coefficient crosses a line with a part of that slope.
+    """
+    n, deg = len(alpha), np.pi / 180.0
+    if stall == 0 or np.all(np.isclose(cl, cl[0], atol=1e-9)):  # cylinders
+        return np.zeros((3, n))
+    x = Inputs(dict(alpha=alpha, cl=cl, cd=cd))
+    table = x["alpha"]
+    fine = table
+    if n < 720:
+        fine = concatenate((table, table[0] + (table[-1] - table[0]) * np.linspace(0.0, 1.0, 720)))
+        fine = fine[np.unique(fine.v, return_index=True)[1]]
+
+    def normal_force(a):
+        c = a.map(np.cos(a.v * deg), -np.sin(a.v * deg) * deg)
+        s = a.map(np.sin(a.v * deg), np.cos(a.v * deg) * deg)
+        return interp(a, table, x["cl"]) * c + interp(a, table, x["cd"]) * s
+
+    def crossing(a, y):
+        """Zero of the line through two points."""
+        return a[0] - y[0] * (a[1] - a[0]) / (y[1] - y[0])
+
+    segment = lambda a: fine[np.clip(np.searchsorted(fine.v, a, side="right") - 1, 0, len(fine) - 2) + np.arange(2)]
+    c, s = np.cos(fine.v * deg), np.sin(fine.v * deg)
+    cn = np.interp(fine.v, alpha, cl) * c + np.interp(fine.v, alpha, cd) * s
+    zero = _find_alpha0(fine.v, cn, [-20, 20], direction="up", value_if_constant=0.0)
+    near = segment(zero)
+    force = normal_force(near)
+    zero = crossing(near, force) if force.v[0] * force.v[1] <= 0 and force.v[0] != force.v[1] else fine.constant(zero)
+
+    # least squares fit through the angle without normal force
+    count = max(721, len(fine))
+    grid = np.linspace(fine.v[0], fine.v[-1], count)
+    t = np.linspace(0.0, 1.0, count)[(grid >= zero.v[0] - 5) & (grid <= zero.v[0] + 10)]
+    a = fine[0] + t * (fine[-1] - fine[0])
+    used = fine[max(np.searchsorted(fine.v, a.v[0]) - 2, 0) : np.searchsorted(fine.v, a.v[-1]) + 2]
+    y, ones = interp(a, used, normal_force(used)), np.ones((1, len(t)))
+    slope = ((a - zero) * y).apply(ones) / ((a - zero) * (a - zero)).apply(ones)
+
+    def gap(a):
+        return slope * ((1 + np.sqrt(0.7)) / 2) ** 2 * (a - zero) - normal_force(a)
+
+    # alpha1 is the size of a crossing, which can be negative for unusual polars
+    residual = [np.abs(np.interp(q, segment(q).v, gap(segment(q)).v)) for q in (stall, -stall)]
+    side = -1.0 if residual[0] > 1e-9 and residual[1] < residual[0] else 1.0
+    near = segment(side * stall)
+    return side * crossing(near, gap(near)).d.toarray().reshape(3, n)

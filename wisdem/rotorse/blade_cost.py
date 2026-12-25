@@ -1,15 +1,17 @@
 import os
 import logging
+import warnings
+from types import SimpleNamespace
 
 import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
-from wisdem.commonse.utilities import arc_length
+from wisdem.commonse.utilities import interp_weights, trapz_deriv
 from wisdem.glue_code.gc_LoadInputs import WindTurbineOntologyPython
 from wisdem.glue_code.gc_WT_DataStruc import Blade, Materials, ComputeHighLevelBladeProperties
 from wisdem.glue_code.gc_WT_InitModel import assign_blade_values, assign_airfoil_values, assign_material_values
 from wisdem.glue_code.gc_PoseOptimization import PoseOptimization
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import STEP, ComplexWarning, ExplicitComponent
 from wisdem.commonse.solvers import brentq
 
 logger = logging.getLogger("wisdem/weis")
@@ -2547,7 +2549,7 @@ class virtual_factory(object):
             )  # [$] Equipment for spar caps infusion is assumed at 1700 $ per meter of spar cap length
         else:
             cutting_chamfering_unit = 2.0e5  # Assume one pultrusion cutting and chamfering unit costs $200k
-            max_sc_length = np.max([blade_specs["length_sc_lp"], blade_specs["length_sc_hp"]])
+            max_sc_length = np.maximum(blade_specs["length_sc_lp"], blade_specs["length_sc_hp"])
             stacking_table = 100.0 * max_sc_length  # Assume a table to stack the SC planks will cost $100 per meter
             fixture_unit = 200.0 * max_sc_length  # Assume a SC fixture will cost $200 per meter
             self.equipm_investment[3 + self.n_webs] = (
@@ -2957,6 +2959,33 @@ class BladeSplit(ExplicitComponent):
         outputs["layer_start_nd_outer"] = inputs["layer_start_nd"][:, self.id_joint_position :]
         outputs["layer_end_nd_outer"] = inputs["layer_end_nd"][:, self.id_joint_position :]
 
+    def setup_partials(self):
+        joint = self.id_joint_position
+        self.declare_partials(["blade_length_inner", "blade_length_outer"], ["blade_length", "joint_position"])
+        stations = np.arange(self.n_span)
+        for part, span in (("_inner", stations[: joint + 1]), ("_outer", stations[joint:])):
+            self.declare_partials("s" + part, "s")
+            for name in ("chord", "coord_xy_interp", "web_start_nd", "web_end_nd", "layer_thickness", "layer_start_nd", "layer_end_nd"):
+                shape = self._var_rel2meta[name]["shape"]
+                entries = np.arange(int(np.prod(shape))).reshape(shape)
+                entries = (entries[span] if len(shape) != 2 else entries[:, span]).ravel()
+                if len(entries):
+                    self.declare_partials(name + part, name, rows=np.arange(len(entries)), cols=entries, val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        length, position, s = inputs["blade_length"], inputs["joint_position"], inputs["s"]
+        partials["blade_length_inner", "blade_length"] = position
+        partials["blade_length_inner", "joint_position"] = length
+        partials["blade_length_outer", "blade_length"] = 1.0 - position
+        partials["blade_length_outer", "joint_position"] = -length
+        for part, first, last in (("_inner", 0, self.id_joint_position), ("_outer", self.id_joint_position, self.n_span - 1)):
+            size = s[last] - s[first]
+            x = (s[first : last + 1] - s[first]) / size
+            J = np.eye(self.n_span)[first : last + 1]
+            J[:, first] += x - 1.0
+            J[:, last] -= x
+            partials["s" + part, "s"] = J / size
+
 
 class TotalBladeCosts(ExplicitComponent):
     def initialize(self):
@@ -2994,6 +3023,118 @@ class TotalBladeCosts(ExplicitComponent):
             outputs["total_blade_cost"] = 0.0
         else:
             outputs["total_blade_cost"] = inputs["inner_blade_cost"] + inputs["outer_blade_cost"] + inputs["joint_cost"]
+
+    def setup_partials(self):
+        if not self.options["modeling_options"]["user_elastic"]["blade"]:
+            self.declare_partials("total_blade_cost", ["inner_blade_cost", "outer_blade_cost", "joint_cost"], val=1.0)
+
+
+class _Field:
+    """Values along the blade and their derivatives with respect to inputs at the same station, as {(input, row): values}"""
+
+    def __init__(self, values, partials):
+        self.values, self.partials = values, partials
+
+    def __mul__(self, other):
+        d = {k: v * other.values for k, v in self.partials.items()}
+        for k, v in other.partials.items():
+            d[k] = d.get(k, 0.0) + self.values * v
+        return _Field(self.values * other.values, d)
+
+    def __sub__(self, other):
+        d = dict(self.partials)
+        for k, v in other.partials.items():
+            d[k] = d.get(k, 0.0) - v
+        return _Field(self.values - other.values, d)
+
+
+class _Totals:
+    """Lengths, areas, volumes, and masses of the blade, as sums of terms that are linear in one _Field.
+
+    The terms are kept, so that the same list gives the values and the derivatives.
+    """
+
+    def __init__(self, s, blade_length, root_preform_length, shapes):
+        self.s, self.blade_length, self.root = s, blade_length, root_preform_length
+        self.shapes = shapes  # number of entries by name
+        self.first = dict(zip(shapes, np.cumsum([0] + list(shapes.values()))))
+        self.terms = {}
+
+    def add(self, name, kind, field=None, a=0, b=None, factor=(1.0, None, None), index=0, replace=False):
+        """Add a term to a total.
+
+        kind : str
+            integral of the field over the length from station a up to b (not included),
+            root for its integral over the root preform, point for its value at station a, or
+            length for the length between the stations a and b
+        factor : tuple
+            number, and its derivative with respect to a material property as {(input, material): value}
+        replace : bool
+            drop the terms from before
+        """
+        row = self.first[name] + index
+        if replace:
+            self.terms[row] = []
+        self.terms.setdefault(row, []).append((kind, field, a, len(self.s) if b is None else b, factor[0], factor[1]))
+
+    def _value(self, kind, field, a, b):
+        s, L = self.s, self.blade_length
+        if kind == "length":
+            return (s[b] - s[a]) * L
+        f = field.values
+        if kind == "point":
+            return f[a]
+        if kind == "root":
+            return 0.5 * (f[0] + np.interp(self.root, s, f)) * L * self.root
+        return np.sum(np.diff(s[a:b] * L) * (f[a + 1 : b] + f[a : b - 1]) / 2.0) if b > a + 1 else 0.0
+
+    def values(self):
+        """All totals as a dictionary, with arrays for those that have several entries"""
+        x = np.zeros(sum(self.shapes.values()), dtype=np.result_type(self.s, self.blade_length, *self._types()))
+        for row, terms in self.terms.items():
+            x[row] = sum(factor * self._value(*term) for *term, factor, _ in terms)
+        return self.unpack(x)
+
+    def _types(self):
+        return [np.result_type(f.values if f else 0.0, c) for terms in self.terms.values() for _, f, _, _, c, _ in terms] or [float]
+
+    def unpack(self, x):
+        return {k: x[self.first[k] : self.first[k] + n] if n != 1 or k in ("web_length",) else x[self.first[k]] for k, n in self.shapes.items()}
+
+    def jacobian(self, columns, size):
+        """Derivatives of all totals with respect to the inputs, whose first columns are given by name"""
+        s, L, n = self.s, self.blade_length, len(self.s)
+        J = np.zeros((sum(self.shapes.values()), size))
+        by_s, by_L, by_root = columns["s"], columns["blade_length"], columns["root_preform_length"]
+        W, D = interp_weights(self.root, s)
+        W, D = W[0], D[0]
+        for row, terms in self.terms.items():
+            for kind, field, a, b, factor, by_factor in terms:
+                if kind == "length":
+                    J[row, by_s + b] += factor * L
+                    J[row, by_s + a] -= factor * L
+                    J[row, by_L] += factor * (s[b] - s[a])
+                    continue
+                f, w = field.values, np.zeros(n)
+                if kind == "point":
+                    w[a] = 1.0
+                elif kind == "root":
+                    slope, mean = D @ f, 0.5 * (f[0] + W @ f)
+                    w = 0.5 * L * self.root * W
+                    w[0] += 0.5 * L * self.root
+                    J[row, by_s : by_s + n] -= factor * 0.5 * L * self.root * slope * W
+                    J[row, by_L] += factor * mean * self.root
+                    J[row, by_root] += factor * L * (mean + 0.5 * self.root * slope)
+                elif b > a + 1:
+                    w[a:b], dx = trapz_deriv(f[a:b], s[a:b] * L)
+                    J[row, by_s + a : by_s + b] += factor * L * dx
+                    J[row, by_L] += factor * (dx @ s[a:b])
+                for (name, k), d in field.partials.items():
+                    first = columns[name] + k * n
+                    J[row, first : first + n] += factor * w * d
+                for (name, k), d in (by_factor or {}).items():
+                    J[row, columns[name] + k] += d * (w @ f)
+        return J
 
 
 # OpenMDAO component to execute the blade cost model
@@ -3313,456 +3454,292 @@ class BladeCost(ExplicitComponent):
             desc="Total blade cost (variable and fixed)",
         )
 
-    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
-        # Inputs
-        s = inputs["s"]
-        chord = inputs["chord"]
-        blade_length = inputs["blade_length"][0]
-        s = inputs["s"]
-        layer_start_nd = inputs["layer_start_nd"]
-        layer_end_nd = inputs["layer_end_nd"]
-        web_start_nd = inputs["web_start_nd"]
-        web_end_nd = inputs["web_end_nd"]
-        layer_thickness = inputs["layer_thickness"]
-        orth = discrete_inputs["orth"]
-        rho_mat = inputs["rho"]
-        waste = inputs["waste"]
-        build_layer = discrete_inputs["build_layer"]
-        ply_t = inputs["ply_t"].copy()
-        # When ply thickness is not defined or set to 0, set to high number to avoid inf laminate thickness later on
-        ply_t[ply_t == 0] = 1.0e6
-        roll_mass = inputs["roll_mass"]
-        fwf = inputs["fwf"]
-        fvf = inputs["fvf"]
-        unit_cost = inputs["unit_cost"]
-        flange_adhesive_squeezed = inputs["flange_adhesive_squeezed"][0]
-        flange_thick = inputs["flange_thick"][0]
-        flange_width = inputs["flange_width"][0]
-        t_bolt_spacing = inputs["t_bolt_spacing"][0]
-        t_bolt_unit_cost = inputs["t_bolt_unit_cost"]
-        barrel_nut_unit_cost = inputs["barrel_nut_unit_cost"]
-        LPS_unit_cost = inputs["LPS_unit_cost"]
-        if self.root:
-            root_preform_length = inputs["root_preform_length"][0]
-        else:
-            root_preform_length = 0.0
+    # Totals of the blade with one entry.  ss is the suction side (low pressure), ps the pressure side (high pressure)
+    TOTALS = [
+        name + side
+        for name in (
+            "area", "area_root_skin", "n_plies_root", "volume_root_preform", "mass_root_preform", "area_root", "spar_cap_area",
+            "spar_cap_length", "width_sc_start", "width_sc_end", "area_sc", "volume2lay_sc", "fabric2lay_sc", "mass_sc",
+            "max_n_plies_sc", "fabric2lay_shell", "mass_shell", "areacore2lay_shell", "fabric2lay_le_reinf", "fabric2lay_te_reinf",
+        )
+        for side in ("_ss", "_ps")
+    ] + ["chord_root", "chord_mid", "chord_max"]  # fmt: skip
+    # Totals with an entry for each web
+    WEBS = ["web_length", "web_area", "web_height_start", "web_height_end", "mass_webs", "volumeskin2lay_webs", "fabric2lay_webs"]
+    # Inputs of the cost model besides the totals: first results of materials, then inputs of the component
+    MATERIALS = ["total_mat_cost", "n_rolls", "ply_area", "ply_area_scrap"]
+    DIRECT = ["blade_length", "root_preform_length", "flange_width", "t_bolt_spacing", "t_bolt_unit_cost", "barrel_nut_unit_cost", "LPS_unit_cost"]
 
-        # Compute arc length along blade span
-        arc_L_i = np.zeros(self.n_span)
-        arc_L_SS_i = np.zeros(self.n_span)
-        arc_L_PS_i = np.zeros(self.n_span)
-        xy_arc_nd_LE = np.zeros(self.n_span)
-        web_height = np.zeros((self.n_webs, self.n_span))
+    def sections(self, inputs):
+        """Perimeter of the airfoils, position of the leading edge along it as a fraction, and height of the webs, all for a chord of
+        one, with the points that the webs end at"""
+        xy = inputs["coord_xy_interp"]
+        n = self.n_span
+        station = np.arange(n)
+        arc = np.concatenate((np.zeros((n, 1)), np.cumsum(np.sqrt(np.sum(np.diff(xy, axis=1) ** 2, axis=2)), axis=1)), axis=1)
+        sec = SimpleNamespace(perimeter=arc[:, -1], nose_point=np.array([np.argmin(xy[i, :, 0]) for i in station]))
+        arc_nd = np.real(arc / arc[:, -1:])
+        sec.nose = arc[station, sec.nose_point] / sec.perimeter
+        # the suction side is in front if its points are above the chord
+        sec.suction_first = np.array([k > 0 and np.mean(np.real(xy[i, :k, 1])) > 0 for i, k in enumerate(sec.nose_point)])
+        # Compute height the webs along span
+        sec.web_points = np.array(
+            [
+                [[np.argmin(np.abs(arc_nd[i] - np.real(inputs[k][j, i]))) for i in station] for j in range(self.n_webs)]
+                for k in ("web_start_nd", "web_end_nd")
+            ],
+            dtype=int,
+        ).reshape(2, self.n_webs, n)
+        d = xy[station, sec.web_points[0]] - xy[station, sec.web_points[1]]
+        sec.web_height = np.sqrt(np.sum(d**2, axis=2))
+        return sec
 
-        for i in range(self.n_span):
-            # Compute the arc length (arc_L_i) of the non dimensional airfoil coordinates
-            xy_coord_i = inputs["coord_xy_interp"][i, :, :]
-            xy_arc_i = arc_length(xy_coord_i)
-            arc_L_i[i] = xy_arc_i[-1]
-            xy_arc_nd_i = xy_arc_i / arc_L_i[i]
-            # Get the half perimeters
-            idx_le = np.argmin(xy_coord_i[:, 0])
-            xy_arc_nd_LE[i] = xy_arc_nd_i[idx_le]
-            if np.mean(xy_coord_i[:idx_le, 1]) > 0:
-                arc_L_SS_i[i] = xy_arc_i[idx_le]
-                arc_L_PS_i[i] = xy_arc_i[-1] - xy_arc_i[idx_le]
-            else:
-                arc_L_PS_i[i] = xy_arc_i[idx_le]
-                arc_L_SS_i[i] = xy_arc_i[-1] - xy_arc_i[idx_le]
+    def totals(self, inputs, discrete_inputs, sec):
+        """Lengths, areas, volumes and masses that the materials, labor and equipment depend on"""
+        n, n_webs, n_layers = self.n_span, self.n_webs, self.n_layers
+        root_preform_length = inputs["root_preform_length"][0] if self.root else 0.0
+        shapes = {"layer_volume": n_layers, "mat_volume": self.n_mat}
+        shapes.update({k: n_webs for k in self.WEBS})
+        shapes.update({k: 1 for k in self.TOTALS})
+        total = _Totals(inputs["s"], inputs["blade_length"][0], root_preform_length, shapes)
 
-            # Compute height the webs along span
-            for j in range(self.n_webs):
-                id_start = np.argmin(np.abs(xy_arc_nd_i - web_start_nd[j, i]))
-                id_end = np.argmin(np.abs(xy_arc_nd_i - web_end_nd[j, i]))
-                web_height[j, i] = np.sqrt((xy_coord_i[id_start, 0] - xy_coord_i[id_end, 0])**2 +
-                                             (xy_coord_i[id_start, 1] - xy_coord_i[id_end, 1])**2) * (
-                                             chord[i])
+        def field(values, name, row=0):
+            return _Field(values, {(name, row): np.ones(n)})
 
-        # Compute materials from the yaml
-        layer_volume_span_ss = np.zeros((self.n_layers, self.n_span))
-        layer_volume_span_ps = np.zeros((self.n_layers, self.n_span))
-        layer_volume_span_webs = np.zeros((self.n_layers, self.n_span))
-        layer_volume = np.zeros(self.n_layers)
-        mat_volume = np.zeros(self.n_mat)
-        sect_perimeter = arc_L_i * chord
-        sect_perimeter_ss = arc_L_SS_i * chord
-        sect_perimeter_ps = arc_L_PS_i * chord
-        web_length = np.zeros(self.n_webs)
-        volumeskin2lay_webs = np.zeros(self.n_webs)
-        fabric2lay_webs = np.zeros(self.n_webs)
-        mass_webs = np.zeros(self.n_webs)
-        web_indices = np.zeros((self.n_webs, 2), dtype=int)
-        spar_cap_width_ss = np.zeros(self.n_span)
-        spar_cap_width_ps = np.zeros(self.n_span)
-        spar_cap_length_ss = 0.0
-        spar_cap_length_ps = 0.0
-        width_sc_start_ss = 0.0
-        width_sc_end_ss = 0.0
-        width_sc_start_ps = 0.0
-        width_sc_end_ps = 0.0
-        fabric2lay_sc_ss = 0.0
-        volume2lay_sc_ss = 0.0
-        fabric2lay_sc_ps = 0.0
-        volume2lay_sc_ps = 0.0
-        mass_sc_ss = 0.0
-        mass_sc_ps = 0.0
-        max_n_plies_sc_ss = 0.0
-        max_n_plies_sc_ps = 0.0
-        fabric2lay_shell_ss = 0.0
-        fabric2lay_shell_ps = 0.0
-        n_plies_root_ss = 0.0
-        n_plies_root_ps = 0.0
-        volume_root_preform_ss = 0.0
-        volume_root_preform_ps = 0.0
-        areacore2lay_shell_ss = 0.0
-        areacore2lay_shell_ps = 0.0
-        fabric2lay_te_reinf_ss = 0.0
-        fabric2lay_te_reinf_ps = 0.0
-        fabric2lay_le_reinf_ss = 0.0
-        fabric2lay_le_reinf_ps = 0.0
-        mass_root_preform_ss = 0.0
-        mass_root_preform_ps = 0.0
-        mass_shell_ss = 0.0
-        mass_shell_ps = 0.0
+        real = np.real
+        chord = field(inputs["chord"], "chord")
+        nose = field(sec.nose, "nose")
+        sect_perimeter = field(sec.perimeter, "perimeter") * chord
+        web_height = [field(sec.web_height[j], "web_height", j) * chord for j in range(n_webs)]
+        thickness, start_nd, end_nd = (real(inputs["layer_" + k]) for k in ("thickness", "start_nd", "end_nd"))
+        ply_t, rho = inputs["ply_t"], inputs["rho"]
+        orth, build_layer = discrete_inputs["orth"], discrete_inputs["build_layer"]
+        names = list(discrete_inputs["mat_name"])
+        no_field = _Field(np.zeros(n), {})
         tol_LE = 1.0e-5
-        pultruded_spar_caps = False
-        area_sc_ss = 0.
-        volume2lay_sc_ss = 0.
-        fabric2lay_sc_ss = 0.
-        mass_sc_ss = 0.
-        max_n_plies_sc_ss = 0.
-        area_sc_ps = 0.
-        volume2lay_sc_ps = 0.
-        fabric2lay_sc_ps = 0.
-        mass_sc_ps = 0.
-        max_n_plies_sc_ps = 0.
+        web_indices = np.zeros((n_webs, 2), dtype=int)
+        self.pultruded_spar_caps = False
 
+        for i_lay in range(n_layers):
+            if not np.max(thickness[i_lay, :]) > 0.0:
+                continue
+            imin, imax = np.nonzero(thickness[i_lay, :])[0][[0, -1]]
+            t, start, end = (field(inputs[k][i_lay, :], k, i_lay) for k in ("layer_thickness", "layer_start_nd", "layer_end_nd"))
+            i_mat = names.index(self.layer_mat[i_lay])
+            by_mass = (rho[i_mat], {("rho", i_mat): 1.0})
+            # When ply thickness is not defined or set to 0, set to high number to avoid inf laminate thickness later on
+            if real(ply_t[i_mat]) == 0:
+                by_ply = (1.0e-6, None)
+            else:
+                by_ply = (1.0 / ply_t[i_mat], {("ply_t", i_mat): -1.0 / ply_t[i_mat] ** 2})
 
-        for i_lay in range(self.n_layers):
-            if np.max(layer_thickness[i_lay, :]) > 0.0:
-                imin, imax = np.nonzero(layer_thickness[i_lay, :])[0][[0, -1]]
-
-                width_ss = np.zeros(self.n_span)
-                width_ps = np.zeros(self.n_span)
-                if build_layer[i_lay] >= 0:
-                    # Determine on which of the two molds the layer should go
-                    if (
-                        layer_start_nd[i_lay, imin] < xy_arc_nd_LE[imin] + tol_LE
-                        and layer_end_nd[i_lay, imin] > xy_arc_nd_LE[imin] - tol_LE
-                    ):
-                        SS = True
-                        PS = True
-                    elif (
-                        layer_start_nd[i_lay, imin] > xy_arc_nd_LE[imin] - tol_LE
-                        and layer_end_nd[i_lay, imin] <= 1.0 + tol_LE
-                        and layer_start_nd[i_lay, imin] < layer_end_nd[i_lay, imin]
-                    ):
-                        SS = False
-                        PS = True
-                    elif (
-                        layer_start_nd[i_lay, imin] < xy_arc_nd_LE[imin] + tol_LE
-                        and layer_end_nd[i_lay, imin] < xy_arc_nd_LE[imin] + tol_LE
-                    ):
-                        SS = True
-                        PS = False
-                    else:
-                        SS = False
-                        PS = False
-                        logger.debug(
-                            "The layer "
-                            + self.layer_name[i_lay]
-                            + " cannot be assigned "
-                            + " neither to suction nor to pressure. Please check your input geometry yaml."
-                        )
-
-                    # Compute width layer
-                    width = arc_L_i * chord * (layer_end_nd[i_lay, :] - layer_start_nd[i_lay, :])
-                    # Compute width in the suction side
-                    if SS and PS:
-                        width_ss = arc_L_i * chord * (xy_arc_nd_LE - layer_start_nd[i_lay, :])
-                        width_ps = arc_L_i * chord * (layer_end_nd[i_lay, :] - xy_arc_nd_LE)
-                    elif SS and not PS:
-                        width_ss = width
-                    else:
-                        width_ps = width
-                    # Compute the volume per unit meter for each layer split per side
-                    layer_volume_span_ss[i_lay, :] = layer_thickness[i_lay, :] * width_ss
-                    layer_volume_span_ps[i_lay, :] = layer_thickness[i_lay, :] * width_ps
+            width_ss = width_ps = volume_ss = volume_ps = no_field
+            SS = PS = False
+            if build_layer[i_lay] >= 0:
+                # Determine on which of the two molds the layer should go
+                first, last, edge = start_nd[i_lay, imin], end_nd[i_lay, imin], real(sec.nose[imin])
+                if first < edge + tol_LE and last > edge - tol_LE:
+                    SS = PS = True
+                elif first > edge - tol_LE and last <= 1.0 + tol_LE and first < last:
+                    PS = True
+                elif first < edge + tol_LE and last < edge + tol_LE:
+                    SS = True
                 else:
-                    web_id = int(- build_layer[i_lay] - 1)
-                    SS = False
-                    PS = False
-                    # Compute the volume per unit meter for each layer
-                    layer_volume_span_webs[i_lay, :] = (
-                        layer_thickness[i_lay, :] * web_height[web_id, :]
+                    logger.debug(
+                        "The layer "
+                        + self.layer_name[i_lay]
+                        + " cannot be assigned "
+                        + " neither to suction nor to pressure. Please check your input geometry yaml."
                     )
-                    # Compute length of shear webs
-                    if web_length[web_id] == 0:
-                        web_length[web_id] = (s[imax] - s[imin]) * blade_length
-                        web_indices[web_id, :] = [imin, imax]
-                # Compute volume of layer
-                layer_volume_span = (
-                    layer_volume_span_ss[i_lay, :] + layer_volume_span_ps[i_lay, :] + layer_volume_span_webs[i_lay, :]
-                )
-                try:
-                    # Numpy v1/2 clash
-                    layer_volume[i_lay] = np.trapezoid(layer_volume_span, s * blade_length)
-                except AttributeError:
-                    layer_volume[i_lay] = np.trapz(layer_volume_span, s * blade_length)
 
-                # Assign volume to corresponding material
-                mat_name = self.layer_mat[i_lay]
-                i_mat = discrete_inputs["mat_name"].index(mat_name)
-                mat_volume[i_mat] += layer_volume[i_lay]
+                # Compute width layer, split per side
+                width = sect_perimeter * (end - start)
+                if SS and PS:
+                    width_ss = sect_perimeter * (nose - start)
+                    width_ps = sect_perimeter * (end - nose)
+                elif SS:
+                    width_ss = width
+                else:
+                    width_ps = width
+                # Compute the volume per unit meter for each layer split per side
+                volume_ss, volume_ps = t * width_ss, t * width_ps
+                volumes = [volume_ss, volume_ps]
+            else:
+                web_id = int(-build_layer[i_lay] - 1)
+                volumes = [t * web_height[web_id]]
+                # Compute length of shear webs
+                if web_indices[web_id, 1] == web_indices[web_id, 0]:
+                    total.add("web_length", "length", a=imin, b=imax, index=web_id, replace=True)
+                    web_indices[web_id, :] = [imin, imax]
 
-                # Root plies
-                if orth[i_mat] and layer_thickness[i_lay, 0] > 0.0:
-                    if SS:
-                        n_plies_root_ss += layer_thickness[i_lay, 0] / ply_t[i_mat]
-                    if PS:
-                        n_plies_root_ps += layer_thickness[i_lay, 0] / ply_t[i_mat]
+            sides = (("_ss", SS, width_ss, volume_ss), ("_ps", PS, width_ps, volume_ps))
 
-                # Root volume
+            # Compute volume of layer and assign it to corresponding material
+            for volume in volumes:
+                total.add("layer_volume", "integral", volume, index=i_lay)
+                total.add("mat_volume", "integral", volume, index=i_mat)
+
+            if orth[i_mat]:
+                for side, on, width_side, volume in sides:
+                    # Root plies
+                    if on and thickness[i_lay, 0] > 0.0:
+                        total.add("n_plies_root" + side, "point", t, 0, factor=by_ply)
+                    # Root volume
+                    total.add("volume_root_preform" + side, "root", volume)
+                    total.add("mass_root_preform" + side, "root", volume, factor=by_mass)
+                    total.add("area_root" + side, "root", width_side, replace=True)
+
+            layer_name = self.layer_name[i_lay].lower()
+            # Fabric shear webs
+            if build_layer[i_lay] < 0:
+                total.add("mass_webs", "integral", volumes[0], factor=by_mass, index=web_id)
                 if orth[i_mat]:
-                    layer_volume_span_interp_ss = np.interp(root_preform_length, s, layer_volume_span_ss[i_lay, :])
-                    layer_volume_span_interp_ps = np.interp(root_preform_length, s, layer_volume_span_ps[i_lay, :])
-                    try:
-                        add_volume_ss = np.trapezoid(
-                            np.r_[layer_volume_span_ss[i_lay, 0], layer_volume_span_interp_ss],
-                            np.r_[0, blade_length * root_preform_length],
-                        )
-                        add_volume_ps = np.trapezoid(
-                            np.r_[layer_volume_span_ps[i_lay, 0], layer_volume_span_interp_ps],
-                            np.r_[0, blade_length * root_preform_length],
-                        )
-                    except AttributeError:
-                        add_volume_ss = np.trapz(
-                            np.r_[layer_volume_span_ss[i_lay, 0], layer_volume_span_interp_ss],
-                            np.r_[0, blade_length * root_preform_length],
-                        )
-                        add_volume_ps = np.trapz(
-                            np.r_[layer_volume_span_ps[i_lay, 0], layer_volume_span_interp_ps],
-                            np.r_[0, blade_length * root_preform_length],
-                        )
-                    volume_root_preform_ss += add_volume_ss
-                    volume_root_preform_ps += add_volume_ps
-                    mass_root_preform_ss += add_volume_ss * rho_mat[i_mat]
-                    mass_root_preform_ps += add_volume_ps * rho_mat[i_mat]
-                    width_ss_interp = np.interp(root_preform_length, s, width_ss)
-                    width_ps_interp = np.interp(root_preform_length, s, width_ps)
-                    try:
-                        area_root_ss = np.trapezoid(np.r_[width_ss[0], width_ss_interp], np.r_[0, blade_length * root_preform_length])
-                        area_root_ps = np.trapezoid(np.r_[width_ps[0], width_ps_interp], np.r_[0, blade_length * root_preform_length])
-                    except AttributeError:
-                        area_root_ss = np.trapz(np.r_[width_ss[0], width_ss_interp], np.r_[0, blade_length * root_preform_length])
-                        area_root_ps = np.trapz(np.r_[width_ps[0], width_ps_interp], np.r_[0, blade_length * root_preform_length])
+                    total.add("volumeskin2lay_webs", "integral", volumes[0], index=web_id)
+                    total.add("fabric2lay_webs", "integral", volumes[0], factor=by_ply, index=web_id)
 
-                # Fabric shear webs
-                if build_layer[i_lay] < 0:
-                    web_id = int(- build_layer[i_lay] - 1)
-                    try:
-                        add_volume = np.trapezoid(layer_volume_span_webs[i_lay, :], s * blade_length)
-                    except AttributeError:
-                        add_volume = np.trapz(layer_volume_span_webs[i_lay, :], s * blade_length)
-                    mass_webs[web_id] += add_volume * rho_mat[i_mat]
-                    if orth[i_mat]:
-                        volumeskin2lay_webs[web_id] += add_volume
-                        fabric2lay_webs[web_id] += add_volume / ply_t[i_mat]
-
-                # Spar caps
-                elif self.layer_name[i_lay].lower() == self.spar_cap_ss:
-                    spar_cap_width_ss[imin:imax] = width[imin:imax]
-                    spar_cap_length_ss = (s[imax] - s[imin]) * blade_length
-                    width_sc_start_ss = width[imin]
-                    width_sc_end_ss = width[imax]
-                    try:
-                        area_sc_ss = np.trapezoid(width[imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_sc_ss = np.trapezoid(layer_volume_span_ss[i_lay, :], s * blade_length)
-                    except AttributeError:
-                        area_sc_ss = np.trapz(width[imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_sc_ss = np.trapz(layer_volume_span_ss[i_lay, :], s * blade_length)
-                    fabric2lay_sc_ss = volume2lay_sc_ss / ply_t[i_mat]
-                    mass_sc_ss = volume2lay_sc_ss * rho_mat[i_mat]
-                    max_n_plies_sc_ss = max(layer_thickness[i_lay, :]) / ply_t[i_mat]
-                    if fvf[i_mat] > 0.6:
-                        pultruded_spar_caps = True
+            # Spar caps
+            elif layer_name in (self.spar_cap_ss, self.spar_cap_ps):
+                side = "_ss" if layer_name == self.spar_cap_ss else "_ps"
+                inside = np.zeros(n)
+                inside[imin:imax] = 1.0
+                total.add("spar_cap_area" + side, "integral", width * _Field(inside, {}), replace=True)
+                total.add("spar_cap_length" + side, "length", a=imin, b=imax, replace=True)
+                total.add("width_sc_start" + side, "point", width, imin, replace=True)
+                total.add("width_sc_end" + side, "point", width, imax, replace=True)
+                total.add("area_sc" + side, "integral", width, imin, imax, replace=True)
+                # The volume on the suction side is also taken for the spar cap on the pressure side
+                total.add("volume2lay_sc" + side, "integral", volume_ss, replace=True)
+                total.add("fabric2lay_sc" + side, "integral", volume_ss, factor=by_ply, replace=True)
+                total.add("mass_sc" + side, "integral", volume_ss, factor=by_mass, replace=True)
+                total.add("max_n_plies_sc" + side, "point", t, np.argmax(thickness[i_lay, :]), factor=by_ply, replace=True)
+                if side == "_ss":
+                    self.pultruded_spar_caps = bool(inputs["fvf"][i_mat] > 0.6)
+                    if self.pultruded_spar_caps:
                         logger.debug(
                             "The fiber volume fraction in the spar caps is above 60%, the blade cost model model assumes pultrusion for the spar caps"
                         )
-                    else:
-                        pultruded_spar_caps = False
-                elif self.layer_name[i_lay].lower() == self.spar_cap_ps:
-                    spar_cap_width_ps[imin:imax] = width[imin:imax]
-                    spar_cap_length_ps = (s[imax] - s[imin]) * blade_length
-                    width_sc_start_ps = width[imin]
-                    width_sc_end_ps = width[imax]
-                    try:
-                        area_sc_ps = np.trapezoid(width[imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_sc_ps = np.trapezoid(layer_volume_span_ss[i_lay, :], s * blade_length)
-                    except AttributeError:
-                        area_sc_ps = np.trapz(width[imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_sc_ps = np.trapz(layer_volume_span_ss[i_lay, :], s * blade_length)
-                    fabric2lay_sc_ps = volume2lay_sc_ps / ply_t[i_mat]
-                    mass_sc_ps = volume2lay_sc_ps * rho_mat[i_mat]
-                    max_n_plies_sc_ps = max(layer_thickness[i_lay, :]) / ply_t[i_mat]
 
-                # Shell skins
-                elif orth[i_mat] == 1 and ply_t[i_mat] < 1.e-2 and layer_start_nd[i_lay, imin] < 0.1 and layer_end_nd[i_lay, imin] > 0.9:
-                    try:
-                        volume2lay_shell_ss = np.trapezoid(layer_volume_span_ss[i_lay, :], s * blade_length)
-                        volume2lay_shell_ps = np.trapezoid(layer_volume_span_ps[i_lay, :], s * blade_length)
-                    except AttributeError:
-                        volume2lay_shell_ss = np.trapz(layer_volume_span_ss[i_lay, :], s * blade_length)
-                        volume2lay_shell_ps = np.trapz(layer_volume_span_ps[i_lay, :], s * blade_length)
-                    fabric2lay_shell_ss += volume2lay_shell_ss / ply_t[i_mat]
-                    fabric2lay_shell_ps += volume2lay_shell_ps / ply_t[i_mat]
-                    mass_shell_ss += volume2lay_shell_ss * rho_mat[i_mat]
-                    mass_shell_ps += volume2lay_shell_ps * rho_mat[i_mat]
+            # Shell skins
+            elif orth[i_mat] == 1 and real(1.0 / by_ply[0]) < 1.0e-2 and start_nd[i_lay, imin] < 0.1 and end_nd[i_lay, imin] > 0.9:
+                for side, _, _, volume in sides:
+                    total.add("fabric2lay_shell" + side, "integral", volume, factor=by_ply)
+                    total.add("mass_shell" + side, "integral", volume, factor=by_mass)
 
-                # Shell core
-                elif orth[i_mat] == 0 and layer_start_nd[i_lay, imin] > 0.01 and layer_end_nd[i_lay, imin] < 0.99:
-                    try:
-                        areacore2lay_shell_ss += np.trapezoid(width_ss[imin:imax], s[imin:imax] * blade_length)
-                        areacore2lay_shell_ps += np.trapezoid(width_ps[imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_coreshell_ss = np.trapezoid(layer_volume_span_ss[i_lay, imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_coreshell_ps = np.trapezoid(layer_volume_span_ps[i_lay, imin:imax], s[imin:imax] * blade_length)
-                    except AttributeError:
-                        areacore2lay_shell_ss += np.trapz(width_ss[imin:imax], s[imin:imax] * blade_length)
-                        areacore2lay_shell_ps += np.trapz(width_ps[imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_coreshell_ss = np.trapz(layer_volume_span_ss[i_lay, imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_coreshell_ps = np.trapz(layer_volume_span_ps[i_lay, imin:imax], s[imin:imax] * blade_length)
-                    mass_shell_ss += volume2lay_coreshell_ss * rho_mat[i_mat]
-                    mass_shell_ps += volume2lay_coreshell_ps * rho_mat[i_mat]
+            # Shell core
+            elif orth[i_mat] == 0 and start_nd[i_lay, imin] > 0.01 and end_nd[i_lay, imin] < 0.99:
+                for side, _, width_side, volume in sides:
+                    total.add("areacore2lay_shell" + side, "integral", width_side, imin, imax)
+                    total.add("mass_shell" + side, "integral", volume, imin, imax, factor=by_mass)
 
-                # TE/LE reinforcement
-                elif orth[i_mat] == 1:
-                    try:
-                        length2lay_reinf = np.trapezoid(layer_thickness[i_lay, imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_reinf_ss = np.trapezoid(layer_volume_span_ss[i_lay, imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_reinf_ps = np.trapezoid(layer_volume_span_ps[i_lay, imin:imax], s[imin:imax] * blade_length)
-                    except AttributeError:
-                        length2lay_reinf = np.trapz(layer_thickness[i_lay, imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_reinf_ss = np.trapz(layer_volume_span_ss[i_lay, imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_reinf_ps = np.trapz(layer_volume_span_ps[i_lay, imin:imax], s[imin:imax] * blade_length)
-                    if np.mean(layer_start_nd[i_lay, :]) > 0.0 and np.mean(layer_end_nd[i_lay, :]) > 0.0:
-                        LE = True
-                        TE = False
-                    else:
-                        LE = False
-                        TE = True
-                    if SS:
-                        mass_shell_ss += volume2lay_reinf_ss * rho_mat[i_mat]
-                        if LE:
-                            fabric2lay_le_reinf_ss += length2lay_reinf / ply_t[i_mat]
-                        else:
-                            fabric2lay_te_reinf_ss += length2lay_reinf / ply_t[i_mat]
-                    else:
-                        mass_shell_ps += volume2lay_reinf_ps * rho_mat[i_mat]
-                        if LE:
-                            fabric2lay_le_reinf_ps += length2lay_reinf / ply_t[i_mat]
-                        else:
-                            fabric2lay_te_reinf_ps += length2lay_reinf / ply_t[i_mat]
-                # else:
-                #     print("Layer not accounted for in the labor and cycle time model")
+            # TE/LE reinforcement
+            elif orth[i_mat] == 1:
+                LE = np.mean(start_nd[i_lay, :]) > 0.0 and np.mean(end_nd[i_lay, :]) > 0.0
+                side, _, _, volume = sides[0 if SS else 1]
+                total.add("mass_shell" + side, "integral", volume, imin, imax, factor=by_mass)
+                total.add(("fabric2lay_le_reinf" if LE else "fabric2lay_te_reinf") + side, "integral", t, imin, imax, factor=by_ply)
+            # else:
+            #     print("Layer not accounted for in the labor and cycle time model")
+
+        for j, (first, last) in enumerate(web_indices):
+            total.add("web_area", "integral", web_height[j], first, last, index=j)
+            total.add("web_height_start", "point", web_height[j], first, index=j)
+            total.add("web_height_end", "point", web_height[j], last, index=j)
+
+        # Skins on both sides
+        front = sect_perimeter * nose
+        back = sect_perimeter - front
+        for side, first in (("_ss", sec.suction_first), ("_ps", ~sec.suction_first)):
+            first = first.astype(float)
+            skin = front * _Field(first, {}) - back * _Field(first - 1.0, {})
+            total.add("area" + side, "integral", skin)
+            total.add("area_root_skin" + side, "root", skin)
+
+        total.add("chord_root", "point", chord, 0)
+        total.add("chord_mid", "point", chord, np.argmin(np.abs(real(inputs["s"]) - 0.5)))
+        total.add("chord_max", "point", chord, np.argmax(inputs["chord"]))
+        return total
+
+    def materials(self, x, web_length, discrete_inputs):
+        """Mass and cost of the materials.
+
+        x has the volumes of the materials, mat_volume, and inputs of the component.  Returns a dictionary with outputs of the
+        component and the results in MATERIALS: the cost with scrap, and the number of rolls and the area of the fabrics to cut.
+        """
+        volume, rho, waste, fwf, unit_cost, ply_t = (x[k] for k in ("mat_volume", "rho", "waste", "fwf", "unit_cost", "ply_t"))
+        names = list(discrete_inputs["mat_name"])
 
         # Compute masses of laminates with and without waste factor
-        mat_mass = mat_volume * rho_mat
-        mat_mass_scrap = mat_volume * rho_mat * (1.0 + waste)
+        mat_mass = volume * rho
+        mat_mass_scrap = mat_mass * (1.0 + waste)
 
         # Compute costs
-        dry_laminate_mass = mat_mass * fwf
-        complementary_mass = mat_mass * (1.0 - fwf)
-        mat_cost = np.zeros(self.n_mat)
-        i_resin = discrete_inputs["mat_name"].index("resin")
-        for i_mat in range(self.n_mat):
-            if fwf[i_mat] == 0:
-                mat_cost[i_mat] += complementary_mass[i_mat] * unit_cost[i_mat]
-            else:
-                mat_cost[i_mat] = dry_laminate_mass[i_mat] * unit_cost[i_mat]
-                mat_cost[i_resin] += complementary_mass[i_mat] * unit_cost[i_resin]
-
+        dry = np.real(fwf) != 0
+        mat_cost = np.where(dry, mat_mass * fwf, mat_mass * (1.0 - fwf)) * unit_cost
+        i_resin = names.index("resin")
+        # A composite material that is called resin only counts the resin of the materials after it
+        resin = np.where(dry, mat_mass * (1.0 - fwf), 0.0) * unit_cost[i_resin]
+        mat_cost[i_resin] += np.sum(resin[i_resin if dry[i_resin] else 0 :])
         mat_cost_scrap = mat_cost * (1.0 + waste)
 
         # Compute total fabric area, with and without scrap factor
-        mat_area = np.zeros_like(mat_volume)
-        mat_area[ply_t != 0.0] = mat_volume[ply_t != 0.0] / ply_t[ply_t != 0.0]
+        mat_area = volume / np.where(np.real(ply_t) == 0, 1.0e6, ply_t)
         mat_area_scrap = mat_area * (1.0 + waste)
 
         # Estimate adhesive mass and costs
-        length_bonding_lines = 2.0 * blade_length + 2 * np.sum(web_length)
-        bonding_lines_vol = length_bonding_lines * flange_thick * flange_width * (1.0 + flange_adhesive_squeezed)
-        if "adhesive" not in discrete_inputs["mat_name"] and "Adhesive" not in discrete_inputs["mat_name"]:
+        length_bonding_lines = 2.0 * x["blade_length"] + 2 * web_length
+        bonding_lines_vol = length_bonding_lines * x["flange_thick"] * x["flange_width"] * (1.0 + x["flange_adhesive_squeezed"])
+        if "adhesive" not in names and "Adhesive" not in names:
             raise Exception(
                 "Warning: a material named adhesive (or Adhesive) is not defined in the input yaml.  This is required for the blade cost model"
             )
-        try:
-            i_adhesive = discrete_inputs["mat_name"].index("adhesive")
-        except:
-            i_adhesive = discrete_inputs["mat_name"].index("Adhesive")
-        mat_mass[i_adhesive] += bonding_lines_vol * rho_mat[i_adhesive]
+        i_adhesive = names.index("adhesive" if "adhesive" in names else "Adhesive")
+        mat_mass[i_adhesive] += bonding_lines_vol * rho[i_adhesive]
         mat_cost[i_adhesive] += mat_mass[i_adhesive] * unit_cost[i_adhesive]
-        mat_mass_scrap[i_adhesive] += bonding_lines_vol * rho_mat[i_adhesive]
+        mat_mass_scrap[i_adhesive] += bonding_lines_vol * rho[i_adhesive]
         mat_cost_scrap[i_adhesive] += mat_mass_scrap[i_adhesive] * unit_cost[i_adhesive]
 
+        fabric = (np.asarray(discrete_inputs["orth"]) == 1) & (np.real(x["roll_mass"]) > 0)
+        return {
+            "mat_volume": volume,
+            "mat_mass": mat_mass,
+            "mat_cost": mat_cost,
+            "mat_cost_scrap": mat_cost_scrap,
+            "total_mat_cost": np.sum(mat_cost_scrap),
+            "n_rolls": np.sum(mat_mass_scrap[fabric] / x["roll_mass"][fabric]),
+            "ply_area": np.sum(mat_area[fabric]),
+            "ply_area_scrap": np.sum(mat_area_scrap[fabric]),
+        }
+
+    def costs(self, x):
+        """Costs, labor hours and cycle times, from the totals and the inputs of the component with the names in MATERIALS and DIRECT"""
+        blade_length, root_preform_length, flange_width = x["blade_length"], x["root_preform_length"], x["flange_width"]
+        web_length = x["web_length"]
+        pultruded_spar_caps = self.pultruded_spar_caps
+        chord = x["chord_root"]
+
         # Hub connection and lightning protection system
-        n_bolts = np.pi * chord[0] / t_bolt_spacing
-        bolts_cost = n_bolts * t_bolt_unit_cost
-        nuts_cost = n_bolts * barrel_nut_unit_cost
-        mid_span_station = np.argmin(np.abs(s - 0.5))
-        # LPS_mass = LPS_unit_mass * (blade_length + chord[mid_span_station])
-        LPS_cost = LPS_unit_cost * (blade_length + chord[mid_span_station])
-        # tot_metallic_mass = LPS_mass + n_bolts * (t_bolt_unit_mass + barrel_nut_unit_mass)
+        n_bolts = np.pi * chord / x["t_bolt_spacing"]
+        bolts_cost = n_bolts * x["t_bolt_unit_cost"]
+        nuts_cost = n_bolts * x["barrel_nut_unit_cost"]
+        LPS_cost = x["LPS_unit_cost"] * (blade_length + x["chord_mid"])
         total_metallic_parts_cost = bolts_cost + nuts_cost + LPS_cost
 
         # Consumables
         bom = blade_bom()
-        web_area = np.zeros(self.n_webs)
-        for i_web in range(self.n_webs):
-            try:
-                web_area[i_web] = np.trapezoid(
-                    web_height[i_web, web_indices[i_web, 0] : web_indices[i_web, 1]],
-                    blade_length * s[web_indices[i_web, 0] : web_indices[i_web, 1]],
-                )
-            except AttributeError:
-                web_area[i_web] = np.trapz(
-                    web_height[i_web, web_indices[i_web, 0] : web_indices[i_web, 1]],
-                    blade_length * s[web_indices[i_web, 0] : web_indices[i_web, 1]],
-                )
-        web_area_w_flanges = web_area + 2.0 * web_length * flange_width
-        try:
-            ss_area = np.trapezoid(sect_perimeter_ss, blade_length * s)
-            ps_area = np.trapezoid(sect_perimeter_ps, blade_length * s)
-        except AttributeError:
-            ss_area = np.trapz(sect_perimeter_ss, blade_length * s)
-            ps_area = np.trapz(sect_perimeter_ps, blade_length * s)
+        web_area_w_flanges = x["web_area"] + 2.0 * web_length * flange_width
+        ss_area, ps_area = x["area_ss"], x["area_ps"]
         ss_area_w_flanges = ss_area + 2.0 * flange_width * blade_length
         ps_area_w_flanges = ps_area + 2.0 * flange_width * blade_length
-        try:
-            spar_cap_ss_area = np.trapezoid(spar_cap_width_ss, blade_length * s)
-            spar_cap_ps_area = np.trapezoid(spar_cap_width_ps, blade_length * s)
-        except AttributeError:
-            spar_cap_ss_area = np.trapz(spar_cap_width_ss, blade_length * s)
-            spar_cap_ps_area = np.trapz(spar_cap_width_ps, blade_length * s)
-        sect_perimeter_ss_interp = np.interp(root_preform_length, s, sect_perimeter_ss)
-        try:
-            ss_area_root = np.trapezoid(np.r_[sect_perimeter_ss[0], sect_perimeter_ss_interp], np.r_[0, blade_length * root_preform_length])
-        except AttributeError:
-            ss_area_root = np.trapz(np.r_[sect_perimeter_ss[0], sect_perimeter_ss_interp], np.r_[0, blade_length * root_preform_length])
-        sect_perimeter_ps_interp = np.interp(root_preform_length, s, sect_perimeter_ps)
-        try:
-            ps_area_root = np.trapezoid(np.r_[sect_perimeter_ps[0], sect_perimeter_ps_interp], np.r_[0, blade_length * root_preform_length])
-        except AttributeError:
-            ps_area_root = np.trapz(np.r_[sect_perimeter_ps[0], sect_perimeter_ps_interp], np.r_[0, blade_length * root_preform_length])
         bom.blade_specs = {}
         bom.blade_specs["area_webs_w_flanges"] = web_area_w_flanges
         bom.blade_specs["area_lpskin_wo_flanges"] = ss_area
         bom.blade_specs["area_hpskin_wo_flanges"] = ps_area
         bom.blade_specs["area_lpskin_w_flanges"] = ss_area_w_flanges
         bom.blade_specs["area_hpskin_w_flanges"] = ps_area_w_flanges
-        bom.blade_specs["area_sc_lp"] = spar_cap_ss_area
-        bom.blade_specs["area_sc_hp"] = spar_cap_ps_area
-        bom.blade_specs["area_lp_root"] = ss_area_root
-        bom.blade_specs["area_hp_root"] = ps_area_root
+        bom.blade_specs["area_sc_lp"] = x["spar_cap_area_ss"]
+        bom.blade_specs["area_sc_hp"] = x["spar_cap_area_ps"]
+        bom.blade_specs["area_lp_root"] = x["area_root_skin_ss"]
+        bom.blade_specs["area_hp_root"] = x["area_root_skin_ps"]
         bom.blade_specs["TE_length"] = blade_length
         bom.blade_specs["LE_length"] = blade_length
         bom.blade_specs["length_webs"] = web_length
@@ -3779,65 +3756,61 @@ class BladeCost(ExplicitComponent):
             consumable_cost_w_waste.append(consumables[name]["total_cost_w_waste"])
 
         total_blade_mat_cost_w_waste = (
-            np.sum(mat_cost_scrap) + total_metallic_parts_cost + total_consumable_cost_w_waste
+            x["total_mat_cost"] + total_metallic_parts_cost + total_consumable_cost_w_waste
         )
 
         # Labor and cycle time
         blade_specs = {}
         mat_dictionary = {}
-        mat_dictionary["mat_name"] = discrete_inputs["mat_name"]
-        mat_dictionary["orth"] = orth
-        mat_dictionary["roll_mass"] = roll_mass
-        mat_dictionary["total_mass_w_waste"] = mat_mass_scrap
-        mat_dictionary["total_ply_area_w_waste"] = mat_area
-        mat_dictionary["total_ply_area_wo_waste"] = mat_area_scrap
+        # All fabrics together, with the rolls as unit of the mass
+        mat_dictionary["mat_name"] = ["fabric"]
+        mat_dictionary["orth"] = [1]
+        mat_dictionary["roll_mass"] = [1.0]
+        mat_dictionary["total_mass_w_waste"] = [x["n_rolls"]]
+        mat_dictionary["total_ply_area_w_waste"] = [x["ply_area"]]
+        mat_dictionary["total_ply_area_wo_waste"] = [x["ply_area_scrap"]]
 
         metallic_parts = {}
         blade_specs["pultruded_spar_caps"] = pultruded_spar_caps
         blade_specs["blade_length"] = blade_length
         blade_specs["root_preform_length"] = root_preform_length
-        blade_specs["root_D"] = chord[0]
-        blade_specs["n_plies_root_lp"] = n_plies_root_ss
-        blade_specs["n_plies_root_hp"] = n_plies_root_ps
-        blade_specs["volume_root_preform_lp"] = volume_root_preform_ss
-        blade_specs["volume_root_preform_hp"] = volume_root_preform_ps
+        blade_specs["root_D"] = chord
+        blade_specs["n_plies_root_lp"] = x["n_plies_root_ss"]
+        blade_specs["n_plies_root_hp"] = x["n_plies_root_ps"]
+        blade_specs["volume_root_preform_lp"] = x["volume_root_preform_ss"]
+        blade_specs["volume_root_preform_hp"] = x["volume_root_preform_ps"]
         blade_specs["n_webs"] = self.n_webs
         blade_specs["length_webs"] = web_length
-        web_height_start = np.zeros(self.n_webs)
-        web_height_end = np.zeros(self.n_webs)
-        for i in range(self.n_webs):
-            web_height_start[i] = web_height[i, web_indices[i, 0]]
-            web_height_end[i] = web_height[i, web_indices[i, 1]]
-        blade_specs["height_webs_start"] = web_height_start
-        blade_specs["height_webs_end"] = web_height_end
-        blade_specs["area_webs_w_core"] = web_area
+        blade_specs["height_webs_start"] = x["web_height_start"]
+        blade_specs["height_webs_end"] = x["web_height_end"]
+        blade_specs["area_webs_w_core"] = x["web_area"]
         blade_specs["area_webs_w_flanges"] = web_area_w_flanges
-        blade_specs["fabric2lay_webs"] = fabric2lay_webs
-        blade_specs["volumeskin2lay_webs"] = volumeskin2lay_webs
-        blade_specs["length_sc_lp"] = spar_cap_length_ss
-        blade_specs["length_sc_hp"] = spar_cap_length_ps
-        blade_specs["width_sc_start_lp"] = width_sc_start_ss
-        blade_specs["width_sc_end_lp"] = width_sc_end_ss
-        blade_specs["width_sc_start_hp"] = width_sc_start_ps
-        blade_specs["width_sc_end_hp"] = width_sc_end_ps
-        blade_specs["fabric2lay_sc_lp"] = fabric2lay_sc_ss
-        blade_specs["fabric2lay_sc_hp"] = fabric2lay_sc_ps
-        blade_specs["volume2lay_sc_lp"] = volume2lay_sc_ss
-        blade_specs["volume2lay_sc_hp"] = volume2lay_sc_ps
-        blade_specs["max_n_plies_sc_lp"] = max_n_plies_sc_ss
-        blade_specs["max_n_plies_sc_hp"] = max_n_plies_sc_ps
+        blade_specs["fabric2lay_webs"] = x["fabric2lay_webs"]
+        blade_specs["volumeskin2lay_webs"] = x["volumeskin2lay_webs"]
+        blade_specs["length_sc_lp"] = x["spar_cap_length_ss"]
+        blade_specs["length_sc_hp"] = x["spar_cap_length_ps"]
+        blade_specs["width_sc_start_lp"] = x["width_sc_start_ss"]
+        blade_specs["width_sc_end_lp"] = x["width_sc_end_ss"]
+        blade_specs["width_sc_start_hp"] = x["width_sc_start_ps"]
+        blade_specs["width_sc_end_hp"] = x["width_sc_end_ps"]
+        blade_specs["fabric2lay_sc_lp"] = x["fabric2lay_sc_ss"]
+        blade_specs["fabric2lay_sc_hp"] = x["fabric2lay_sc_ps"]
+        blade_specs["volume2lay_sc_lp"] = x["volume2lay_sc_ss"]
+        blade_specs["volume2lay_sc_hp"] = x["volume2lay_sc_ps"]
+        blade_specs["max_n_plies_sc_lp"] = x["max_n_plies_sc_ss"]
+        blade_specs["max_n_plies_sc_hp"] = x["max_n_plies_sc_ps"]
         blade_specs["area_lpskin_wo_flanges"] = ss_area
         blade_specs["area_hpskin_wo_flanges"] = ps_area
         blade_specs["area_lpskin_w_flanges"] = ss_area_w_flanges
         blade_specs["area_hpskin_w_flanges"] = ps_area_w_flanges
-        blade_specs["fabric2lay_shell_lp"] = fabric2lay_shell_ss
-        blade_specs["fabric2lay_shell_hp"] = fabric2lay_shell_ps
-        blade_specs["areacore2lay_shell_lp"] = areacore2lay_shell_ss
-        blade_specs["areacore2lay_shell_hp"] = areacore2lay_shell_ps
-        blade_specs["fabric2lay_te_reinf_lp"] = fabric2lay_te_reinf_ss
-        blade_specs["fabric2lay_te_reinf_hp"] = fabric2lay_te_reinf_ps
-        blade_specs["fabric2lay_le_reinf_lp"] = fabric2lay_le_reinf_ss
-        blade_specs["fabric2lay_le_reinf_hp"] = fabric2lay_le_reinf_ps
+        blade_specs["fabric2lay_shell_lp"] = x["fabric2lay_shell_ss"]
+        blade_specs["fabric2lay_shell_hp"] = x["fabric2lay_shell_ps"]
+        blade_specs["areacore2lay_shell_lp"] = x["areacore2lay_shell_ss"]
+        blade_specs["areacore2lay_shell_hp"] = x["areacore2lay_shell_ps"]
+        blade_specs["fabric2lay_te_reinf_lp"] = x["fabric2lay_te_reinf_ss"]
+        blade_specs["fabric2lay_te_reinf_hp"] = x["fabric2lay_te_reinf_ps"]
+        blade_specs["fabric2lay_le_reinf_lp"] = x["fabric2lay_le_reinf_ss"]
+        blade_specs["fabric2lay_le_reinf_hp"] = x["fabric2lay_le_reinf_ps"]
         blade_specs["skin_perimeter_wo_root"] = 2.0 * blade_length * (1.0 - root_preform_length)
         blade_specs["skin_perimeter_w_root"] = 2.0 * blade_length
         metallic_parts["n_bolts"] = n_bolts
@@ -3849,27 +3822,27 @@ class BladeCost(ExplicitComponent):
         total_non_gating_ct = sum(non_gating_ct)
 
         # Virtual factory
-        blade_specs["max_chord"] = np.max(chord)
-        blade_specs["mass_root_preform_lp"] = mass_root_preform_ss
-        blade_specs["mass_root_preform_hp"] = mass_root_preform_ps
-        blade_specs["mass_webs"] = mass_webs
-        blade_specs["mass_sc_lp"] = mass_sc_ss
-        blade_specs["mass_sc_hp"] = mass_sc_ps
-        blade_specs["mass_shell_lp"] = mass_shell_ss
-        blade_specs["mass_shell_hp"] = mass_shell_ps
+        blade_specs["max_chord"] = x["chord_max"]
+        blade_specs["mass_root_preform_lp"] = x["mass_root_preform_ss"]
+        blade_specs["mass_root_preform_hp"] = x["mass_root_preform_ps"]
+        blade_specs["mass_webs"] = x["mass_webs"]
+        blade_specs["mass_sc_lp"] = x["mass_sc_ss"]
+        blade_specs["mass_sc_hp"] = x["mass_sc_ps"]
+        blade_specs["mass_shell_lp"] = x["mass_shell_ss"]
+        blade_specs["mass_shell_hp"] = x["mass_shell_ps"]
         blade_specs["blade_mass"] = (
-            mass_root_preform_ss
-            + mass_root_preform_ps
-            + np.sum(mass_webs)
-            + mass_sc_ss
-            + mass_sc_ps
-            + mass_shell_ss
-            + mass_shell_ps
+            x["mass_root_preform_ss"]
+            + x["mass_root_preform_ps"]
+            + np.sum(x["mass_webs"])
+            + x["mass_sc_ss"]
+            + x["mass_sc_ps"]
+            + x["mass_shell_ss"]
+            + x["mass_shell_ps"]
         )
-        blade_specs["area_lp_root"] = area_root_ss
-        blade_specs["area_hp_root"] = area_root_ps
-        blade_specs["area_sc_lp"] = area_sc_ss
-        blade_specs["area_sc_hp"] = area_sc_ps
+        blade_specs["area_lp_root"] = x["area_root_ss"]
+        blade_specs["area_hp_root"] = x["area_root_ps"]
+        blade_specs["area_sc_lp"] = x["area_sc_ss"]
+        blade_specs["area_sc_hp"] = x["area_sc_ps"]
         vf = virtual_factory(blade_specs, operation, skin_mold_gating_ct, non_gating_ct)
         total_cost_labor, total_labor_overhead = vf.execute_direct_labor_cost(operation, labor_hours)
         total_cost_utility = vf.execute_utility_cost(operation, skin_mold_gating_ct + non_gating_ct)
@@ -3895,32 +3868,200 @@ class BladeCost(ExplicitComponent):
         # Total blade cost
         total_blade_cost = blade_variable_cost + blade_fixed_cost
 
-        # Assign outputs
-        outputs["sect_perimeter"] = sect_perimeter
-        outputs["layer_volume"] = layer_volume
-        outputs["mat_volume"] = mat_volume
-        outputs["mat_mass"] = mat_mass
-        outputs["mat_cost"] = mat_cost
-        outputs["mat_cost_scrap"] = mat_cost_scrap
-        outputs["total_metallic_parts_cost"] = total_metallic_parts_cost
-        outputs["total_consumable_cost_w_waste"] = total_consumable_cost_w_waste
-        outputs["total_blade_mat_cost_w_waste"] = total_blade_mat_cost_w_waste
-        # Labor and cycle time
-        outputs["total_labor_hours"] = total_labor_hours
-        outputs["total_skin_mold_gating_ct"] = total_skin_mold_gating_ct
-        outputs["total_non_gating_ct"] = total_non_gating_ct
-        # Total costs
-        outputs["total_cost_labor"] = total_cost_labor
-        outputs["total_cost_utility"] = total_cost_utility
-        outputs["blade_variable_cost"] = blade_variable_cost
-        outputs["total_cost_equipment"] = total_cost_equipment
-        outputs["total_cost_tooling"] = total_cost_tooling
-        outputs["total_cost_building"] = total_cost_building
-        outputs["total_maintenance_cost"] = total_maintenance_cost
-        outputs["total_labor_overhead"] = total_labor_overhead
-        outputs["cost_capital"] = cost_capital
-        outputs["blade_fixed_cost"] = blade_fixed_cost
-        outputs["total_blade_cost"] = total_blade_cost
+        return {
+            "total_metallic_parts_cost": total_metallic_parts_cost,
+            "total_consumable_cost_w_waste": total_consumable_cost_w_waste,
+            "total_blade_mat_cost_w_waste": total_blade_mat_cost_w_waste,
+            "total_labor_hours": total_labor_hours,
+            "total_skin_mold_gating_ct": total_skin_mold_gating_ct,
+            "total_non_gating_ct": total_non_gating_ct,
+            "total_cost_labor": total_cost_labor,
+            "total_cost_utility": total_cost_utility,
+            "blade_variable_cost": blade_variable_cost,
+            "total_cost_equipment": total_cost_equipment,
+            "total_cost_tooling": total_cost_tooling,
+            "total_cost_building": total_cost_building,
+            "total_maintenance_cost": total_maintenance_cost,
+            "total_labor_overhead": total_labor_overhead,
+            "cost_capital": cost_capital,
+            "blade_fixed_cost": blade_fixed_cost,
+            "total_blade_cost": total_blade_cost,
+        }
+
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
+        sec = self.sections(inputs)
+        total = self.totals(inputs, discrete_inputs, sec)
+        x = total.values()
+        outputs["sect_perimeter"] = sec.perimeter * inputs["chord"]
+        outputs["layer_volume"] = x["layer_volume"]
+
+        materials = self.materials(self.material_inputs(inputs, x["mat_volume"]), np.sum(x["web_length"]), discrete_inputs)
+        for k in ("mat_volume", "mat_mass", "mat_cost", "mat_cost_scrap"):
+            outputs[k] = materials[k]
+
+        x.update({k: materials[k] for k in self.MATERIALS})
+        x.update({k: inputs[k][0] for k in self.DIRECT})
+        x["root_preform_length"] = total.root
+        for k, v in self.costs(x).items():
+            outputs[k] = v
+
+    def material_inputs(self, inputs, volume):
+        x = {k: inputs[k] if inputs[k].size == self.n_mat and k in self.BY_MATERIAL else inputs[k][0] for k in self.BY_MATERIAL + self.FLANGES}
+        x["mat_volume"] = volume
+        return x
+
+    BY_MATERIAL = ["rho", "waste", "fwf", "unit_cost", "ply_t", "roll_mass"]
+    FLANGES = ["blade_length", "flange_thick", "flange_width", "flange_adhesive_squeezed"]
+    # Inputs along the blade
+    SHAPE = ["s", "blade_length", "chord", "coord_xy_interp", "layer_thickness", "layer_start_nd", "layer_end_nd"]
+
+    def setup_partials(self):
+        n = self.n_span
+        station = np.arange(n)
+        points = 2 * self.n_xy
+        self.declare_partials("sect_perimeter", "chord", rows=station, cols=station)
+        self.declare_partials("sect_perimeter", "coord_xy_interp", rows=np.repeat(station, points), cols=np.arange(n * points))
+
+        # Outputs with the inputs that they depend on
+        metal = ["chord", "blade_length", "t_bolt_spacing", "t_bolt_unit_cost", "barrel_nut_unit_cost", "LPS_unit_cost"]
+        mass = self.SHAPE + ["rho"] + self.FLANGES[1:]
+        root = ["root_preform_length"] if self.root else []
+        consumables = self.SHAPE + ["flange_width"] + root
+        labor = consumables + ["rho", "waste", "ply_t", "roll_mass", "t_bolt_spacing"]
+        factory = ["total_labor_hours", "total_skin_mold_gating_ct", "total_non_gating_ct", "total_cost_labor", "total_cost_utility",
+                   "total_cost_equipment", "total_cost_tooling", "total_cost_building", "total_maintenance_cost", "total_labor_overhead"]  # fmt: skip
+        everything = sorted(set(metal + mass + labor + self.BY_MATERIAL))
+        self.dependencies = {k: self.SHAPE for k in ("layer_volume", "mat_volume")}
+        self.dependencies.update({"mat_mass": mass, "mat_cost": mass + ["fwf", "unit_cost"], "mat_cost_scrap": mass + ["fwf", "unit_cost", "waste"]})
+        self.dependencies.update({"total_metallic_parts_cost": metal, "total_consumable_cost_w_waste": consumables})
+        self.dependencies["total_blade_mat_cost_w_waste"] = sorted(set(metal + mass + consumables + ["fwf", "unit_cost", "waste"]))
+        self.dependencies.update({k: labor for k in factory})
+        self.dependencies.update({k: everything for k in ("blade_variable_cost", "cost_capital", "blade_fixed_cost", "total_blade_cost")})
+        for of, wrt in self.dependencies.items():
+            self.declare_partials(of, wrt)
+
+    @staticmethod
+    def _steps(function, x):
+        """Results of function(x), a dictionary of numbers and arrays, as one vector, and its derivatives with respect to all
+        entries of the dictionary x by complex steps.
+
+        Returns the rows of the results by name, and {name: array(results, entries)}
+        """
+        flat = lambda y: np.concatenate([np.atleast_1d(v) for v in y.values()])
+        J = {}
+        z = {k: np.asarray(v, dtype=complex)[()] for k, v in x.items()}
+        with np.complex_step(), warnings.catch_warnings():
+            warnings.simplefilter("error", ComplexWarning)  # an imaginary part that is lost
+            for name, value in z.items():
+                entries = []
+                for k in range(np.size(value)):
+                    step = np.zeros(np.shape(value), dtype=complex)
+                    step[k if np.ndim(value) else ()] = 1j * STEP
+                    entries.append(np.imag(flat(function({**z, name: value + step}))) / STEP)
+                J[name] = np.stack(entries, axis=1) if entries else None
+        y = {k: np.size(v) for k, v in function(x).items()}
+        ends = np.cumsum([0] + list(y.values()))
+        return {k: slice(i, j) for k, i, j in zip(y, ends[:-1], ends[1:])}, J
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n = self.n_span
+        sec = self.sections(inputs)
+        total = self.totals(inputs, discrete_inputs, sec)
+        x = total.values()
+
+        # Columns of the derivatives: the airfoils are given by perimeter, nose and web_height first
+        sizes = {"perimeter": n, "nose": n, "web_height": n * self.n_webs}
+        sizes.update({k: inputs[k].size for k in inputs if k != "coord_xy_interp"})
+        ends = np.cumsum([0] + list(sizes.values()))
+        columns = dict(zip(sizes, ends[:-1]))
+        size = ends[-1]
+        J_total = total.jacobian(columns, size)
+        by_total = lambda k: J_total[total.first[k] : total.first[k] + total.shapes[k]]
+        if not self.root:
+            J_total[:, columns["root_preform_length"]] = 0.0
+
+        def chain(J, others):
+            """Derivatives with respect to all columns from those with respect to the arguments of materials or costs"""
+            out = 0.0
+            for k, d in J.items():
+                if d is None:
+                    continue
+                if k in others:
+                    out = out + d @ others[k]
+                elif k in total.shapes:
+                    out = out + d @ by_total(k)
+                elif k != "root_preform_length" or self.root:
+                    direct = np.zeros((len(d), size))
+                    direct[:, columns[k] : columns[k] + d.shape[1]] = d
+                    out = out + direct
+            return out
+
+        arguments = self.material_inputs(inputs, x["mat_volume"])
+        arguments["web_length"] = np.sum(x["web_length"])
+        run = lambda y: self.materials(y, y["web_length"], discrete_inputs)
+        rows, J = self._steps(run, arguments)
+        J_mat = chain(J, {"web_length": np.sum(by_total("web_length"), axis=0)[np.newaxis, :]})
+        result = {k: J_mat[rows[k]] for k in ("mat_volume", "mat_mass", "mat_cost", "mat_cost_scrap")}
+        result["layer_volume"] = by_total("layer_volume")
+
+        materials = run(arguments)
+        arguments = {k: x[k] for k in self.WEBS + self.TOTALS}
+        arguments.update({k: materials[k] for k in self.MATERIALS})
+        arguments.update({k: inputs[k][0] for k in self.DIRECT})
+        arguments["root_preform_length"] = total.root
+        rows, J = self._steps(self.costs, arguments)
+        J_cost = chain(J, {k: J_mat[rows_] for k, rows_ in self._material_rows(materials).items()})
+        result.update({k: J_cost[v] for k, v in rows.items()})
+
+        shape = self.section_partials(inputs, sec)
+        for of, names in self.dependencies.items():
+            J = result[of]
+            for wrt in names:
+                if wrt == "coord_xy_interp":
+                    d = 0.0
+                    for k, by_points in shape.items():
+                        rows_ = J[:, columns[k] : columns[k] + sizes[k]].reshape(len(J), -1, n)
+                        d = d + np.einsum("owi,wip->oip", rows_, by_points)
+                    partials[of, wrt] = d.reshape(len(J), -1)
+                else:
+                    partials[of, wrt] = J[:, columns[wrt] : columns[wrt] + sizes[wrt]]
+        partials["sect_perimeter", "chord"] = sec.perimeter
+        partials["sect_perimeter", "coord_xy_interp"] = (inputs["chord"][:, np.newaxis] * shape["perimeter"][0]).ravel()
+
+    def _material_rows(self, materials):
+        ends = np.cumsum([0] + [np.size(v) for v in materials.values()])
+        return {k: slice(i, j) for k, i, j in zip(materials, ends[:-1], ends[1:]) if k in self.MATERIALS}
+
+    def section_partials(self, inputs, sec):
+        """Derivatives of the results of sections with respect to the coordinates at the same station: arrays with shape
+        (rows, stations, coordinates), with a row for each web"""
+        xy = inputs["coord_xy_interp"]
+        n, station = self.n_span, np.arange(self.n_span)
+        d = np.diff(xy, axis=1)
+        length = np.sqrt(np.sum(d**2, axis=2))[:, :, np.newaxis]
+        unit = d / np.where(length > 0.0, length, 1.0)
+        before = (np.arange(self.n_xy - 1) < sec.nose_point[:, np.newaxis])[:, :, np.newaxis]  # segments up to the leading edge
+
+        def spread(v):
+            """From the change of segments to that of their end points"""
+            out = np.zeros(xy.shape)
+            out[:, :-1] -= v
+            out[:, 1:] += v
+            return out
+
+        perimeter = spread(unit)
+        nose = (spread(unit * before) - sec.nose[:, np.newaxis, np.newaxis] * perimeter) / sec.perimeter[:, np.newaxis, np.newaxis]
+        webs = np.zeros((self.n_webs,) + xy.shape)
+        for j in range(self.n_webs):
+            first, last = sec.web_points[:, j]
+            v = xy[station, first] - xy[station, last]
+            v = v / np.where(sec.web_height[j] > 0.0, sec.web_height[j], 1.0)[:, np.newaxis]
+            webs[j, station, first] += v
+            webs[j, station, last] -= v
+        out = {"perimeter": perimeter[np.newaxis], "nose": nose[np.newaxis]}
+        if self.n_webs:
+            out["web_height"] = webs
+        return {k: v.reshape(len(v), n, -1) for k, v in out.items()}
 
 
 # OpenMDAO group to execute the blade cost model without the rest of WISDEM

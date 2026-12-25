@@ -1,5 +1,6 @@
 import wisdem.commonse.cnumpy as np
 import openmdao.api as om
+import scipy.sparse as sparse
 import logging
 
 import wisdem.commonse.utilities as util
@@ -9,12 +10,81 @@ from wisdem.commonse.component import ExplicitComponent
 
 NNODES_MAX = 500  # 1000
 NELEM_MAX = 500  # 1000
-RIGID = 1e30
 EPS = 1e-6
 
 logger = logging.getLogger("wisdem/weis")
 
-class PlatformFrame(ExplicitComponent):
+
+class NumberedComponent(ExplicitComponent):
+    """Component with arrays for all nodes or elements of the platform, which are filled from the front and end with NULL.
+
+    The numbers of the nodes and elements follow from the geometry and can change during an optimization, while the rows
+    and cols of declare_partials are fixed at setup.  Partials that are declared as a CSR matrix take a new matrix at every
+    point, also with entries at other positions, so that they are sparse and right for every numbering.
+    """
+
+    def _size(self, name):
+        return int(np.prod(self._var_rel2meta[name]["shape"]))
+
+    def declare_numbered(self, of, wrt):
+        """Declare partials that set_numbered fills."""
+        self._numbered = getattr(self, "_numbered", {})
+        for o in [of] if isinstance(of, str) else of:
+            for w in [wrt] if isinstance(wrt, str) else wrt:
+                self._numbered[o, w] = shape = (self._size(o), self._size(w))
+                # OpenMDAO does not accept partials without any entry here
+                self.declare_partials(o, w, val=sparse.csr_matrix(([1.0], ([0], [0])), shape=shape))
+
+    def set_numbered(self, partials, entries):
+        """Fill all partials from declare_numbered.
+
+        entries has lists of (rows, cols, values) for each pair, which are broadcast.  Entries at the same place add up.
+        """
+        for pair, shape in self._numbered.items():
+            parts = [[v.ravel() for v in np.broadcast_arrays(*p)] for p in entries.pop(pair, [])]
+            if parts:
+                rows, cols, values = (np.concatenate(v) for v in zip(*parts))
+                partials[pair] = sparse.csr_matrix((values.astype(float), (rows, cols)), shape=shape)
+            else:
+                partials[pair] = sparse.csr_matrix(shape)
+        if entries:
+            raise KeyError("partials that were not declared: {}".format(sorted(entries)))
+
+
+class Entries(dict):
+    """Entries of partials for NumberedComponent.set_numbered."""
+
+    def add(self, of, wrt, rows, cols, values=1.0):
+        self.setdefault((of, wrt), []).append((rows, cols, values))
+
+
+def member_names(opt):
+    """Names of the members as they are used in the inputs."""
+    return [f"member{k}_{name}" for k, name in enumerate(opt["floating"]["members"]["name"])]
+
+
+def parallel_axis(R):
+    """Inertia of a unit mass at R, as [xx yy zz xy xz yz], and its derivatives with respect to R."""
+    x, y, z = R
+    P = np.array([y**2 + z**2, x**2 + z**2, x**2 + y**2, -x * y, -x * z, -y * z])
+    dP = np.array([[0, 2 * y, 2 * z], [2 * x, 0, 2 * z], [2 * x, 2 * y, 0], [-y, -x, 0], [-z, 0, -x], [0, -z, -y]])
+    return P, dP
+
+
+def rotated_inertia(I, vec):
+    """Inertia [xx yy zz xy xz yz] of a member along vec in global directions, and its derivatives with respect to I and vec."""
+    unit_z, h = np.array([0.0, 0.0, 1.0]), 1e-30
+    T = util.rotate_align_vectors(vec, unit_z)
+    dI = np.stack([util.unassembleI(T @ util.assembleI(e) @ T.T) for e in np.eye(6)], axis=1)
+    dvec = np.zeros((6, 3))
+    for k, e in enumerate(np.eye(3)):
+        dT = np.imag(util.rotate_align_vectors(vec + 1j * h * e, unit_z)) / h
+        half = dT @ util.assembleI(I) @ T.T
+        dvec[:, k] = util.unassembleI(half + half.T)
+    return dI @ I, dI, dvec
+
+
+class PlatformFrame(NumberedComponent):
     def initialize(self):
         self.options.declare("options")
 
@@ -119,34 +189,31 @@ class PlatformFrame(ExplicitComponent):
         self.set_node_props(inputs, outputs)
         self.set_element_props(inputs, outputs, discrete_inputs, discrete_outputs)
 
+    def numbering(self, inputs):
+        """Numbers of the nodes in the platform, where nodes of several members at the same place become one.
+
+        Returns
+        -------
+        xyz : array[n, 3], nodes of all members one after the other
+        first : for each node of the platform, the row in xyz that it is taken from
+        number : for each row in xyz, the node of the platform
+        start : first row in xyz of each member, and n
+        """
+        xyz = [inputs[f"{name}:nodes_xyz"] for name in member_names(self.options["options"])]
+        xyz = [x[: np.where(x[:, 0] == NULL)[0][0], :] for x in xyz]
+        start = np.cumsum([0] + [len(x) for x in xyz])
+        xyz = np.concatenate(xyz)
+        _, first, number = np.unique(np.round(xyz, 8), axis=0, return_index=True, return_inverse=True)
+        return xyz, first, number.ravel(), start
+
     def set_connectivity(self, inputs, outputs):
-        # Load in number of members
-        opt = self.options["options"]
-        n_member = opt["floating"]["members"]["n_members"]
+        nodes_temp, idx, inv, start = self.numbering(inputs)
+        for k in range(len(start) - 1):
+            for ii in range(start[k + 1] - start[k]):
+                self.node_mem2glob[(k, ii)] = inv[start[k] + ii]
+        elem_n1 = np.concatenate([np.arange(i, j - 1) for i, j in zip(start[:-1], start[1:])])
+        elem_n2 = elem_n1 + 1
 
-        # Initialize running lists across all members
-        nodes_temp = np.empty((0, 3))
-        elem_n1 = np.array([], dtype=np.int_)
-        elem_n2 = np.array([], dtype=np.int_)
-
-        # Look over members and grab all nodes and internal connections
-        for k in range(n_member):
-            kname = opt['floating']['members']['name'][k]
-            inode_xyz = inputs[f"member{k}_{kname}:nodes_xyz"]
-            inodes = np.where(inode_xyz[:, 0] == NULL)[0][0]
-            inode_xyz = inode_xyz[:inodes, :]
-            inode_range = np.arange(inodes - 1)
-
-            n = nodes_temp.shape[0]
-            for ii in range(inodes):
-                self.node_mem2glob[(k, ii)] = n + ii
-
-            elem_n1 = np.append(elem_n1, n + inode_range)
-            elem_n2 = np.append(elem_n2, n + inode_range + 1)
-            nodes_temp = np.append(nodes_temp, inode_xyz, axis=0)
-
-        # Reveal connectivity by using mapping to unique node positions
-        _, idx, inv = np.unique(np.round(nodes_temp, 8), axis=0, return_index=True, return_inverse=True)
         nodes = nodes_temp[idx, :]
         nnode = nodes.shape[0]
         outputs["platform_nodes"] = NULL * np.ones((NNODES_MAX, 3))
@@ -157,14 +224,10 @@ class PlatformFrame(ExplicitComponent):
         nelem = elem_n1.size
         outputs["platform_elem_n1"] = NULL * np.ones(NELEM_MAX, dtype=np.int_)
         outputs["platform_elem_n2"] = NULL * np.ones(NELEM_MAX, dtype=np.int_)
-        outputs["platform_elem_L"] = NULL * np.ones(NELEM_MAX, dtype=np.int_)
+        outputs["platform_elem_L"] = NULL * np.ones(NELEM_MAX)
         outputs["platform_elem_n1"][:nelem] = idx1 = np.int_(inv[elem_n1])
         outputs["platform_elem_n2"][:nelem] = idx2 = np.int_(inv[elem_n2])
         outputs["platform_elem_L"][:nelem] = np.sqrt(np.sum((nodes[idx2, :] - nodes[idx1, :]) ** 2, axis=1))
-
-        # Update global 2 member mappings
-        for k in self.node_mem2glob.keys():
-            self.node_mem2glob[k] = inv[self.node_mem2glob[k]]
 
     def set_node_props(self, inputs, outputs):
         # Load in number of members
@@ -184,7 +247,7 @@ class PlatformFrame(ExplicitComponent):
             n = np.where(irnode == NULL)[0][0]
             for ii in range(n):
                 iglob = self.node_mem2glob[(k, ii)]
-                Rnode[iglob] = np.array([Rnode[iglob], irnode[ii]]).max()
+                Rnode[iglob] = np.maximum(Rnode[iglob], irnode[ii])
 
         # Find forces on nodes
         Fnode = np.zeros((nnode, 3))
@@ -400,8 +463,184 @@ class PlatformFrame(ExplicitComponent):
         outputs["platform_added_mass"] = m_added
         outputs["platform_variable_capacity"] = variable_capacity
 
+    def setup_partials(self):
+        opt = self.options["options"]
+        n_body = opt["floating"]["rigid_bodies"]["n_bodies"]
+        c3, c6 = np.arange(3), np.arange(6)
+        total_mass = ["platform_hull_mass", "platform_hull_center_of_mass", "platform_I_hull", "platform_added_mass"]
+        moved = ["platform_hull_center_of_mass", "platform_I_hull", "platform_added_mass"]
 
-class PlatformTurbineSystem(ExplicitComponent):
+        for k, name in enumerate(member_names(opt)):
+            self.declare_numbered(
+                ["platform_nodes", "platform_centroid", "platform_elem_L", "platform_Iwaterx", "platform_Iwatery", "platform_I_hull"],
+                f"{name}:nodes_xyz",
+            )
+            self.declare_numbered(["platform_Rnode", "transition_piece_I", "platform_I_hull"], f"{name}:nodes_r")
+            self.declare_numbered("platform_Fnode", f"{name}:buoyancy_force")
+            for var in self.section_names(k):
+                self.declare_numbered(f"platform_elem_{var}", f"{name}:section_{var}")
+
+            self.declare_partials(total_mass, f"{name}:total_mass")
+            self.declare_partials("platform_hull_mass", f"{name}:total_mass", val=1.0)
+            self.declare_partials(moved, f"{name}:center_of_mass")
+            self.declare_partials("platform_I_hull", f"{name}:I_total")
+            self.declare_partials("platform_hull_mass", f"{name}:ballast_mass", val=-1.0)
+            self.declare_partials("platform_ballast_mass", f"{name}:ballast_mass", val=1.0)
+            self.declare_partials("platform_cost", f"{name}:total_cost", val=1.0)
+            self.declare_partials("platform_displacement", f"{name}:displacement", val=1.0)
+            self.declare_partials("platform_center_of_buoyancy", f"{name}:displacement")
+            self.declare_partials("platform_center_of_buoyancy", f"{name}:center_of_buoyancy", rows=c3, cols=c3)
+            self.declare_partials("platform_Awater", f"{name}:Awater", val=1.0)
+            self.declare_partials(["platform_Iwaterx", "platform_Iwatery"], f"{name}:Awater")
+            self.declare_partials("platform_Iwaterx", f"{name}:Iwaterx", val=1.0)
+            self.declare_partials("platform_Iwatery", f"{name}:Iwatery", val=1.0)
+            self.declare_partials("platform_Iwaterx", f"{name}:waterline_centroid", rows=[0], cols=[1])
+            self.declare_partials("platform_Iwatery", f"{name}:waterline_centroid", rows=[0], cols=[0])
+            self.declare_partials("platform_variable_capacity", f"{name}:variable_ballast_capacity", rows=[k], cols=[0], val=1.0)
+            self.declare_partials("platform_added_mass", f"{name}:added_mass", rows=np.r_[c6, 3, 4, 5], cols=np.r_[c6, 0, 0, 0])
+
+        for k in range(n_body):
+            self.declare_partials("platform_hull_mass", f"rigid_body_{k}_mass", val=1.0)
+            self.declare_partials(moved, [f"rigid_body_{k}_mass", f"rigid_body_{k}_node"])
+            self.declare_partials("platform_I_hull", f"rigid_body_{k}_inertia", rows=c3, cols=c3, val=1.0)
+
+        self.declare_partials("platform_hull_mass", "transition_piece_mass", val=1.0)
+        self.declare_partials(moved, ["transition_piece_mass", "transition_node"])
+        self.declare_partials("transition_piece_I", "transition_piece_mass")
+        self.declare_partials("platform_cost", "transition_piece_cost", val=1.0)
+
+    def section_names(self, k):
+        """Properties of the elements of a member that are copied to the platform."""
+        size = ["D"] if self.shape[k] == "circular" else ["a", "b"]
+        return size + ["t", "A", "Asx", "Asy", "Ixx", "Iyy", "J0", "rho", "E", "G", "TorsC", "sigma_y"]
+
+    def compute_partials(self, inputs, partials, discrete_inputs=None):
+        opt = self.options["options"]
+        names = member_names(opt)
+        J = Entries()
+        c3 = np.arange(3)
+        column = lambda x: np.asarray(x)[:, np.newaxis]
+
+        # Each node of the platform is taken from one member
+        xyz, first, number, start = self.numbering(inputs)
+        member = np.repeat(np.arange(len(names)), np.diff(start))
+        local = np.arange(len(xyz)) - start[member]
+        nnode = first.size
+        centroid = xyz[first].mean(axis=0)
+        for k, name in enumerate(names):
+            i = np.flatnonzero(member[first] == k)
+            cols = 3 * column(local[first[i]]) + c3
+            J.add("platform_nodes", f"{name}:nodes_xyz", 3 * column(i) + c3, cols)
+            J.add("platform_centroid", f"{name}:nodes_xyz", c3, cols, 1.0 / nnode)
+
+        n1 = np.concatenate([np.arange(i, j - 1) for i, j in zip(start[:-1], start[1:])])
+        ends = first[number[n1]], first[number[n1 + 1]]
+        unit = xyz[ends[1]] - xyz[ends[0]]
+        unit = unit / column(np.sqrt(np.sum(unit**2, axis=1)))
+        for end, sign in zip(ends, (-1.0, 1.0)):
+            for k, name in enumerate(names):
+                e = np.flatnonzero(member[end] == k)
+                J.add("platform_elem_L", f"{name}:nodes_xyz", column(e), 3 * column(local[end[e]]) + c3, sign * unit[e])
+
+        # Largest radius of the members at a node; with equal radii each of them has a share
+        Rnode, share = np.zeros(nnode), np.zeros((nnode, len(xyz)))
+        for k, name in enumerate(names):
+            r = inputs[f"{name}:nodes_r"]
+            for ii in range(np.where(r == NULL)[0][0]):
+                i, j = number[start[k] + ii], start[k] + ii
+                new = 1.0 if r[ii] > Rnode[i] else 0.0
+                if np.abs(r[ii] - Rnode[i]) <= 1e-14 * np.minimum(np.abs(r[ii]), np.abs(Rnode[i])):
+                    new = 0.5
+                share[i] *= 1.0 - new
+                share[i, j] += new
+                Rnode[i] = np.maximum(Rnode[i], r[ii])
+        itrans = util.closest_node(xyz[first], inputs["transition_node"])
+        m_trans = inputs["transition_piece_mass"][0]
+        disk = np.array([0.5, 0.5, 1.0, 0.0, 0.0, 0.0])
+        partials["transition_piece_I", "transition_piece_mass"] = disk * Rnode[itrans] ** 2
+        for i, j in zip(*np.nonzero(share)):
+            wrt = f"{names[member[j]]}:nodes_r"
+            J.add("platform_Rnode", wrt, i, local[j], share[i, j])
+            if i == itrans:
+                for of in ("transition_piece_I", "platform_I_hull"):
+                    J.add(of, wrt, c3, local[j], 2.0 * m_trans * Rnode[i] * disk[:3] * share[i, j])
+
+        for k, name in enumerate(names):
+            icb = int(inputs[f"{name}:idx_cb"][0])
+            J.add("platform_Fnode", f"{name}:buoyancy_force", 3 * number[start[k] + icb] + 2, 0)
+
+        # Properties of the elements
+        nelem = 0
+        for k, name in enumerate(names):
+            i = np.arange(np.where(inputs[f"{name}:section_A"] == NULL)[0][0])
+            for var in self.section_names(k):
+                J.add(f"platform_elem_{var}", f"{name}:section_{var}", nelem + i, i)
+            nelem += i.size
+
+        # Waterplane
+        area = np.array([inputs[f"{name}:Awater"][0] for name in names])
+        arm = np.array([inputs[f"{name}:waterline_centroid"] for name in names]) - centroid[:2]
+        for of, c in (("platform_Iwaterx", 1), ("platform_Iwatery", 0)):
+            for k, name in enumerate(names):
+                partials[of, f"{name}:Awater"] = arm[k, c] ** 2
+                partials[of, f"{name}:waterline_centroid"] = 2.0 * area[k] * arm[k, c]
+                i = local[first[member[first] == k]]
+                J.add(of, f"{name}:nodes_xyz", 0, 3 * i + c, -2.0 * np.dot(area, arm[:, c]) / nnode)
+
+        # Buoyancy
+        volume = np.array([inputs[f"{name}:displacement"][0] for name in names])
+        cb = np.array([inputs[f"{name}:center_of_buoyancy"] for name in names])
+        for k, name in enumerate(names):
+            partials["platform_center_of_buoyancy", f"{name}:displacement"] = (cb[k] - volume @ cb / volume.sum()) / volume.sum()
+            partials["platform_center_of_buoyancy", f"{name}:center_of_buoyancy"] = volume[k] / volume.sum()
+
+        # All masses, with the names of the inputs for mass and position, and the added mass
+        bodies = [(f"{name}:total_mass", f"{name}:center_of_mass", inputs[f"{name}:added_mass"][0]) for name in names]
+        bodies += [(f"rigid_body_{k}_mass", f"rigid_body_{k}_node", 0.0) for k in range(opt["floating"]["rigid_bodies"]["n_bodies"])]
+        bodies += [("transition_piece_mass", "transition_node", 0.0)]
+        mass = np.array([inputs[m][0] for m, _, _ in bodies])
+        position = np.array([inputs[x] for _, x, _ in bodies])
+        cg = mass @ position / mass.sum()
+        axis = [parallel_axis(cg - x) for x in position]
+        added_cg = sum(a * dP[:3] for (_, _, a), (_, dP) in zip(bodies, axis))
+        for (m, x, a), m_k, x_k, (P, dP) in zip(bodies, mass, position, axis):
+            dcg_dm, dcg_dx = (x_k - cg) / mass.sum(), m_k / mass.sum() * np.eye(3)
+            partials["platform_hull_center_of_mass", m] = dcg_dm
+            partials["platform_hull_center_of_mass", x] = dcg_dx
+            # A shift of the common mass center does not change the total inertia about it to first order
+            partials["platform_I_hull", m] = P + (disk * Rnode[itrans] ** 2 if m == "transition_piece_mass" else 0.0)
+            partials["platform_I_hull", x] = -m_k * dP
+            partials["platform_added_mass", m] = np.r_[np.zeros(3), added_cg @ dcg_dm]
+            partials["platform_added_mass", x] = np.r_[np.zeros((3, 3)), added_cg @ dcg_dx - a * dP[:3]]
+
+        for k, name in enumerate(names):
+            partials["platform_added_mass", f"{name}:added_mass"] = np.r_[np.ones(6), axis[k][0][:3]]
+            last = start[k + 1] - 1
+            _, dI, dvec = rotated_inertia(inputs[f"{name}:I_total"], xyz[last] - xyz[start[k]])
+            partials["platform_I_hull", f"{name}:I_total"] = dI
+            for i, sign in ((0, -1.0), (local[last], 1.0)):
+                J.add("platform_I_hull", f"{name}:nodes_xyz", column(np.arange(6)), 3 * i + c3, sign * dvec)
+
+        self.set_numbered(partials, J)
+
+
+def interp_slopes(x, xp, fp):
+    """np.interp for a number x, and its derivatives with respect to x, xp and fp."""
+    dxp, dfp = np.zeros(len(xp)), np.zeros(len(xp))
+    if x < xp[0] or x > xp[-1]:
+        i = 0 if x < xp[0] else -1
+        dfp[i] = 1.0
+        return fp[i], 0.0, dxp, dfp
+    k = np.clip(np.searchsorted(xp, x, side="right") - 1, 0, len(xp) - 2)
+    dx = xp[k + 1] - xp[k]
+    dx = 1.0 if dx == 0 else dx
+    w, slope = (x - xp[k]) / dx, (fp[k + 1] - fp[k]) / dx
+    dxp[k : k + 2] = slope * (w - 1.0), -slope * w
+    dfp[k : k + 2] = 1.0 - w, w
+    return fp[k] + slope * (x - xp[k]), slope, dxp, dfp
+
+
+class PlatformTurbineSystem(NumberedComponent):
     def initialize(self):
         self.options.declare("options")
 
@@ -487,6 +726,8 @@ class PlatformTurbineSystem(ExplicitComponent):
         for k in range(n_member):
             
             kname = opt['floating']['members']['name'][k]
+            for var in ("cg", "mass", "I"):  # not those of an earlier design
+                outputs[f"member{k}_{kname}:variable_ballast_{var}"] = np.zeros({"cg": 3, "mass": 1, "I": 6}[var])
             if V_variable_member[k] == 0.0:
                 continue
 
@@ -513,9 +754,12 @@ class PlatformTurbineSystem(ExplicitComponent):
         # Now find total system mass
         if (np.sum(m_variable_member) == 0) and (m_variable != 0):
             logger.warning(f'A variable ballast mass of {m_variable[0]} kg was calculated, but there are no variable ballast chambers in the floating platform.\nNo variable ballast will be used. Please define at least one variable ballast chamber.')
+        # The sums of masses and ballast, written so that the structural mass, which less ballast makes up for, does not cancel
+        # with rounding errors: only the tiny part of the ballast that EPS takes away from the members is left of it
+        buoyant = inputs["platform_displacement"] * rho_water + mooringFz / gravity
+        outputs["system_mass"] = buoyant - EPS / capacity_sum * m_variable
+        outputs["platform_mass"] = buoyant - m_turb - EPS / capacity_sum * m_variable
         m_variable = np.sum(m_variable_member)
-        outputs["platform_mass"] = m_platform + m_variable
-        outputs["system_mass"] = m_sys_total = m_sys + m_variable
         outputs["system_center_of_mass"] = cg_sys_total = (
             m_sys * outputs["system_structural_center_of_mass"] + m_variable * cg_variable
         ) / (m_sys + m_variable)
@@ -545,7 +789,7 @@ class PlatformTurbineSystem(ExplicitComponent):
                 continue
             r_k = np.sqrt(V_variable_member[k] / h_k / np.pi)
             I_k = (
-                m_variable_member[k] * np.r_[(3 * r_k**2 + h_k**2) / 12.0 * np.ones(2), 0.5 * r_k**2, np.ones(3)]
+                m_variable_member[k] * np.r_[(3 * r_k**2 + h_k**2) / 12.0 * np.ones(2), 0.5 * r_k**2, np.zeros(3)]
             )
 
             # Rotate I to global c.s.
@@ -579,6 +823,160 @@ class PlatformTurbineSystem(ExplicitComponent):
         R = cg_sys_total - inputs["transition_node"]  # turbine I is already at base, not at its cg
         I_sys += I_turb + m_turb * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
         outputs["system_I"] = util.unassembleI(I_sys)
+
+    def setup_partials(self):
+        names = member_names(self.options["options"])
+        platform = ["platform_hull_mass", "platform_ballast_mass"]
+        structure = platform + ["turbine_mass"]
+        ballast = structure + ["platform_displacement", "rho_water", "mooring_neutral_load"]
+        volume = ballast + ["platform_variable_capacity"]
+        curves = [f"{name}:variable_ballast_{var}" for name in names for var in ("Vpts", "spts")]
+        nodes = [f"{name}:nodes_xyz" for name in names]
+
+        # What each output depends on, besides the nodes
+        depends = {k: volume for k in ("constr_variable_margin", "member_variable_volume", "platform_mass", "system_mass")}
+        depends["system_structural_center_of_mass"] = structure + ["platform_hull_center_of_mass", "turbine_cg"]
+        depends["variable_ballast_mass"] = ballast
+        depends["member_variable_height"] = depends["variable_center_of_mass"] = depends["variable_I"] = volume + curves
+        depends["platform_total_center_of_mass"] = volume + curves + ["platform_hull_center_of_mass"]
+        depends["platform_I_total"] = depends["platform_total_center_of_mass"] + ["platform_I_hull"]
+        depends["system_center_of_mass"] = depends["platform_total_center_of_mass"] + ["turbine_cg"]
+        depends["system_I"] = depends["system_center_of_mass"] + ["platform_I_hull", "turbine_I", "transition_node"]
+        moved = ["variable_center_of_mass", "variable_I", "platform_total_center_of_mass", "platform_I_total"]
+        self.declare_numbered(moved + ["system_center_of_mass", "system_I"], nodes)
+        for name in names:
+            depends[f"{name}:variable_ballast_mass"] = volume
+            for var in ("cg", "I"):
+                own = [f"{name}:variable_ballast_{curve}" for curve in ("Vpts", "spts")]
+                depends[f"{name}:variable_ballast_{var}"] = volume + own
+                self.declare_numbered(f"{name}:variable_ballast_{var}", f"{name}:nodes_xyz")
+
+        self.declare_partials("system_structural_mass", structure, val=1.0)
+        for of, wrt in depends.items():
+            self.declare_partials(of, wrt)
+        self._depends = depends
+
+    def compute_partials(self, inputs, partials):
+        """The same steps as in compute, each with its derivatives along all inputs that matter, as rows of length n."""
+        names = member_names(self.options["options"])
+        capacity = inputs["platform_variable_capacity"]
+        active = [k for k in range(len(names)) if capacity[k] != 0.0]
+
+        # Positions of the inputs in these rows.  Of the nodes of a member only the first and the last matter
+        at, n = {}, 0
+        for k in inputs:
+            member = k.split(":")[0]
+            if member in names and names.index(member) not in active:
+                continue
+            size = 6 if k.endswith(":nodes_xyz") else inputs[k].size
+            at[k], n = slice(n, n + size), n + size
+        unit = np.eye(n)
+        value = lambda k: (inputs[k], unit[at[k]]) if inputs[k].size > 1 else (inputs[k][0], unit[at[k]][0])
+
+        def mean(m1, dm1, x1, dx1, m2, dm2, x2, dx2):  # of two positions, with masses as weights
+            x = (m1 * x1 + m2 * x2) / (m1 + m2)
+            return x, (np.outer(x1 - x, dm1) + np.outer(x2 - x, dm2) + m1 * dx1 + m2 * dx2) / (m1 + m2)
+
+        def offset(m, dm, R, dR):  # inertia of a mass with an offset
+            P, dP = parallel_axis(R)
+            return m * P, np.outer(P, dm) + m * dP @ dR
+
+        (hull, dhull), (ballast, dballast) = value("platform_hull_mass"), value("platform_ballast_mass")
+        m_plat, dm_plat = hull + ballast, dhull + dballast
+        (cg_plat, dcg_plat), (_, dI_plat) = value("platform_hull_center_of_mass"), value("platform_I_hull")
+        (m_turb, dm_turb), (cg_turb, dcg_turb), (_, dI_turb) = (value("turbine_" + k) for k in ("mass", "cg", "I"))
+        m_sys, dm_sys = m_plat + m_turb, dm_plat + dm_turb
+        cg_sys, dcg_sys = mean(m_plat, dm_plat, cg_plat, dcg_plat, m_turb, dm_turb, cg_turb, dcg_turb)
+        G = {"system_structural_center_of_mass": dcg_sys}
+
+        # Volume of the variable ballast, and its share in each member
+        (rho, drho), (displaced, ddisplaced) = value("rho_water"), value("platform_displacement")
+        load, dload = value("mooring_neutral_load")
+        dbuoyant = displaced * drho + rho * ddisplaced + dload[2::3].sum(axis=0) / gravity
+        m_var, dm_var = displaced * rho - m_sys + load[:, 2].sum() / gravity, dbuoyant - dm_sys
+        V, dV = m_var / rho, (dm_var - m_var / rho * drho) / rho
+        total, dcapacity = capacity.sum() + EPS, unit[at["platform_variable_capacity"]]
+        share, dshare = capacity / total, (dcapacity - np.outer(capacity / total, dcapacity.sum(axis=0))) / total
+        V_mem, dV_mem = V * share, np.outer(share, dV) + V * dshare
+        m_mem, dm_mem = rho * V_mem, rho * dV_mem + np.outer(V_mem, drho)
+        G["variable_ballast_mass"] = dm_var
+        G["system_mass"] = dbuoyant - EPS / total * (dm_var - m_var / total * dcapacity.sum(axis=0))
+        G["platform_mass"] = G["system_mass"] - dm_turb
+        G["constr_variable_margin"] = (dV - V / total * dcapacity.sum(axis=0)) / total
+        G["member_variable_volume"] = dV_mem
+
+        cg_mem, dcg_mem = np.zeros((len(names), 3)), np.zeros((len(names), 3, n))
+        vec, dvec, height, dheight = cg_mem.copy(), dcg_mem.copy(), np.zeros(len(names)), np.zeros((len(names), n))
+        last, rise = {}, np.zeros(len(names))  # the last nodes, and the slopes of the height at a volume of zero
+        for k, name in enumerate(names):
+            G[f"{name}:variable_ballast_mass"] = dm_mem[k]
+            xyz = inputs[f"{name}:nodes_xyz"]
+            end = np.where(xyz[:, 0] == NULL)[0][0] - 1
+            vec[k] = xyz[end] - xyz[0]
+            curve = [f"{name}:variable_ballast_{var}" for var in ("Vpts", "spts")]
+            if V_mem[k] == 0.0:  # only its volume can change
+                s_cg, rise[k] = interp_slopes(0.0, *(inputs[c] for c in curve))[:2]
+                cg_mem[k], dheight[k] = xyz[0] + s_cg * vec[k], rise[k] * dV_mem[k]
+                G[f"{name}:variable_ballast_cg"] = np.outer(vec[k], 0.5 * dheight[k])
+                continue
+            last[k], dxyz = end, unit[at[f"{name}:nodes_xyz"]]
+            dvec[k] = dxyz[3:] - dxyz[:3]
+            s, ds = np.zeros(2), np.zeros((2, n))  # at the mass center and the surface
+            for i, part in enumerate((0.5, 1.0)):
+                s[i], dx, dxp, dfp = interp_slopes(part * V_mem[k], *(inputs[c] for c in curve))
+                ds[i] = part * dx * dV_mem[k] + dxp @ unit[at[curve[0]]] + dfp @ unit[at[curve[1]]]
+            cg_mem[k], dcg_mem[k] = xyz[0] + s[0] * vec[k], dxyz[:3] + np.outer(vec[k], ds[0]) + s[0] * dvec[k]
+            height[k], dheight[k] = s[1] - inputs[curve[1]][0], ds[1] - unit[at[curve[1]]][0]
+            G[f"{name}:variable_ballast_cg"] = dcg_mem[k]
+        G["member_variable_height"] = dheight
+        cg_var = V_mem @ cg_mem / V
+        dcg_var = (cg_mem.T @ dV_mem + np.einsum("i,ijk->jk", V_mem, dcg_mem) - np.outer(cg_var, dV)) / V
+        G["variable_center_of_mass"] = dcg_var
+
+        # Total masses and mass centers
+        m_var, dm_var = m_mem.sum(), dm_mem.sum(axis=0)
+        m_float, dm_float = m_plat + m_var, G["platform_mass"]
+        cg_all, dcg_all = mean(m_sys, dm_sys, cg_sys, dcg_sys, m_var, dm_var, cg_var, dcg_var)
+        cg_float, dcg_float = mean(m_var, dm_var, cg_var, dcg_var, m_plat, dm_plat, cg_plat, dcg_plat)
+        G["system_center_of_mass"], G["platform_total_center_of_mass"] = dcg_all, dcg_float
+
+        # Inertia of the variable ballast, a cylinder in each member
+        dI_var = np.zeros((6, n))
+        for k in range(len(names)):
+            length = np.sqrt(np.sum(vec[k] ** 2))
+            h, dh = height[k] * length, length * dheight[k] + height[k] * (vec[k] @ dvec[k]) / length
+            if k in last and h != 0.0:
+                r2, dr2 = V_mem[k] / h / np.pi, (dV_mem[k] / h - V_mem[k] / h**2 * dh) / np.pi
+            elif rise[k] != 0.0:  # without a mass, only the limit of the shape for a small volume matters
+                r2, dr2 = 1.0 / (rise[k] * length * np.pi), np.zeros(n)
+            else:
+                continue
+            shape = np.r_[(3.0 * r2 + h**2) / 12.0 * np.ones(2), 0.5 * r2, np.zeros(3)]
+            dshape = np.stack([(3.0 * dr2 + 2.0 * h * dh) / 12.0] * 2 + [0.5 * dr2] + [np.zeros(n)] * 3)
+            _, dI, dI_dvec = rotated_inertia(m_mem[k] * shape, vec[k])
+            dI_mem = dI @ (np.outer(shape, dm_mem[k]) + m_mem[k] * dshape) + dI_dvec @ dvec[k]
+            G[f"{names[k]}:variable_ballast_I"] = dI_mem
+            dI_var += dI_mem + offset(m_mem[k], dm_mem[k], cg_var - cg_mem[k], dcg_var - dcg_mem[k])[1]
+        G["variable_I"] = dI_var
+
+        # Inertia of the platform and of the whole system
+        dI_float = dI_plat + dI_var + offset(m_plat, dm_plat, cg_float - cg_plat, dcg_float - dcg_plat)[1]
+        dI_float += offset(m_var, dm_var, cg_float - cg_var, dcg_float - dcg_var)[1]
+        G["platform_I_total"] = dI_float
+        base, dbase = value("transition_node")
+        G["system_I"] = dI_float + dI_turb + offset(m_float, dm_float, cg_all - cg_float, dcg_all - dcg_float)[1]
+        G["system_I"] += offset(m_turb, dm_turb, cg_all - base, dcg_all - dbase)[1]
+
+        for of, names_wrt in self._depends.items():
+            for wrt in names_wrt:
+                partials[of, wrt] = np.atleast_2d(G[of])[:, at[wrt]] if of in G and wrt in at else 0.0
+        J = Entries()
+        for of, wrt in self._numbered:
+            k = names.index(wrt.split(":")[0])
+            if of in G and k in last:
+                d = np.atleast_2d(G[of])[:, at[wrt]]
+                J.add(of, wrt, np.arange(len(d))[:, np.newaxis], np.r_[0:3, 3 * last[k] + np.arange(3)], d)
+        self.set_numbered(partials, J)
 
 
 class FloatingSystem(om.Group):

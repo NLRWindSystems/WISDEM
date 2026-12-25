@@ -68,8 +68,6 @@ class GeometricConstraints(ExplicitComponent):
         if nPoints > 2:
             self.add_output("thickness_slope", np.zeros(nPoints - 2))
 
-        # Derivatives
-
     def compute(self, inputs, outputs):
         # Unpack inputs
         d = inputs["d"]
@@ -90,18 +88,28 @@ class GeometricConstraints(ExplicitComponent):
         if self.options["nPoints"] > 2:
             outputs["thickness_slope"] = t_ratio
 
-    # def compute_partials(self, inputs, J):
+    def setup_partials(self):
+        n = self.options["nPoints"] - 1
+        section = np.arange(n)
+        rows, cols = np.r_[section, section], np.r_[section, section + 1]
+        self.declare_partials(["constr_d_to_t", "constr_taper", "slope"], "d", rows=rows, cols=cols)
+        self.declare_partials("constr_d_to_t", "t", rows=section, cols=section)
+        if n > 1:
+            self.declare_partials("thickness_slope", "t", rows=rows[rows < n - 1], cols=np.r_[section[:-1], section[1:]])
 
-    #     dw_dd = np.diag(-1.0/self.t/self.min_d_to_t)
-    #     dw_dt = np.diag(self.d/self.t**2/self.min_d_to_t)
+    def compute_partials(self, inputs, partials):
+        d, t = inputs["d"], inputs["t"]
+        factor = 1.0 if self.options["diamFlag"] else 2.0
+        partials["constr_d_to_t", "d"] = np.tile(0.5 * factor / t, 2)
+        partials["constr_d_to_t", "t"] = -0.5 * factor * (d[1:] + d[:-1]) / t**2
 
-    #     dw = np.hstack([dw_dd, dw_dt])
-
-    #     dm_dd = np.zeros_like(self.d)
-    #     dm_dd[0] = self.d[-1]/self.d[0]**2
-    #     dm_dd[-1] = -1.0/self.d[0]
-
-    #     dm = np.hstack([dm_dd, np.zeros(len(self.t))])
+        ratio = d[1:] / d[:-1]
+        partials["slope", "d"] = slope = np.r_[-ratio / d[:-1], 1.0 / d[:-1]]
+        # The kink of straight sections has the mean derivative of both sides, which is zero
+        sign = np.where(np.abs(ratio - 1.0) < 1e-14, 0.0, np.where(ratio < 1.0, 1.0, -1.0 / ratio**2))
+        partials["constr_taper", "d"] = np.tile(sign, 2) * slope
+        if len(t) > 1:
+            partials["thickness_slope", "t"] = np.r_[-t[1:] / t[:-1] ** 2, 1.0 / t[:-1]]
 
 
 def fatigue(M_DEL, N_DEL, d, t, m=4, DC=80.0, eta=1.265, stress_factor=1.0, weld_factor=True):

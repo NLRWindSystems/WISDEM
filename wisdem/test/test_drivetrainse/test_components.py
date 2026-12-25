@@ -2,6 +2,7 @@ import unittest
 
 import numpy as np
 import numpy.testing as npt
+import openmdao.api as om
 
 import wisdem.drivetrainse.drive_components as dc
 
@@ -552,6 +553,123 @@ class TestComponents(unittest.TestCase):
         myobj.compute(inputs, outputs)
         npt.assert_almost_equal(outputs["drivetrain_spring_constant"], 1e2)
         npt.assert_almost_equal(outputs["drivetrain_damping_coefficient"], 2e2)
+
+
+def check_partials(component, values, tol=1e-9, seed=0):
+    """Compare the partial derivatives with the complex step of compute, for all pairs, also those not declared."""
+    prob = om.Problem(reports=False)
+    prob.model.add_subsystem("c", component, promotes=["*"])
+    prob.setup(force_alloc_complex=True)
+    for k, v in values.items():
+        prob[k] = v
+    prob.run_model()
+    component.run_linearize()
+    rng = np.random.default_rng(seed)
+    inputs = {k: component._inputs[k].copy() for k in component._inputs}
+    for wrt, x in inputs.items():
+        d = rng.uniform(-1.0, 1.0, x.shape) * np.maximum(np.abs(x), 1e-3)
+        exact = component.directional_derivative(inputs, {wrt: d})
+        component._dinputs.set_val(0.0)
+        component._dresiduals.set_val(0.0)
+        component._dinputs[wrt] = d
+        component.run_apply_linear("fwd")
+        for of, dy in exact.items():
+            scale = np.abs(dy).max() + 1e-6 * np.abs(prob[of]).max() + 1e-14
+            npt.assert_allclose(component._dresiduals[of] / scale, dy / scale, atol=tol, err_msg=of + " wrt " + wrt)
+    return prob
+
+
+class TestPartials(unittest.TestCase):
+    def testSmall(self):
+        for D, mass in ((0.0, 0.0), (2.0, 0.0), (0.0, 50.0), (2.0, 50.0)):
+            for kind in ("CARB", "crb", "SRB", "TRB"):
+                values = {"bearing_type": kind, "D_bearing": D, "D_shaft": 3.0, "mb_mass_user": mass}
+                check_partials(dc.MainBearing(), values)
+
+        for direct in (True, False):
+            for user in (0.0, 1e4):
+                values = {"rotor_diameter": 200.0, "rated_torque": 1e7, "s_rotor": 3.0, "s_gearbox": 5.0, "brake_mass_user": user}
+                check_partials(dc.Brake(direct_drive=direct), values)
+
+        for low in (0.05, 0.1, 2.0):
+            check_partials(dc.RPM_Input(n_pc=20), {"minimum_rpm": low, "rated_rpm": 10.0, "gear_ratio": 90.0})
+
+        for user in (0.0, 1e5):
+            values = {"rotor_diameter": 200.0, "D_top": 5.0, "rho": 5e3, "yaw_system_mass_user": user}
+            check_partials(dc.YawSystem(), values)
+
+        values = {"rotor_diameter": 200.0, "machine_rating": 1e4, "D_top": 5.0}
+        for user in ({}, {"converter_mass_user": 1e3}, {"transformer_mass_user": 2e3}):
+            check_partials(dc.Electronics(), {**values, **user})
+
+    def testGeneratorSimple(self):
+        rpm = np.linspace(0.05, 10.0, 20)
+        table = np.c_[np.linspace(1.0, 9.0, 20), np.linspace(0.5, 0.9, 20) ** 2]
+        values = {"rotor_diameter": 200.0, "machine_rating": 1e4, "rated_torque": 1e7, "L_generator": 3.0, "lss_rpm": rpm}
+        for direct in (True, False):
+            for user in ({}, {"generator_mass_user": 2e5}, {"generator_radius_user": 3.0}, {"generator_efficiency_user": table}):
+                check_partials(dc.GeneratorSimple(direct_drive=direct), {**values, **user})
+
+    def testMisc(self):
+        values = dict(machine_rating=1e4, hvac_mass_coeff=0.1, D_top=6.0, L_bedplate=5.0, R_generator=2.0, overhang=10.0)
+        values.update(generator_cm=6.0, rho_fiberglass=2e3, rho_castiron=3e3)
+        for direct in (True, False):
+            for upwind in (True, False):
+                for H_bedplate in (1.0, 2.0, 4.0):  # lower, the same and higher than the generator
+                    for user in ({}, {"platform_mass_user": 1e3}, {"cover_mass_user": 2e3}):
+                        values.update(upwind=upwind, H_bedplate=H_bedplate)
+                        check_partials(dc.MiscNacelleComponents(direct_drive=direct), {**values, **user})
+
+    def nacelle(self):
+        rng = np.random.default_rng(1)
+        values = {"tilt": 5.0, "constr_height": 4.0, "x_bedplate": np.linspace(0.0, -5.0, 12), "yaw_mass": 3e4}
+        values["yaw_cm"], values["yaw_I"] = np.array([0.1, -0.2, 0.3]), 1e4 * np.array([1.0, 2.0, 3.0])
+        for k in dc.NacelleSystemAdder.PARTS + ["generator_rotor", "generator_stator"]:
+            values[k + "_mass"] = rng.uniform(1e3, 1e5)
+            values[k + "_I"] = rng.uniform(1e4, 1e6, 6 if k == "bedplate" else 3)
+            if k not in ["generator_rotor", "generator_stator"]:
+                size = 3 if k in ["bedplate", "platform", "cover", "transformer", "converter"] else 1
+                values[k + "_cm"] = rng.uniform(-5.0, 5.0, size)
+        return values
+
+    def testNacelle(self):
+        users = [{}, {"above_yaw_mass_user": 5e5}, {"above_yaw_cm_user": np.array([-4.0, 0.1, 3.0])}]
+        users.append({"above_yaw_I_user": 1e6 * np.array([5.0, 6.0, 7.0, 0.1, 0.2, 0.3])})
+        users.append({k: v for user in users for k, v in user.items()})
+        for user in users:
+            for direct, upwind, uptower in ((True, True, True), (True, False, False), (False, True, False), (False, False, True)):
+                values = {**self.nacelle(), **user, "upwind": upwind, "uptower": uptower}
+                check_partials(dc.NacelleSystemAdder(direct_drive=direct), values)
+
+    def testNacelleInertia(self):
+        cross = lambda r: np.r_[r[1] ** 2 + r[2] ** 2, r[0] ** 2 + r[2] ** 2, r[0] ** 2 + r[1] ** 2, -r[0] * r[1], -r[0] * r[2], -r[1] * r[2]]
+        user_I = 1e6 * np.array([5.0, 6.0, 7.0, 0.1, 0.2, 0.3])
+        user_cm = np.array([-4.0, 0.1, 3.0])
+        for user in ({}, {"above_yaw_cm_user": user_cm}, {"above_yaw_cm_user": user_cm, "above_yaw_I_user": user_I}):
+            values = {**self.nacelle(), **user}
+            prob = check_partials(dc.NacelleSystemAdder(), values)
+            above = prob["above_yaw_I"] + prob["above_yaw_mass"] * cross(prob["above_yaw_cm"])
+            yaw = np.r_[values["yaw_I"], np.zeros(3)] + values["yaw_mass"] * cross(values["yaw_cm"])
+            npt.assert_allclose(prob["above_yaw_I_TT"], above)
+            npt.assert_allclose(prob["nacelle_I_TT"], above + yaw)
+            npt.assert_allclose(prob["nacelle_I"], above + yaw - prob["nacelle_mass"] * cross(prob["nacelle_cm"]))
+            npt.assert_equal(prob["above_yaw_I_user"], user.get("above_yaw_I_user", np.zeros(6)))  # not changed in place
+
+    def testRNA(self):
+        values = {"tilt": 5.0, "L_drive": 10.0, "blades_mass": 1e5, "nacelle_mass": 2e5, "hub_system_mass": 25e3}
+        values.update(hub_system_cm=2.0, blades_cm=0.5, shaft_start=np.array([-1.0, 0.1, 4.0]))
+        values.update(blades_I=1e5 * np.arange(1, 7), hub_system_I=3e4 * np.arange(7, 1, -1), nacelle_I_TT=2e5 * np.arange(1, 7))
+        values.update(nacelle_cm=np.array([-5.0, 0.2, 1.0]))
+        for upwind in (True, False):
+            check_partials(dc.RNA_Adder(), {**values, "upwind": upwind})
+
+    def testDynamics(self):
+        values = {"lss_spring_constant": 2e9, "hss_spring_constant": 3e7, "damping_ratio": 0.05}
+        values.update(blades_I=1e7 * np.arange(1, 7), hub_system_I=1e6 * np.arange(1, 7))
+        for ratio in (1.0, 90.0):
+            for user in ({}, {"drivetrain_spring_constant_user": 1e9}, {"drivetrain_damping_coefficient_user": 1e7}):
+                check_partials(dc.DriveDynamics(), {**values, "gear_ratio": ratio, **user})
+
 
 if __name__ == "__main__":
     unittest.main()

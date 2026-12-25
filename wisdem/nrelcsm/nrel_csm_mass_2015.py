@@ -11,6 +11,12 @@ from wisdem.nrelcsm.nrel_csm_cost_2015 import Turbine_CostsSE_2015
 from wisdem.commonse.component import ExplicitComponent
 
 
+def power_partials(x, b):
+    """x**b and its derivatives by x and b; the one by b is zero at x = 0."""
+    y = x**b
+    return y, b * x ** (b - 1.0), y * np.log(np.where(x > 0.0, x, 1.0))
+
+
 # --------------------------------------------------------------------
 class BladeMass(ExplicitComponent):
     """
@@ -51,29 +57,27 @@ class BladeMass(ExplicitComponent):
         self.add_output("blade_mass", 0.0, units="kg")
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
-        rotor_diameter = inputs["rotor_diameter"]
-        turbine_class = discrete_inputs["turbine_class"]
-        blade_has_carbon = discrete_inputs["blade_has_carbon"]
-        blade_mass_coeff = inputs["blade_mass_coeff"]
-        blade_user_exp = inputs["blade_user_exp"]
+        exp, _ = self.exponent(inputs, discrete_inputs)
+        outputs["blade_mass"] = inputs["blade_mass_coeff"] * (inputs["rotor_diameter"] / 2) ** exp
 
-        # select the exp for the blade mass equation
-        exp = 0.0
+    def exponent(self, inputs, discrete_inputs):
+        """Exponent of the rotor radius, and whether it is the one of the user."""
+        turbine_class, carbon = discrete_inputs["turbine_class"], discrete_inputs["blade_has_carbon"]
         if turbine_class == 1:
-            if blade_has_carbon:
-                exp = 2.47
-            else:
-                exp = 2.54
-        elif turbine_class > 1:
-            if blade_has_carbon:
-                exp = 2.44
-            else:
-                exp = 2.50
-        else:
-            exp = blade_user_exp
+            return (2.47 if carbon else 2.54), False
+        if turbine_class > 1:
+            return (2.44 if carbon else 2.50), False
+        return inputs["blade_user_exp"], True
 
-        # calculate the blade mass
-        outputs["blade_mass"] = blade_mass_coeff * (rotor_diameter / 2) ** exp
+    def setup_partials(self):
+        self.declare_partials("blade_mass", ["rotor_diameter", "blade_mass_coeff", "blade_user_exp"])
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        exp, user = self.exponent(inputs, discrete_inputs)
+        y, dy_dx, dy_db = power_partials(inputs["rotor_diameter"] / 2, exp)
+        partials["blade_mass", "rotor_diameter"] = 0.5 * inputs["blade_mass_coeff"] * dy_dx
+        partials["blade_mass", "blade_mass_coeff"] = y
+        partials["blade_mass", "blade_user_exp"] = inputs["blade_mass_coeff"] * dy_db if user else 0.0
 
 
 # --------------------------------------------------------------------
@@ -114,6 +118,14 @@ class HubMass(ExplicitComponent):
 
         # calculate the hub mass
         outputs["hub_mass"] = hub_mass_coeff * blade_mass + hub_mass_intercept
+
+    def setup_partials(self):
+        self.declare_partials("hub_mass", ["blade_mass", "hub_mass_coeff"])
+        self.declare_partials("hub_mass", "hub_mass_intercept", val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        partials["hub_mass", "blade_mass"] = inputs["hub_mass_coeff"]
+        partials["hub_mass", "hub_mass_coeff"] = inputs["blade_mass"]
 
 
 # --------------------------------------------------------------------
@@ -171,6 +183,20 @@ class PitchSystemMass(ExplicitComponent):
         pitchBearingMass = pitch_bearing_mass_coeff * blade_mass * blade_number + pitch_bearing_mass_intercept
         outputs["pitch_system_mass"] = pitchBearingMass * (1 + bearing_housing_fraction) + mass_sys_offset
 
+    def setup_partials(self):
+        inputs = ["blade_mass", "pitch_bearing_mass_coeff", "pitch_bearing_mass_intercept", "bearing_housing_fraction"]
+        self.declare_partials("pitch_system_mass", inputs)
+        self.declare_partials("pitch_system_mass", "mass_sys_offset", val=1.0)
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n_blades, coeff, blade_mass = discrete_inputs["blade_number"], inputs["pitch_bearing_mass_coeff"], inputs["blade_mass"]
+        housing = 1 + inputs["bearing_housing_fraction"]
+        partials["pitch_system_mass", "blade_mass"] = coeff * n_blades * housing
+        partials["pitch_system_mass", "pitch_bearing_mass_coeff"] = blade_mass * n_blades * housing
+        partials["pitch_system_mass", "pitch_bearing_mass_intercept"] = housing
+        bearing_mass = coeff * blade_mass * n_blades + inputs["pitch_bearing_mass_intercept"]
+        partials["pitch_system_mass", "bearing_housing_fraction"] = bearing_mass
+
 
 # --------------------------------------------------------------------
 class SpinnerMass(ExplicitComponent):
@@ -209,6 +235,14 @@ class SpinnerMass(ExplicitComponent):
 
         # calculate the spinner mass
         outputs["spinner_mass"] = spinner_mass_coeff * rotor_diameter + spinner_mass_intercept
+
+    def setup_partials(self):
+        self.declare_partials("spinner_mass", ["rotor_diameter", "spinner_mass_coeff"])
+        self.declare_partials("spinner_mass", "spinner_mass_intercept", val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        partials["spinner_mass", "rotor_diameter"] = inputs["spinner_mass_coeff"]
+        partials["spinner_mass", "spinner_mass_coeff"] = inputs["rotor_diameter"]
 
 
 # --------------------------------------------------------------------
@@ -260,6 +294,18 @@ class LowSpeedShaftMass(ExplicitComponent):
             lss_mass_coeff * (blade_mass * machine_rating * 1e-3) ** lss_mass_exp + lss_mass_intercept
         )
 
+    def setup_partials(self):
+        self.declare_partials("lss_mass", ["blade_mass", "machine_rating", "lss_mass_coeff", "lss_mass_exp"])
+        self.declare_partials("lss_mass", "lss_mass_intercept", val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        coeff, blade_mass, rating = inputs["lss_mass_coeff"], inputs["blade_mass"], inputs["machine_rating"] * 1e-3
+        y, dy_dx, dy_db = power_partials(blade_mass * rating, inputs["lss_mass_exp"])
+        partials["lss_mass", "blade_mass"] = coeff * dy_dx * rating
+        partials["lss_mass", "machine_rating"] = coeff * dy_dx * blade_mass * 1e-3
+        partials["lss_mass", "lss_mass_coeff"] = y
+        partials["lss_mass", "lss_mass_exp"] = coeff * dy_db
+
 
 # --------------------------------------------------------------------
 class BearingMass(ExplicitComponent):
@@ -299,6 +345,15 @@ class BearingMass(ExplicitComponent):
 
         # calculates the mass of a SINGLE bearing
         outputs["main_bearing_mass"] = bearing_mass_coeff * rotor_diameter**bearing_mass_exp
+
+    def setup_partials(self):
+        self.declare_partials("main_bearing_mass", ["rotor_diameter", "bearing_mass_coeff", "bearing_mass_exp"])
+
+    def compute_partials(self, inputs, partials):
+        y, dy_dx, dy_db = power_partials(inputs["rotor_diameter"], inputs["bearing_mass_exp"])
+        partials["main_bearing_mass", "rotor_diameter"] = inputs["bearing_mass_coeff"] * dy_dx
+        partials["main_bearing_mass", "bearing_mass_coeff"] = y
+        partials["main_bearing_mass", "bearing_mass_exp"] = inputs["bearing_mass_coeff"] * dy_db
 
 
 # --------------------------------------------------------------------
@@ -346,6 +401,23 @@ class RotorTorque(ExplicitComponent):
         outputs["rated_rpm"] = rotorSpeed / (2 * np.pi) * 60.0
         outputs["rotor_torque"] = ratedHubPower_kW / rotorSpeed
 
+    def setup_partials(self):
+        self.declare_partials("rated_rpm", ["rotor_diameter", "max_tip_speed"])
+        self.declare_partials("rotor_torque", ["rotor_diameter", "machine_rating", "max_tip_speed", "max_efficiency"])
+
+    def compute_partials(self, inputs, partials):
+        speed, diameter = inputs["max_tip_speed"], inputs["rotor_diameter"]
+        rpm = speed / (0.5 * diameter) / (2 * np.pi) * 60.0
+        partials["rated_rpm", "rotor_diameter"] = -rpm / diameter
+        partials["rated_rpm", "max_tip_speed"] = 60.0 / (np.pi * diameter)
+
+        rating, efficiency = inputs["machine_rating"], inputs["max_efficiency"]
+        torque = rating / efficiency * 0.5 * diameter / speed
+        partials["rotor_torque", "machine_rating"] = 0.5 * diameter / (efficiency * speed)
+        partials["rotor_torque", "rotor_diameter"] = 0.5 * rating / (efficiency * speed)
+        partials["rotor_torque", "max_efficiency"] = -torque / efficiency
+        partials["rotor_torque", "max_tip_speed"] = -torque / speed
+
 
 # --------------------------------------------------------------------
 class GearboxMass(ExplicitComponent):
@@ -378,6 +450,14 @@ class GearboxMass(ExplicitComponent):
 
         # calculate the gearbox mass
         outputs["gearbox_mass"] = inputs["rotor_torque"] * 1.e+3 / inputs["gearbox_torque_density"]
+
+    def setup_partials(self):
+        self.declare_partials("gearbox_mass", ["rotor_torque", "gearbox_torque_density"])
+
+    def compute_partials(self, inputs, partials):
+        density = inputs["gearbox_torque_density"]
+        partials["gearbox_mass", "rotor_torque"] = 1e3 / density
+        partials["gearbox_mass", "gearbox_torque_density"] = -inputs["rotor_torque"] * 1e3 / density**2
 
 
 # --------------------------------------------------------------------
@@ -413,6 +493,13 @@ class BrakeMass(ExplicitComponent):
         # Regression based sizing derived by J.Keller under FOA 1981 support project
         outputs["brake_mass"] = coeff * rotor_torque
 
+    def setup_partials(self):
+        self.declare_partials("brake_mass", ["rotor_torque", "brake_mass_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["brake_mass", "rotor_torque"] = inputs["brake_mass_coeff"]
+        partials["brake_mass", "brake_mass_coeff"] = inputs["rotor_torque"]
+
 
 # --------------------------------------------------------------------
 class HighSpeedShaftMass(ExplicitComponent):
@@ -445,6 +532,13 @@ class HighSpeedShaftMass(ExplicitComponent):
         hss_mass_coeff = inputs["hss_mass_coeff"]
 
         outputs["hss_mass"] = hss_mass_coeff * machine_rating
+
+    def setup_partials(self):
+        self.declare_partials("hss_mass", ["machine_rating", "hss_mass_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["hss_mass", "machine_rating"] = inputs["hss_mass_coeff"]
+        partials["hss_mass", "hss_mass_coeff"] = inputs["machine_rating"]
 
 
 # --------------------------------------------------------------------
@@ -485,6 +579,14 @@ class GeneratorMass(ExplicitComponent):
         # calculate the generator mass
         outputs["generator_mass"] = generator_mass_coeff * machine_rating + generator_mass_intercept
 
+    def setup_partials(self):
+        self.declare_partials("generator_mass", ["machine_rating", "generator_mass_coeff"])
+        self.declare_partials("generator_mass", "generator_mass_intercept", val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        partials["generator_mass", "machine_rating"] = inputs["generator_mass_coeff"]
+        partials["generator_mass", "generator_mass_coeff"] = inputs["machine_rating"]
+
 
 # --------------------------------------------------------------------
 class BedplateMass(ExplicitComponent):
@@ -518,6 +620,14 @@ class BedplateMass(ExplicitComponent):
 
         # calculate the bedplate mass
         outputs["bedplate_mass"] = rotor_diameter**bedplate_mass_exp
+
+    def setup_partials(self):
+        self.declare_partials("bedplate_mass", ["rotor_diameter", "bedplate_mass_exp"])
+
+    def compute_partials(self, inputs, partials):
+        _, dy_dx, dy_db = power_partials(inputs["rotor_diameter"], inputs["bedplate_mass_exp"])
+        partials["bedplate_mass", "rotor_diameter"] = dy_dx
+        partials["bedplate_mass", "bedplate_mass_exp"] = dy_db
 
 
 # --------------------------------------------------------------------
@@ -561,6 +671,15 @@ class YawSystemMass(ExplicitComponent):
             yaw_mass_coeff * rotor_diameter**yaw_mass_exp
         )  # JMF do we really want to expose all these?
 
+    def setup_partials(self):
+        self.declare_partials("yaw_mass", ["rotor_diameter", "yaw_mass_coeff", "yaw_mass_exp"])
+
+    def compute_partials(self, inputs, partials):
+        y, dy_dx, dy_db = power_partials(inputs["rotor_diameter"], inputs["yaw_mass_exp"])
+        partials["yaw_mass", "rotor_diameter"] = 1.5 * inputs["yaw_mass_coeff"] * dy_dx
+        partials["yaw_mass", "yaw_mass_coeff"] = 1.5 * y
+        partials["yaw_mass", "yaw_mass_exp"] = 1.5 * inputs["yaw_mass_coeff"] * dy_db
+
 
 # TODO: no variable speed mass; ignore for now
 
@@ -598,6 +717,13 @@ class HydraulicCoolingMass(ExplicitComponent):
 
         # calculate hvac system mass
         outputs["hvac_mass"] = hvac_mass_coeff * machine_rating
+
+    def setup_partials(self):
+        self.declare_partials("hvac_mass", ["machine_rating", "hvac_mass_coeff"])
+
+    def compute_partials(self, inputs, partials):
+        partials["hvac_mass", "machine_rating"] = inputs["hvac_mass_coeff"]
+        partials["hvac_mass", "hvac_mass_coeff"] = inputs["machine_rating"]
 
 
 # --------------------------------------------------------------------
@@ -638,6 +764,14 @@ class NacelleCoverMass(ExplicitComponent):
 
         # calculate nacelle cover mass
         outputs["cover_mass"] = cover_mass_coeff * machine_rating + cover_mass_intercept
+
+    def setup_partials(self):
+        self.declare_partials("cover_mass", ["machine_rating", "cover_mass_coeff"])
+        self.declare_partials("cover_mass", "cover_mass_intercept", val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        partials["cover_mass", "machine_rating"] = inputs["cover_mass_coeff"]
+        partials["cover_mass", "cover_mass_coeff"] = inputs["machine_rating"]
 
 
 # TODO: ignoring controls and electronics mass for now
@@ -697,6 +831,14 @@ class PlatformsMainframeMass(ExplicitComponent):
 
         outputs["platforms_mass"] = platforms_mass + crane_mass
 
+    def setup_partials(self):
+        self.declare_partials("platforms_mass", ["bedplate_mass", "platforms_mass_coeff", "crane_weight"])
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        partials["platforms_mass", "bedplate_mass"] = inputs["platforms_mass_coeff"]
+        partials["platforms_mass", "platforms_mass_coeff"] = inputs["bedplate_mass"]
+        partials["platforms_mass", "crane_weight"] = 1.0 if discrete_inputs["crane"] else 0.0
+
 
 # --------------------------------------------------------------------
 class TransformerMass(ExplicitComponent):
@@ -736,6 +878,14 @@ class TransformerMass(ExplicitComponent):
         # calculate the transformer mass
         outputs["transformer_mass"] = transformer_mass_coeff * machine_rating + transformer_mass_intercept
 
+    def setup_partials(self):
+        self.declare_partials("transformer_mass", ["machine_rating", "transformer_mass_coeff"])
+        self.declare_partials("transformer_mass", "transformer_mass_intercept", val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        partials["transformer_mass", "machine_rating"] = inputs["transformer_mass_coeff"]
+        partials["transformer_mass", "transformer_mass_coeff"] = inputs["machine_rating"]
+
 
 # --------------------------------------------------------------------
 class TowerMass(ExplicitComponent):
@@ -774,6 +924,15 @@ class TowerMass(ExplicitComponent):
 
         # calculate the tower mass
         outputs["tower_mass"] = tower_mass_coeff * tower_length**tower_mass_exp
+
+    def setup_partials(self):
+        self.declare_partials("tower_mass", ["tower_length", "tower_mass_coeff", "tower_mass_exp"])
+
+    def compute_partials(self, inputs, partials):
+        y, dy_dx, dy_db = power_partials(inputs["tower_length"], inputs["tower_mass_exp"])
+        partials["tower_mass", "tower_length"] = inputs["tower_mass_coeff"] * dy_dx
+        partials["tower_mass", "tower_mass_coeff"] = y
+        partials["tower_mass", "tower_mass_exp"] = inputs["tower_mass_coeff"] * dy_db
 
 
 # Turbine mass adder
@@ -904,6 +1063,20 @@ class TurbineMassAdder(ExplicitComponent):
             + transformer_mass
         )
         outputs["turbine_mass"] = outputs["rotor_mass"] + outputs["nacelle_mass"] + tower_mass
+
+    def setup_partials(self):
+        hub = ["hub_mass", "pitch_system_mass", "spinner_mass"]
+        nacelle = ["%s_mass" % k for k in ("lss", "gearbox", "hss", "brake", "generator", "bedplate", "yaw", "hvac", "cover", "platforms", "transformer")]  # fmt: skip
+        self.declare_partials(["hub_system_mass", "rotor_mass", "turbine_mass"], hub, val=1.0)
+        self.declare_partials(["nacelle_mass", "turbine_mass"], nacelle, val=1.0)
+        self.declare_partials("turbine_mass", "tower_mass", val=1.0)
+        self.declare_partials(["rotor_mass", "turbine_mass"], "blade_mass")
+        self.declare_partials(["nacelle_mass", "turbine_mass"], "main_bearing_mass")
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        n_blades, n_bearings = discrete_inputs["blade_number"], discrete_inputs["main_bearing_number"]
+        partials["rotor_mass", "blade_mass"] = partials["turbine_mass", "blade_mass"] = n_blades
+        partials["nacelle_mass", "main_bearing_mass"] = partials["turbine_mass", "main_bearing_mass"] = n_bearings
 
 
 # --------------------------------------------------------------------

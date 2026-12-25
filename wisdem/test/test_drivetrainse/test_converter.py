@@ -6,6 +6,7 @@ import unittest
 import numpy as np
 import openmdao.api as om
 from wisdem.drivetrainse.converter import Converter
+from wisdem.test.test_drivetrainse.test_components import check_partials
 
 
 class TestConverterRegression(unittest.TestCase):
@@ -347,6 +348,15 @@ class TestConverterCostBreakdown(unittest.TestCase):
         expected_B2B = 2 * Cost_converter - Cost_dc_cap
         
         self.assertAlmostEqual(Cost_B2B, expected_B2B, delta=0.01)
+
+
+class TestPartials(unittest.TestCase):
+    def test_partials(self):
+        for rating in (3.4e3, 7.3e3, 14.31e3, 21.77e3, 30e3):
+            for conservative in (True, False):
+                # Steps for which no voltage is a multiple of the step, where rounding up would jump
+                values = {"machine_rating": rating, "v_step_V": 7.3, "c_step_uF": 9.1, "l_step_uH": 8.7}
+                check_partials(Converter(), {**values, "use_conservative_current": conservative})
 
 
 if __name__ == "__main__":

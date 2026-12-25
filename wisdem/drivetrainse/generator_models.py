@@ -1,7 +1,7 @@
 import sys
+from functools import lru_cache
 
 import wisdem.commonse.cnumpy as np
-import pandas as pd
 import openmdao.api as om
 
 from wisdem.commonse import gravity
@@ -69,104 +69,38 @@ def carterFactorSalientPole(airGap, slotWidth, slotPitch):
 
 
 # ---------------------------------
-def array_seq(q1, b, c, Total_number):
-    Seq = np.array([1, 0, 0, 1, 0])
-    diff = Total_number * 5 / 6
-    G = np.prod(Seq.shape)
-    return Seq, diff, G
-
-
-# ---------------------------------
+@lru_cache(maxsize=64)
 def winding_factor(Sin, b, c, p, m):
     S = int(Sin)
 
-    # Step 1 Writing q1 as a fraction
-    q1 = b / c
+    # Binary sequence of b-c zeros and b ones, repeated Q_s/b times
+    n_repeat = int(S / b)
+    sequence = [1, 0, 0, 1, 0] * n_repeat
+    phases = ["A", "C1", "B", "A1", "C", "B1"] * int(n_repeat * 5 / 6)
+    phases += [""] * (len(sequence) - len(phases))
 
-    # Step 2: Writing a binary sequence of b-c zeros and b ones
-    Total_number = int(S / b)
-    L = array_seq(q1, b, c, Total_number)
-
-    # STep 3 : Repeat binary sequence Q_s/b times
-    New_seq = np.tile(L[0], Total_number)
-    Actual_seq1 = pd.DataFrame(New_seq[:, None].T)
-    Winding_sequence = ["A", "C1", "B", "A1", "C", "B1"]
-
-    New_seq2 = np.tile(Winding_sequence, int(L[1]))
-    Actual_seq2 = pd.DataFrame(New_seq2[:, None].T)
-    Seq_f = pd.concat([Actual_seq1, Actual_seq2], ignore_index=True)
-    Seq_f.reset_index(drop=True)
-
+    # Arrange the windings in slots: the first layer, and the second with the return of the one in the slot before
     R = S if S % 2 == 0 else S + 1
+    first = [phase for phase, one in zip(phases, sequence) if one][: R - 1]
+    first += [""] * (R - 1 - len(first))
+    back = {"A": "A1", "B": "B1", "C": "C1", "A1": "A", "B1": "B", "C1": "C"}
+    second = ["C1"] + [back.get(k, "") for k in first[:-1]]
 
-    windings_df = pd.DataFrame(index=Seq_f.index, columns=Seq_f.columns[1:R], data=np.zeros((len(Seq_f), R-1)))
-    windings_idx = list(windings_df.loc[0])
-    windings_arrange = list(windings_df.loc[1])
+    # Winding vector for phase A: slot numbers, negative for the returns
+    W_A = []
+    for k, layers in enumerate(zip(first, second), start=1):
+        if "A" in layers:
+            W_A += [k] * layers.count("A")
+        else:
+            W_A += [-k] * layers.count("A1")
 
-    # Step #4 Arranging winding in Slots
-    counter = 0
-    for i in range(len(New_seq)):
-        if counter >= len(windings_idx):
-            break
-        if Seq_f.loc[0, i] == 1:
-            windings_idx[counter] = Seq_f.loc[1, i]
-            counter += 1
-
-    windings_arrange[0] = "C1"
-    for k in range(1, R):
-        if k >= len(windings_idx):
-            break
-        if windings_idx[k - 1] == "A":
-            windings_arrange[k] = "A1"
-        elif windings_idx[k - 1] == "B":
-            windings_arrange[k] = "B1"
-        elif windings_idx[k - 1] == "C":
-            windings_arrange[k] = "C1"
-        elif windings_idx[k - 1] == "A1":
-            windings_arrange[k] = "A"
-        elif windings_idx[k - 1] == "B1":
-            windings_arrange[k] = "B"
-        elif windings_idx[k - 1] == "C1":
-            windings_arrange[k] = "C"
-
-    Phase_A = np.zeros(1000)
-    counter_A = 0
-    # Windings_arrange.to_excel('test.xlsx')
-    # Winding vector, W_A for Phase A
-    for k in range(1, R):
-        if windings_idx[k - 1] == "A" and windings_arrange[k - 1] == "A":
-            Phase_A[counter_A] = k
-            Phase_A[counter_A + 1] = k
-            counter_A += 2
-        elif windings_idx[k - 1] == "A1" and windings_arrange[k - 1] == "A1":
-            Phase_A[counter_A] = -1 * k
-            Phase_A[counter_A + 1] = -1 * k
-            counter_A += 2
-        elif windings_idx[k - 1] == "A" or windings_arrange[k - 1] == "A":
-            Phase_A[counter_A] = k
-            counter_A += 1
-        elif windings_idx[k - 1] == "A1" or windings_arrange[k - 1] == "A1":
-            Phase_A[counter_A] = -1 * k
-            counter_A += 1
-
-    W_A = np.trim_zeros(Phase_A)
     # Calculate winding factor
     K_w = 0
-
     for r in range(0, int(2 * (S) / 3)):
         Gamma = 2 * np.pi * p * np.abs(W_A[r]) / S
         K_w += np.sign(W_A[r]) * (np.exp(Gamma * 1j))
 
-    K_w = np.sqrt(K_w.real**2 + K_w.imag**2) / (2 * S / 3)
-    CPMR = np.lcm(S, int(2 * p))
-    N_cog_s = CPMR / S
-    N_cog_p = CPMR / p
-    N_cog_t = CPMR * 0.5 / p
-    A = np.lcm(S, int(2 * p))
-    b_p_tau_p = 2 * 1 * p / S - 0
-    b_t_tau_s = (2) * S * 0.5 / p - 2
-
-    return K_w
+    return np.sqrt(K_w.real**2 + K_w.imag**2) / (2 * S / 3)
 
 
 # ---------------------------------
@@ -1208,13 +1142,24 @@ class PMSG_Outer(GeneratorBase):
         mass_rotor = Rotor + Structural_mass_rotor
         mass = Stator + Rotor + mass_struct
         mass_user = np.scalar(inputs["generator_mass_user"][0])
-        coeff = 1.0 if mass_user == 0.0 else mass_user/mass
+        coeff = 1.0 if np.real(mass_user) == 0.0 else mass_user/mass
         outputs["Structural_mass_rotor"] = coeff*Structural_mass_rotor
         outputs["Structural_mass_stator"] = coeff*Structural_mass_stator
         outputs["Structural_mass"] = coeff*mass_struct
         outputs["stator_mass"] = coeff*mass_stator
         outputs["rotor_mass"] = coeff*mass_rotor
         outputs["generator_mass"] = coeff*mass
+
+    def setup_partials(self):
+        # The inputs that this design uses, out of those that all designs have
+        wrt = [
+            "B_r", "E", "G", "P_Fe0e", "P_Fe0h", "cofi", "h_w", "k_fes", "k_fills", "mu_0", "mu_r", "p", "phi",
+            "ratio_mw2pp", "resist_Cu", "sigma", "v", "rated_torque", "h_m", "h_0", "h_s", "len_s",
+            "machine_rating", "shaft_rpm", "rad_ag", "D_shaft", "rho_Copper", "rho_Fe", "rho_Fes", "rho_PM",
+            "generator_mass_user", "P_mech", "b", "c", "E_p", "h_yr", "h_ys", "h_sr", "h_ss", "t_r", "t_s",
+            "y_sh", "theta_sh", "D_nose", "y_bd", "theta_bd", "u_allow_pcent", "y_allow_pcent", "B_tmax",
+        ]  # fmt: skip
+        self.declare_partials("*", wrt, method="cs")
 
 
 # ----------------------------------------------------------------------------------------
@@ -1726,9 +1671,19 @@ class PMSG_Disc(GeneratorBase):
         outputs["R_out"] = R_out
         outputs["mass_PM"] = mass_PM
         mass_user = np.scalar(inputs["generator_mass_user"][0])
-        coeff = 1.0 if mass_user == 0.0 else mass_user/Mass
+        coeff = 1.0 if np.real(mass_user) == 0.0 else mass_user/Mass
         outputs["Structural_mass"] = coeff*Structural_mass
         outputs["generator_mass"] = coeff*Mass
+
+    def setup_partials(self):
+        # The inputs that this design uses, out of those that all designs have
+        wrt = [
+            "B_r", "E", "P_Fe0e", "P_Fe0h", "b_s_tau_s", "b_so", "cofi", "h_w", "k_fes", "k_fills", "mu_0",
+            "mu_r", "phi", "ratio_mw2pp", "resist_Cu", "sigma", "v", "y_tau_p", "rated_torque", "h_m", "h_s",
+            "len_s", "machine_rating", "shaft_rpm", "rad_ag", "n_s", "b_st", "d_s", "t_ws", "D_shaft",
+            "rho_Copper", "rho_Fe", "rho_Fes", "rho_PM", "generator_mass_user", "tau_p", "t_d", "h_yr", "h_ys",
+        ]  # fmt: skip
+        self.declare_partials("*", wrt, method="cs")
 
 
 # ----------------------------------------------------------------------------------------
@@ -2182,9 +2137,20 @@ class PMSG_Arms(GeneratorBase):
         outputs["R_out"] = R_out
         outputs["mass_PM"] = mass_PM
         mass_user = np.scalar(inputs["generator_mass_user"][0])
-        coeff = 1.0 if mass_user == 0.0 else mass_user/Mass
+        coeff = 1.0 if np.real(mass_user) == 0.0 else mass_user/Mass
         outputs["Structural_mass"] = coeff*Structural_mass
         outputs["generator_mass"] = coeff*Mass
+
+    def setup_partials(self):
+        # The inputs that this design uses, out of those that all designs have
+        wrt = [
+            "B_r", "E", "P_Fe0e", "P_Fe0h", "alpha_p", "b_s_tau_s", "b_so", "cofi", "h_w", "k_fes", "k_fills",
+            "mu_0", "mu_r", "phi", "ratio_mw2pp", "resist_Cu", "sigma", "y_tau_p", "rated_torque", "d_r", "h_m",
+            "h_s", "len_s", "machine_rating", "shaft_rpm", "n_r", "rad_ag", "t_wr", "n_s", "b_st", "d_s",
+            "t_ws", "D_shaft", "rho_Copper", "rho_Fe", "rho_Fes", "rho_PM", "generator_mass_user", "b_arm",
+            "tau_p", "h_yr", "h_ys",
+        ]  # fmt: skip
+        self.declare_partials("*", wrt, method="cs")
 
 
 # ----------------------------------------------------------------------------------------
@@ -2596,9 +2562,18 @@ class DFIG(GeneratorBase):
 
         outputs["Current_ratio"] = Current_ratio
         mass_user = np.scalar(inputs["generator_mass_user"][0])
-        coeff = 1.0 if mass_user == 0.0 else mass_user/Mass
+        coeff = 1.0 if np.real(mass_user) == 0.0 else mass_user/Mass
         outputs["Structural_mass"] = coeff*Structural_mass
         outputs["generator_mass"] = coeff*Mass
+
+    def setup_partials(self):
+        # The inputs that this design uses, out of those that all designs have
+        wrt = [
+            "P_Fe0e", "P_Fe0h", "b_r_tau_r", "b_ro", "b_s_tau_s", "b_so", "freq", "h_w", "k_fillr", "mu_0", "p",
+            "resist_Cu", "sigma", "y_tau_p", "y_tau_pr", "I_0", "h_0", "h_s", "len_s", "machine_rating",
+            "shaft_rpm", "rad_ag", "rho_Copper", "rho_Fe", "generator_mass_user", "S_Nmax", "B_symax",
+        ]  # fmt: skip
+        self.declare_partials("*", wrt, method="cs")
 
 
 # ----------------------------------------------------------------------------------------
@@ -2803,16 +2778,16 @@ class SCIG(GeneratorBase):
         D_ratio = d_se / ag_dia  # Diameter ratio
 
         # limits for Diameter ratio depending on pole pair
-        if 2 * p == 2:
+        if 2 * np.real(p) == 2:
             D_ratio_LL = 1.65
             D_ratio_UL = 1.69
-        elif 2 * p == 4:
+        elif 2 * np.real(p) == 4:
             D_ratio_LL = 1.46
             D_ratio_UL = 1.49
-        elif 2 * p == 6:
+        elif 2 * np.real(p) == 6:
             D_ratio_LL = 1.37
             D_ratio_UL = 1.4
-        elif 2 * p == 8:
+        elif 2 * np.real(p) == 8:
             D_ratio_LL = 1.27
             D_ratio_UL = 1.3
         else:
@@ -3041,9 +3016,18 @@ class SCIG(GeneratorBase):
         outputs["TC1"] = TC1
         outputs["TC2r"] = TC2r
         mass_user = np.scalar(inputs["generator_mass_user"][0])
-        coeff = 1.0 if mass_user == 0.0 else mass_user/Mass
+        coeff = 1.0 if np.real(mass_user) == 0.0 else mass_user/Mass
         outputs["Structural_mass"] = coeff*Structural_mass
         outputs["generator_mass"] = coeff*Mass
+
+    def setup_partials(self):
+        # The inputs that this design uses, out of those that all designs have
+        wrt = [
+            "P_Fe0e", "P_Fe0h", "S_N", "b_r_tau_r", "b_s_tau_s", "b_so", "cofi", "freq", "h_w", "mu_0", "p",
+            "resist_Cu", "sigma", "y_tau_p", "I_0", "h_0", "h_s", "len_s", "machine_rating", "shaft_rpm",
+            "rad_ag", "rho_Copper", "rho_Fe", "generator_mass_user", "B_symax",
+        ]  # fmt: skip
+        self.declare_partials("*", wrt, method="cs")
 
 
 # ----------------------------------------------------------------------------------------
@@ -3664,9 +3648,19 @@ class EESG(GeneratorBase):
         outputs["TC2s"] = TC2s
         outputs["R_out"] = R_out
         mass_user = np.scalar(inputs["generator_mass_user"][0])
-        coeff = 1.0 if mass_user == 0.0 else mass_user/Mass
+        coeff = 1.0 if np.real(mass_user) == 0.0 else mass_user/Mass
         outputs["Structural_mass"] = coeff*Structural_mass
         outputs["generator_mass"] = coeff*Mass
+
+    def setup_partials(self):
+        # The inputs that this design uses, out of those that all designs have
+        wrt = [
+            "E", "P_Fe0e", "P_Fe0h", "b_s_tau_s", "cofi", "h_w", "k_fillr", "k_s", "mu_0", "phi", "resist_Cu",
+            "sigma", "y_tau_p", "rated_torque", "d_r", "h_s", "len_s", "machine_rating", "shaft_rpm", "n_r",
+            "rad_ag", "t_wr", "n_s", "b_st", "d_s", "t_ws", "D_shaft", "rho_Copper", "rho_Fe", "rho_Fes",
+            "generator_mass_user", "I_f", "N_f", "b_arm", "h_yr", "h_ys", "tau_p",
+        ]  # fmt: skip
+        self.declare_partials("*", wrt, method="cs")
 
 
 # ----------------------------------------------------------------------------------------

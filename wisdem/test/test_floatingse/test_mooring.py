@@ -4,6 +4,7 @@ import numpy as np
 import numpy.testing as npt
 
 import wisdem.floatingse.mooring as mm
+from wisdem.test.test_floatingse.partials import problem, assert_partials
 
 
 class TestMooring(unittest.TestCase):
@@ -95,6 +96,23 @@ class TestMooring(unittest.TestCase):
         self.inputs["anchor_max_vertical_load"] = self.inputs["anchor_max_lateral_load"] = np.array([1e30])
         mymap.compute(self.inputs, self.outputs)
         npt.assert_allclose(self.outputs["mooring_cost"] - chain, anchors)
+
+    def testPartials(self):
+        """Simple formulas and finite differences, for lines with a catenary and for taut ones."""
+        custom = {"n_attach": 3, "n_anchors": 3, "line_anchor": ["custom"], "line_material": ["custom"]}
+        chain = {"n_attach": 3, "n_anchors": 3, "line_anchor": ["drag_embedment"], "line_material": ["chain"]}
+        change = {"line_mass_density_coeff": 2e4, "line_stiffness_coeff": 9e10, "line_breaking_load_coeff": 1e9}
+        self.inputs.update({k: np.array([v]) for k, v in change.items()}, line_length=np.array([360.0]))
+        for opt in (custom, chain):
+            p = problem(mm.Mooring(options=opt, gamma=1.35), self.inputs)
+            assert_partials(p, rtol=0.02, atol=0.02, skip=["mooring_plot_matrix"])
+        for L in (360.0, 150.0):
+            p = problem(mm.Mooring(options=custom, gamma=1.35), {**self.inputs, "line_length": np.array([L])})
+            data = p.check_partials(out_stream=None, method="fd", form="central")["comp"]
+            for of in ("constr_mooring_length", "line_mass", "mooring_mass", "mooring_cost"):
+                for (o, wrt), v in data.items():
+                    if o == of:
+                        npt.assert_allclose(v["J_fwd"], v["J_fd"], rtol=1e-4, atol=1e-6, err_msg=f"{of} {wrt}")
 
     def testAnchorLoads(self):
         opt = {"n_attach": 3, "n_anchors": 6, "line_anchor": ["drag_embedment"], "line_material": ["chain"]}

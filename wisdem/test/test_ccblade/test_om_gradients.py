@@ -10,6 +10,88 @@ from wisdem.ccblade.ccblade_component import CCBladeLoads, CCBladeTwist, CCBlade
 np.random.seed(314)
 
 
+def assert_partials(comp, directions=None, tol=1e-6):
+    """Compare the partial derivatives of a component with complex steps of compute, and its reverse with its forward mode.
+
+    directions : dictionaries of input changes; by default a random change of every input, one at a time
+    """
+    rng = np.random.default_rng(0)
+    x = {k: comp._inputs[k].copy() for k in comp._inputs}
+    if directions is None:
+        directions = [{k: rng.uniform(-1, 1, v.shape) * np.maximum(np.abs(v), 1e-3)} for k, v in x.items()]
+    comp.run_linearize()
+
+    def product(vector, values, mode):
+        for v in (comp._dinputs, comp._doutputs, comp._dresiduals):
+            v.set_val(0.0)
+        for k, v in values.items():
+            vector[k] = v
+        comp.run_apply_linear(mode)
+        result = comp._dresiduals if mode == "fwd" else comp._dinputs
+        return {k: result[k].copy() for k in result}
+
+    for direction in directions:
+        expected = comp.directional_derivative(x, direction)
+        forward = product(comp._dinputs, direction, "fwd")
+        for k, y in expected.items():
+            scale = max(np.max(np.abs(y)), 1e-6 * np.max(np.abs(comp._outputs[k])), 1e-14)
+            np.testing.assert_allclose(forward[k] / scale, y / scale, atol=tol, err_msg="{} wrt {}".format(k, list(direction)))
+        weights = {k: rng.uniform(-1, 1, v.shape) / max(np.max(np.abs(v)), 1e-14) for k, v in forward.items()}
+        reverse = product(comp._dresiduals, weights, "rev")
+        a = sum(np.sum(weights[k] * forward[k]) for k in forward)
+        b = sum(np.sum(reverse[k] * v) for k, v in direction.items())
+        np.testing.assert_allclose(a, b, atol=1e-9)
+
+
+def rotor_component(name, **twist):
+    """One of the components with the blade of the other tests, bent and in a sheared and inclined wind."""
+    data = np.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "smaller_dataset.npz"), allow_pickle=True)
+    cl, cd, cm = (np.moveaxis(data[k][:, :, :, np.newaxis], 0, 1)[:, :, :, 0] for k in ("cl", "cd", "cm"))
+    n_span, n_aoa, n_Re = cl.shape
+    options = {"modeling_options": {"WISDEM": {"RotorSE": {"n_span": n_span, "n_aoa": n_aoa, "n_Re": n_Re}}}}
+    if name is CCBladeTwist:
+        shape = {"chord": {"n_opt": 8}, "twist": {"n_opt": 8, "flag": False, "inverse": False, **twist}}
+        options["opt_options"] = {
+            "design_variables": {"blade": {"aero_shape": shape}},
+            "constraints": {"blade": {"stall": {"margin": 3.0}}},
+        }
+    prob = om.Problem(reports=False)
+    prob.model.add_subsystem("comp", name(**options), promotes=["*"])
+    prob.setup(force_alloc_complex=True)
+    s = np.linspace(0.0, 1.0, n_span)
+    values = dict(airfoils_aoa=data["aoa"], airfoils_Re=data["Re"], airfoils_cl=cl, airfoils_cd=cd, airfoils_cm=cm)
+    values.update({k: data[k] for k in ("r", "chord")}, theta=data["theta"], theta_in=np.deg2rad(data["theta"]))
+    values.update(V_load=9.0, Omega_load=9.0, pitch_load=1.0, azimuth_load=30.0, Uhub=9.0, tsr=8.0, pitch=1.0)
+    values.update(Rhub=1.0, Rtip=70.0, hub_height=100.0, precone=2.0, tilt=5.0, yaw=3.0, shearExp=0.2, rho=1.225, mu=1.8e-5)
+    values.update(precurve=-3.0 * s**2, precurveTip=-3.1, presweep=0.5 * s**2, presweepTip=0.6, nBlades=3, nSector=4)
+    values.update(rthick=100.0 - 80.0 * s, s_opt_theta=np.linspace(0.0, 1.0, 8), aoa_op=np.deg2rad(8.0 - 3.0 * s))
+    values["aoa_op"][-3:] = np.pi  # not given
+    names = {k.split(".")[-1] for k, _ in prob.model.list_inputs(out_stream=None, prom_name=True)}
+    names |= set(prob.model.comp._discrete_inputs)
+    for k in names & set(values):
+        prob[k] = values[k]
+    prob.run_model()
+    return prob.model.comp
+
+
+class TestPartials(unittest.TestCase):
+    """Derivatives with respect to all inputs, including the airfoil tables."""
+
+    def test_loads(self):
+        assert_partials(rotor_component(CCBladeLoads))
+
+    def test_evaluate(self):
+        assert_partials(rotor_component(CCBladeEvaluate))
+
+    def test_twist(self):
+        assert_partials(rotor_component(CCBladeTwist))
+
+    def test_inverse_twist(self):
+        for target in ("max_efficiency", "stall_margin"):
+            with self.subTest(target=target):
+                assert_partials(rotor_component(CCBladeTwist, inverse=True, inverse_target=target, cap_twist_root=20.0))
+
+
 class Test(unittest.TestCase):
     def test_ccblade_loads(self):
         prob = om.Problem(reports=False)
