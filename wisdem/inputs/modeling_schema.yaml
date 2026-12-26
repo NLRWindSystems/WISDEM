@@ -649,7 +649,12 @@ properties:
                     symmetric_moorings:
                         type: boolean
                         default: True
-                        description: Whether or not to assume a symmetric mooring system
+                        description: Whether all mooring lines have the same length and diameter, with a single design variable for each
+                    soil_type:
+                        type: string
+                        default: medium clay
+                        enum: [soft clay, medium clay, hard clay, sand]
+                        description: Soil at the anchors, for their size. Not all types of anchors can be sized for all soils
             LCOE:
                 type: object
                 description: Data for a levelized cost of energy analysis.

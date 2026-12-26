@@ -26,7 +26,7 @@ merit_figure: mooring_mass
 constraints:
     floating:
         operational_heel:
-            upper_bound: 5.0
+            upper_bound: 8.0  # the lines have little influence on the heel of a spar
         survival_heel:
             upper_bound: 10.0
         max_surge:
@@ -61,7 +61,7 @@ driver:
         tol: 1.e-6          # Optimality tolerance
         max_major_iter: 10  # Maximum number of major design iterations (SNOPT)
         max_minor_iter: 100 # Maximum number of minor design iterations (SNOPT)
-        max_iter: 1         # Maximum number of iterations (SLSQP)
+        max_iter: 1         # Maximum number of iterations (SLSQP).  Use about 40 for a converged design
         solver: SLSQP       # Optimization solver. Other options are 'SLSQP' - 'CONMIN'
         step_size: 1.e-6    # Step size for finite differencing
         form: forward       # Finite differencing mode, either forward or central

@@ -1318,7 +1318,7 @@ properties:
                     operational_heel: &heelang
                         type: object
                         default: {}
-                        description: Ensure that the mooring system has enough restoring force to keep the heel/pitch angle below this limit
+                        description: Largest angle of heel under the loads of the turbine, for the constraint mooring_heel (operational_heel), and angle at which loads of lines and anchors and the margins of freeboard and draft are evaluated (survival_heel)
                         properties:
                             upper_bound: &upang
                                 type: number
@@ -1330,7 +1330,7 @@ properties:
                     max_surge:
                         type: object
                         default: {}
-                        description: Ensure that the mooring system has enough restoring force so that this surge distance, expressed as a fraction of water depth, is not exceeded
+                        description: Largest allowed offset as a fraction of the water depth, for the constraint mooring_surge.  The largest loads of lines and anchors are also those at this offset
                         properties:
                             flag: *flag
                             upper_bound:
@@ -1389,13 +1389,13 @@ properties:
                     mooring_surge:
                         type: object
                         default: {}
-                        description: Ensures that the mooring lines have sufficient restoring force to overcome rotor thrust at the max surge offset
+                        description: Ensures that the platform, in static equilibrium with the loads of the turbine, does not move farther than the max_surge fraction of the water depth
                         properties:
                             flag: *flag
                     mooring_heel:
                         type: object
                         default: {}
-                        description: Ensures that the mooring lines have sufficient restoring force to overcome rotor thrust at the max heel offset
+                        description: Ensures that the platform, in static equilibrium with the loads of the turbine, does not heel more than operational_heel
                         properties:
                             flag: *flag
                     mooring_tension:

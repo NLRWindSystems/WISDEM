@@ -558,7 +558,7 @@ class WT_RNTA(om.Group):
                 self.connect("towerse.tower_mass", "fixedse.tower_mass")
                 self.connect("towerse.tower_cost", "fixedse.tower_cost")
                 self.connect("towerse.turbine_mass", "fixedse.turbine_mass")
-                self.connect("towerse.turbine_center_of_mass", "fixedse.turbine_cg")
+                self.connect("towerse.turbine_cg_base", "fixedse.turbine_cg")
                 self.connect("towerse.turbine_I_base", "fixedse.turbine_I")
                 self.connect("towerse.tower.turbine_F", "fixedse.turbine_F")
                 self.connect("towerse.tower.turbine_M", "fixedse.turbine_M")
@@ -737,22 +737,23 @@ class WT_RNTA(om.Group):
                     self.connect(f"floating.member{k}_{kname}:{var}", f"floatingse.member{k}_{kname}.{var}")
 
             # Mooring connections
-            self.connect("mooring.unstretched_length", "floatingse.line_length", src_indices=[0])
             for var in [
-                "fairlead",
-                "fairlead_radius",
-                "anchor_radius",
+                "mooring_nodes",
+                "nodes_mass",
+                "nodes_volume",
+                "unstretched_length",
+                "line_diameter",
+                "line_mass_density",
+                "line_stiffness",
+                "line_breaking_load",
+                "line_cost_rate",
                 "anchor_mass",
                 "anchor_cost",
                 "anchor_max_vertical_load",
                 "anchor_max_lateral_load",
-                "line_diameter",
-                "line_mass_density_coeff",
-                "line_stiffness_coeff",
-                "line_breaking_load_coeff",
-                "line_cost_rate_coeff",
             ]:
-                self.connect(f"mooring.{var}", f"floatingse.{var}", src_indices=[0])
+                self.connect(f"mooring.{var}", f"floatingse.{var}")
+            self.connect("mooring.fairlead_nodes", "floatingse.mooring_fairlead_joints")
 
         # Connections to turbine constraints
         if modeling_options["flags"]["blade"] and modeling_options["flags"]["tower"]:
@@ -997,7 +998,7 @@ class WindPark(om.Group):
                     self.connect("floatingse.line_mass", "orbit.mooring_line_mass", src_indices=[0])
                     self.connect("mooring.line_diameter", "orbit.mooring_line_diameter", src_indices=[0])
                     self.connect("mooring.unstretched_length", "orbit.mooring_line_length", src_indices=[0])
-                    self.connect("mooring.anchor_mass", "orbit.anchor_mass", src_indices=[0])
+                    self.connect("floatingse.mooring_anchor_mass", "orbit.anchor_mass", src_indices=[0])
                     self.connect("floating.transition_piece_mass", "orbit.transition_piece_mass")
                     self.connect("floating.transition_piece_cost", "orbit.transition_piece_cost")
                     self.connect("floatingse.platform_cost", "orbit.floating_substructure_cost")

@@ -6,7 +6,7 @@ import logging
 import wisdem.commonse.utilities as util
 from wisdem.commonse import gravity
 from wisdem.commonse.cylinder_member import NULL, get_nmax
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import STEP, ExplicitComponent
 
 EPS = 1e-6
 
@@ -83,14 +83,26 @@ def parallel_axis(R):
 def rotated_inertia(I, vec):
     """Inertia [xx yy zz xy xz yz] of a member along vec in global directions, and its derivatives with respect to I and vec."""
     unit_z, h = np.array([0.0, 0.0, 1.0]), 1e-30
-    T = util.rotate_align_vectors(vec, unit_z)
-    dI = np.stack([util.unassembleI(T @ util.assembleI(e) @ T.T) for e in np.eye(6)], axis=1)
+    T = util.rotate_align_vectors(vec, unit_z)  # from global to member axes
+    dI = np.stack([util.unassembleI(T.T @ util.assembleI(e) @ T) for e in np.eye(6)], axis=1)
     dvec = np.zeros((6, 3))
     for k, e in enumerate(np.eye(3)):
         dT = np.imag(util.rotate_align_vectors(vec + 1j * h * e, unit_z)) / h
-        half = dT @ util.assembleI(I) @ T.T
+        half = dT.T @ util.assembleI(I) @ T
         dvec[:, k] = util.unassembleI(half + half.T)
     return dI @ I, dI, dvec
+
+
+def buoyancy_node(xyz, cb):
+    """The segment of a member that has the center of buoyancy, and the share of the force on its second node.
+
+    With shares for both nodes the force and its moments are those of a force at the center of buoyancy.
+    """
+    axis = xyz[-1] - xyz[0]
+    s = (xyz - xyz[0]) @ axis
+    at = np.dot(cb - xyz[0], axis)
+    i = int(np.clip(np.searchsorted(np.real(s), np.real(at), side="right") - 1, 0, len(s) - 2))
+    return i, (at - s[i]) / (s[i + 1] - s[i])
 
 
 class PlatformFrame(NumberedComponent):
@@ -127,7 +139,6 @@ class PlatformFrame(NumberedComponent):
             self.add_input(f"member{k}_{kname}:section_TorsC", NULL * np.ones(sizes[k]), units="m**3")
             self.add_input(f"member{k}_{kname}:section_sigma_y", NULL * np.ones(sizes[k]), units="Pa")
             self.add_input(f"member{k}_{kname}:section_L_bay", NULL * np.ones(sizes[k]), units="m")
-            self.add_input(f"member{k}_{kname}:idx_cb", 0)
             self.add_input(f"member{k}_{kname}:buoyancy_force", 0.0, units="N")
             self.add_input(f"member{k}_{kname}:displacement", 0.0, units="m**3")
             self.add_input(f"member{k}_{kname}:center_of_buoyancy", np.zeros(3), units="m")
@@ -137,7 +148,7 @@ class PlatformFrame(NumberedComponent):
             self.add_input(f"member{k}_{kname}:total_cost", 0.0, units="USD")
             self.add_input(f"member{k}_{kname}:I_total", np.zeros(6), units="kg*m**2")
             self.add_input(f"member{k}_{kname}:Awater", 0.0, units="m**2")
-            self.add_input(f"member{k}_{kname}:added_mass", np.zeros(6), units="kg")
+            self.add_input(f"member{k}_{kname}:added_mass", np.zeros((6, 6)), units="kg")
             self.add_input(f"member{k}_{kname}:waterline_centroid", np.zeros(2), units="m")
             self.add_input(f"member{k}_{kname}:variable_ballast_capacity", val=0.0, units="m**3")
 
@@ -155,6 +166,10 @@ class PlatformFrame(NumberedComponent):
 
         self.add_output("platform_nodes", NULL * np.ones((self.n_node, 3)), units="m")
         self.add_output("platform_Fnode", NULL * np.ones((self.n_node, 3)), units="N")
+        self.add_output(
+            "platform_waterplane_node", NULL * np.ones((self.n_node, 3)),
+            desc="Area (m**2) and own second moments about x and y (m**4) of the waterplanes, at the nodes with buoyancy",
+        )  # fmt: skip
         self.add_output("platform_Rnode", NULL * np.ones(self.n_node), units="m")
         self.add_output("platform_elem_n1", NULL * np.ones(self.n_elem, dtype=np.int_))
         self.add_output("platform_elem_n2", NULL * np.ones(self.n_elem, dtype=np.int_))
@@ -188,7 +203,11 @@ class PlatformFrame(NumberedComponent):
         # self.add_output("platform_Iwater", 0.0, units="m**4")
         self.add_output("platform_Iwaterx", 0.0, units="m**4")
         self.add_output("platform_Iwatery", 0.0, units="m**4")
-        self.add_output("platform_added_mass", np.zeros(6), units="kg")
+        self.add_output(
+            "platform_waterplane", np.zeros(6),
+            desc="Integrals of 1, x, y, x*x, y*y and x*y over the waterplane, with x and y from the origin (m**2 to m**4)",
+        )  # fmt: skip
+        self.add_output("platform_added_mass", np.zeros((6, 6)), units="kg", desc="For motions of the origin")
         self.add_output("platform_variable_capacity", np.zeros(n_member), units="m**3")
 
         self.node_mem2glob = {}
@@ -262,12 +281,19 @@ class PlatformFrame(NumberedComponent):
                 Rnode[iglob] = np.maximum(Rnode[iglob], irnode[ii])
 
         # Find forces on nodes
-        Fnode = np.zeros((nnode, 3))
+        Fnode, waterplane = np.zeros((nnode, 3)), np.zeros((nnode, 3))
         for k in range(n_member):
             kname = opt['floating']['members']['name'][k]
-            icb = int(np.real(inputs[f"member{k}_{kname}:idx_cb"][0]))
-            iglob = self.node_mem2glob[(k, icb)]
-            Fnode[iglob, 2] += inputs[f"member{k}_{kname}:buoyancy_force"][0]
+            xyz = inputs[f"member{k}_{kname}:nodes_xyz"]
+            xyz = xyz[: np.where(xyz[:, 0] == NULL)[0][0], :]
+            i, w = buoyancy_node(xyz, inputs[f"member{k}_{kname}:center_of_buoyancy"])
+            if inputs[f"member{k}_{kname}:displacement"][0] == 0.0:  # in the air
+                w = 0.0
+            for ii, share in ((i, 1.0 - w), (i + 1, w)):
+                iglob = self.node_mem2glob[(k, ii)]
+                Fnode[iglob, 2] += share * inputs[f"member{k}_{kname}:buoyancy_force"][0]
+                for j, name in enumerate(("Awater", "Iwaterx", "Iwatery")):
+                    waterplane[iglob, j] += share * inputs[f"member{k}_{kname}:{name}"][0]
 
         # Get transition piece inertial properties
         itrans_platform = util.closest_node(node_platform, inputs["transition_node"])
@@ -281,6 +307,8 @@ class PlatformFrame(NumberedComponent):
         outputs["platform_Rnode"][:nnode] = Rnode
         outputs["platform_Fnode"] = NULL * np.ones((self.n_node, 3))
         outputs["platform_Fnode"][:nnode, :] = Fnode
+        outputs["platform_waterplane_node"] = NULL * np.ones((self.n_node, 3))
+        outputs["platform_waterplane_node"][:nnode, :] = waterplane
 
     def set_element_props(self, inputs, outputs, discrete_inputs, discrete_outputs):
         # Load in number of members
@@ -311,13 +339,9 @@ class PlatformFrame(NumberedComponent):
         m_ball = 0.0
         cost = 0.0
         volume = 0.0
-        Awater = 0.0
-        # Iwater = 0.0
-        Iwaterx = 0.0
-        Iwatery = 0.0
+        waterplane = np.zeros(6)
         cg_plat = np.zeros(3)
         cb_plat = np.zeros(3)
-        centroid = outputs["platform_centroid"][:2]
         variable_capacity = np.zeros(n_member)
 
         # Append all member data
@@ -355,14 +379,11 @@ class PlatformFrame(NumberedComponent):
             volume += ivol
             cost += inputs[f"member{k}_{kname}:total_cost"]
             m_ball += inputs[f"member{k}_{kname}:ballast_mass"]
-            Awater_k = inputs[f"member{k}_{kname}:Awater"]
-            Awater += Awater_k
-            # y-coordinate for roll metacentric height
-            # x-coordinate for pitch meracentric height
-            Rwaterx = inputs[f"member{k}_{kname}:waterline_centroid"][1] - centroid[1]
-            Rwatery = inputs[f"member{k}_{kname}:waterline_centroid"][0] - centroid[0]
-            Iwaterx += inputs[f"member{k}_{kname}:Iwaterx"] + Awater_k * Rwaterx**2
-            Iwatery += inputs[f"member{k}_{kname}:Iwatery"] + Awater_k * Rwatery**2
+            area = inputs[f"member{k}_{kname}:Awater"][0]
+            x, y = inputs[f"member{k}_{kname}:waterline_centroid"]
+            waterplane += area * np.array([1.0, x, y, x * x, y * y, x * y])
+            waterplane[3] += inputs[f"member{k}_{kname}:Iwatery"][0]
+            waterplane[4] += inputs[f"member{k}_{kname}:Iwaterx"][0]
             variable_capacity[k] = inputs[f"member{k}_{kname}:variable_ballast_capacity"][0]
 
             # Center of mass / buoyancy tallies
@@ -388,10 +409,10 @@ class PlatformFrame(NumberedComponent):
         cg_plat /= mass
         cb_plat /= volume
 
-        # With CG known, loop back through to compute platform I and added mass
+        # With CG known, loop back through to compute platform I
         unit_z = np.array([0.0, 0.0, 1.0])
         I_hull = np.zeros((3, 3))
-        m_added = np.zeros(6)
+        m_added = np.zeros((6, 6))
         for k in range(n_member):
             kname = opt['floating']['members']['name'][k]
             xyz_k = inputs[f"member{k}_{kname}:nodes_xyz"]
@@ -408,15 +429,13 @@ class PlatformFrame(NumberedComponent):
 
             # Rotate member inertia tensor
             I_k = util.assembleI(inputs[f"member{k}_{kname}:I_total"])
-            I_k_rot = T @ I_k @ T.T
+            I_k_rot = T.T @ I_k @ T
 
             # Now do parallel axis theorem
             I_hull += np.array(I_k_rot) + imass * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
 
             # Added mass
-            m_add_k = inputs[f"member{k}_{kname}:added_mass"]
-            m_added[:3] += m_add_k[:3]
-            m_added[3:] += m_add_k[3:] + np.diag(m_add_k[0] * (np.dot(R, R) * np.eye(3) - np.outer(R, R)))
+            m_added += inputs[f"member{k}_{kname}:added_mass"]
 
         
         # Add rigid bodies
@@ -473,24 +492,29 @@ class PlatformFrame(NumberedComponent):
         outputs["platform_hull_center_of_mass"] = cg_plat
         outputs["platform_center_of_buoyancy"] = cb_plat
         outputs["platform_I_hull"] = util.unassembleI(I_hull)
-        outputs["platform_Awater"] = Awater
-        outputs["platform_Iwaterx"] = Iwaterx
-        outputs["platform_Iwatery"] = Iwatery
+        outputs["platform_waterplane"] = waterplane
+        outputs["platform_Awater"] = area = waterplane[0]
+        # Second moments for the metacentric heights, about the centroid of the waterplane
+        x, y = waterplane[1:3] / area if area != 0.0 else np.zeros(2)
+        outputs["platform_Iwaterx"] = waterplane[4] - area * y**2
+        outputs["platform_Iwatery"] = waterplane[3] - area * x**2
         outputs["platform_added_mass"] = m_added
         outputs["platform_variable_capacity"] = variable_capacity
 
     def setup_partials(self):
         opt = self.options["options"]
         n_body = opt["floating"]["rigid_bodies"]["n_bodies"]
-        c3, c6 = np.arange(3), np.arange(6)
-        total_mass = ["platform_hull_mass", "platform_hull_center_of_mass", "platform_I_hull", "platform_added_mass"]
-        moved = ["platform_hull_center_of_mass", "platform_I_hull", "platform_added_mass"]
+        c3 = np.arange(3)
+        total_mass = ["platform_hull_mass", "platform_hull_center_of_mass", "platform_I_hull"]
+        moved = ["platform_hull_center_of_mass", "platform_I_hull"]
 
         for k, name in enumerate(member_names(opt)):
             self.declare_numbered(
-                ["platform_nodes", "platform_centroid", "platform_elem_L", "platform_Iwaterx", "platform_Iwatery", "platform_I_hull"],
-                f"{name}:nodes_xyz",
+                ["platform_nodes", "platform_centroid", "platform_elem_L", "platform_I_hull"], f"{name}:nodes_xyz"
             )
+            nodal = ["platform_Fnode", "platform_waterplane_node"]
+            self.declare_numbered(nodal, [f"{name}:nodes_xyz", f"{name}:center_of_buoyancy"])
+            self.declare_numbered("platform_waterplane_node", [f"{name}:Awater", f"{name}:Iwaterx", f"{name}:Iwatery"])
             self.declare_numbered(["platform_Rnode", "transition_piece_I", "platform_I_hull"], f"{name}:nodes_r")
             self.declare_numbered("platform_Fnode", f"{name}:buoyancy_force")
             for var in self.section_names(k):
@@ -513,7 +537,10 @@ class PlatformFrame(NumberedComponent):
             self.declare_partials("platform_Iwaterx", f"{name}:waterline_centroid", rows=[0], cols=[1])
             self.declare_partials("platform_Iwatery", f"{name}:waterline_centroid", rows=[0], cols=[0])
             self.declare_partials("platform_variable_capacity", f"{name}:variable_ballast_capacity", rows=[k], cols=[0], val=1.0)
-            self.declare_partials("platform_added_mass", f"{name}:added_mass", rows=np.r_[c6, 3, 4, 5], cols=np.r_[c6, 0, 0, 0])
+            self.declare_partials("platform_added_mass", f"{name}:added_mass", rows=np.arange(36), cols=np.arange(36), val=1.0)
+            self.declare_partials("platform_waterplane", [f"{name}:Awater", f"{name}:waterline_centroid"])
+            self.declare_partials("platform_waterplane", f"{name}:Iwatery", rows=[3], cols=[0], val=1.0)
+            self.declare_partials("platform_waterplane", f"{name}:Iwaterx", rows=[4], cols=[0], val=1.0)
 
         for k in range(n_body):
             self.declare_partials("platform_hull_mass", f"rigid_body_{k}_mass", val=1.0)
@@ -582,8 +609,30 @@ class PlatformFrame(NumberedComponent):
                     J.add(of, wrt, c3, local[j], 2.0 * m_trans * Rnode[i] * disk[:3] * share[i, j])
 
         for k, name in enumerate(names):
-            icb = int(inputs[f"{name}:idx_cb"][0])
-            J.add("platform_Fnode", f"{name}:buoyancy_force", 3 * number[start[k] + icb] + 2, 0)
+            own, cb = xyz[start[k] : start[k + 1]], inputs[f"{name}:center_of_buoyancy"]
+            wet = inputs[f"{name}:displacement"][0] != 0.0
+            i, w = buoyancy_node(own, cb)
+            w = w if wet else 0.0
+            ends = number[start[k] + i], number[start[k] + i + 1]
+            forces = [("platform_Fnode", 2, "buoyancy_force")]
+            forces += [("platform_waterplane_node", j, v) for j, v in enumerate(("Awater", "Iwaterx", "Iwatery"))]
+            for of, j, wrt in forces:
+                for node, share in zip(ends, (1.0 - w, w)):
+                    J.add(of, f"{name}:{wrt}", 3 * node + j, 0, share)
+            if not wet:
+                continue
+            slopes = {}  # of the share w, with respect to the center of buoyancy and the nodes that matter
+            with np.complex_step():
+                for wrt, entries in ((f"{name}:center_of_buoyancy", c3), (f"{name}:nodes_xyz", 3 * column([0, i, i + 1, len(own) - 1]) + c3)):
+                    for e in np.unique(entries):
+                        x, c = own.astype(complex), cb.astype(complex)
+                        (c if wrt.endswith("buoyancy") else x.ravel())[e] += 1j * STEP  # ravel gives a view
+                        slopes[wrt, e] = buoyancy_node(x, c)[1].imag / STEP
+            for (wrt, e), slope in slopes.items():
+                for of, j, v in forces:
+                    value = inputs[f"{name}:{v}"][0] * slope
+                    for node, sign in zip(ends, (-1.0, 1.0)):
+                        J.add(of, wrt, 3 * node + j, e, sign * value)
 
         # Properties of the elements
         nelem = 0
@@ -595,13 +644,16 @@ class PlatformFrame(NumberedComponent):
 
         # Waterplane
         area = np.array([inputs[f"{name}:Awater"][0] for name in names])
-        arm = np.array([inputs[f"{name}:waterline_centroid"] for name in names]) - centroid[:2]
-        for of, c in (("platform_Iwaterx", 1), ("platform_Iwatery", 0)):
-            for k, name in enumerate(names):
+        position = np.array([inputs[f"{name}:waterline_centroid"] for name in names])
+        arm = position - (area @ position / area.sum() if area.sum() != 0.0 else np.zeros(2))
+        for k, name in enumerate(names):
+            for of, c in (("platform_Iwaterx", 1), ("platform_Iwatery", 0)):
                 partials[of, f"{name}:Awater"] = arm[k, c] ** 2
                 partials[of, f"{name}:waterline_centroid"] = 2.0 * area[k] * arm[k, c]
-                i = local[first[member[first] == k]]
-                J.add(of, f"{name}:nodes_xyz", 0, 3 * i + c, -2.0 * np.dot(area, arm[:, c]) / nnode)
+            x, y = position[k]
+            partials["platform_waterplane", f"{name}:Awater"] = np.array([1.0, x, y, x * x, y * y, x * y])
+            d = np.array([[0, 0], [1, 0], [0, 1], [2 * x, 0], [0, 2 * y], [y, x]])
+            partials["platform_waterplane", f"{name}:waterline_centroid"] = area[k] * d
 
         # Buoyancy
         volume = np.array([inputs[f"{name}:displacement"][0] for name in names])
@@ -610,27 +662,23 @@ class PlatformFrame(NumberedComponent):
             partials["platform_center_of_buoyancy", f"{name}:displacement"] = (cb[k] - volume @ cb / volume.sum()) / volume.sum()
             partials["platform_center_of_buoyancy", f"{name}:center_of_buoyancy"] = volume[k] / volume.sum()
 
-        # All masses, with the names of the inputs for mass and position, and the added mass
-        bodies = [(f"{name}:total_mass", f"{name}:center_of_mass", inputs[f"{name}:added_mass"][0]) for name in names]
-        bodies += [(f"rigid_body_{k}_mass", f"rigid_body_{k}_node", 0.0) for k in range(opt["floating"]["rigid_bodies"]["n_bodies"])]
-        bodies += [("transition_piece_mass", "transition_node", 0.0)]
-        mass = np.array([inputs[m][0] for m, _, _ in bodies])
-        position = np.array([inputs[x] for _, x, _ in bodies])
+        # All masses, with the names of the inputs for mass and position
+        bodies = [(f"{name}:total_mass", f"{name}:center_of_mass") for name in names]
+        bodies += [(f"rigid_body_{k}_mass", f"rigid_body_{k}_node") for k in range(opt["floating"]["rigid_bodies"]["n_bodies"])]
+        bodies += [("transition_piece_mass", "transition_node")]
+        mass = np.array([inputs[m][0] for m, _ in bodies])
+        position = np.array([inputs[x] for _, x in bodies])
         cg = mass @ position / mass.sum()
         axis = [parallel_axis(cg - x) for x in position]
-        added_cg = sum(a * dP[:3] for (_, _, a), (_, dP) in zip(bodies, axis))
-        for (m, x, a), m_k, x_k, (P, dP) in zip(bodies, mass, position, axis):
+        for (m, x), m_k, x_k, (P, dP) in zip(bodies, mass, position, axis):
             dcg_dm, dcg_dx = (x_k - cg) / mass.sum(), m_k / mass.sum() * np.eye(3)
             partials["platform_hull_center_of_mass", m] = dcg_dm
             partials["platform_hull_center_of_mass", x] = dcg_dx
             # A shift of the common mass center does not change the total inertia about it to first order
             partials["platform_I_hull", m] = P + (disk * Rnode[itrans] ** 2 if m == "transition_piece_mass" else 0.0)
             partials["platform_I_hull", x] = -m_k * dP
-            partials["platform_added_mass", m] = np.r_[np.zeros(3), added_cg @ dcg_dm]
-            partials["platform_added_mass", x] = np.r_[np.zeros((3, 3)), added_cg @ dcg_dx - a * dP[:3]]
 
         for k, name in enumerate(names):
-            partials["platform_added_mass", f"{name}:added_mass"] = np.r_[np.ones(6), axis[k][0][:3]]
             last = start[k + 1] - 1
             _, dI, dvec = rotated_inertia(inputs[f"{name}:I_total"], xyz[last] - xyz[start[k]])
             partials["platform_I_hull", f"{name}:I_total"] = dI
@@ -654,6 +702,34 @@ def interp_slopes(x, xp, fp):
     dxp[k : k + 2] = slope * (w - 1.0), -slope * w
     dfp[k : k + 2] = 1.0 - w, w
     return fp[k] + slope * (x - xp[k]), slope, dxp, dfp
+
+
+def fill_center(V, Vpts, spts):
+    """Mean position of the volume V, where spts are the positions of the surface for the volumes Vpts."""
+    if np.real(V) <= 0.0:
+        return spts[0]
+    moment = 0.0
+    for k in range(len(Vpts) - 1):
+        size, dV = Vpts[k + 1] - Vpts[k], V - Vpts[k]
+        if np.real(size) <= 0.0 or np.real(dV) <= 0.0:
+            continue
+        part = size if np.real(dV) > np.real(size) else dV
+        moment += part * (spts[k] + 0.5 * (spts[k + 1] - spts[k]) * part / size)
+    if np.real(V) > np.real(Vpts[-1]):  # more than there is space for
+        moment += (V - Vpts[-1]) * spts[-1]
+    return moment / V
+
+
+def fill_center_slopes(V, Vpts, spts):
+    """fill_center and its derivatives with respect to V, Vpts and spts."""
+    x = np.r_[V, Vpts, spts]
+    n, m = len(x), 1 + len(Vpts)
+    d = np.zeros(n)
+    for i in range(n):
+        dx = x.astype(complex)
+        dx[i] += 1j * STEP
+        d[i] = fill_center(dx[0], dx[1:m], dx[m:]).imag / STEP
+    return fill_center(V, Vpts, spts), d[0], d[1:m], d[m:]
 
 
 class PlatformTurbineSystem(NumberedComponent):
@@ -684,8 +760,9 @@ class PlatformTurbineSystem(NumberedComponent):
         for k in range(n_member):
             kname = opt['floating']['members']['name'][k]
             self.add_input(f"member{k}_{kname}:nodes_xyz", NULL * np.ones((sizes[k], 3)), units="m")
-            self.add_input(f"member{k}_{kname}:variable_ballast_Vpts", val=np.zeros(10), units="m**3")
-            self.add_input(f"member{k}_{kname}:variable_ballast_spts", val=np.zeros(10))
+            n_pts = 10 * max(opt["floating"]["members"]["n_ballasts"][k], 1)
+            self.add_input(f"member{k}_{kname}:variable_ballast_Vpts", val=np.zeros(n_pts), units="m**3")
+            self.add_input(f"member{k}_{kname}:variable_ballast_spts", val=np.zeros(n_pts))
 
         self.add_output("system_structural_center_of_mass", np.zeros(3), units="m")
         self.add_output("system_structural_mass", 0.0, units="kg")
@@ -756,7 +833,7 @@ class PlatformTurbineSystem(NumberedComponent):
             spts = inputs[f"member{k}_{kname}:variable_ballast_spts"]
             Vpts = inputs[f"member{k}_{kname}:variable_ballast_Vpts"]
 
-            s_cg = np.interp(0.5 * V_variable_member[k], Vpts, spts)
+            s_cg = fill_center(V_variable_member[k], Vpts, spts)
             cg_variable_member[k, :] = xyz[0, :] + s_cg * dxyz
 
             outputs[f"member{k}_{kname}:variable_ballast_cg"] = cg_variable_member[k, :]
@@ -811,7 +888,7 @@ class PlatformTurbineSystem(NumberedComponent):
 
             # Rotate I to global c.s.
             T = util.rotate_align_vectors(vec_k, unit_z)
-            I_k_rot = T @ util.assembleI(I_k) @ T.T
+            I_k_rot = T.T @ util.assembleI(I_k) @ T
 
             # Now do parallel axis theorem
             R = cg_variable - cg_variable_member[k, :]
@@ -837,8 +914,10 @@ class PlatformTurbineSystem(NumberedComponent):
         R = cg_sys_total - cg_plat_total
         I_sys += I_total + outputs["platform_mass"] * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
 
-        R = cg_sys_total - inputs["transition_node"]  # turbine I is already at base, not at its cg
-        I_sys += I_turb + m_turb * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
+        # The turbine I is about the tower base.  The parallel axis theorem only holds from the center of mass
+        for R, sign in ((cg_sys_total - cg_turb, 1.0), (inputs["transition_node"] - cg_turb, -1.0)):
+            I_sys += sign * m_turb * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
+        I_sys += I_turb
         outputs["system_I"] = util.unassembleI(I_sys)
 
     def setup_partials(self):
@@ -939,9 +1018,9 @@ class PlatformTurbineSystem(NumberedComponent):
             last[k], dxyz = end, unit[at[f"{name}:nodes_xyz"]]
             dvec[k] = dxyz[3:] - dxyz[:3]
             s, ds = np.zeros(2), np.zeros((2, n))  # at the mass center and the surface
-            for i, part in enumerate((0.5, 1.0)):
-                s[i], dx, dxp, dfp = interp_slopes(part * V_mem[k], *(inputs[c] for c in curve))
-                ds[i] = part * dx * dV_mem[k] + dxp @ unit[at[curve[0]]] + dfp @ unit[at[curve[1]]]
+            for i, slopes in enumerate((fill_center_slopes, interp_slopes)):
+                s[i], dx, dxp, dfp = slopes(V_mem[k], *(inputs[c] for c in curve))
+                ds[i] = dx * dV_mem[k] + dxp @ unit[at[curve[0]]] + dfp @ unit[at[curve[1]]]
             cg_mem[k], dcg_mem[k] = xyz[0] + s[0] * vec[k], dxyz[:3] + np.outer(vec[k], ds[0]) + s[0] * dvec[k]
             height[k], dheight[k] = s[1] - inputs[curve[1]][0], ds[1] - unit[at[curve[1]]][0]
             G[f"{name}:variable_ballast_cg"] = dcg_mem[k]
@@ -982,7 +1061,8 @@ class PlatformTurbineSystem(NumberedComponent):
         G["platform_I_total"] = dI_float
         base, dbase = value("transition_node")
         G["system_I"] = dI_float + dI_turb + offset(m_float, dm_float, cg_all - cg_float, dcg_all - dcg_float)[1]
-        G["system_I"] += offset(m_turb, dm_turb, cg_all - base, dcg_all - dbase)[1]
+        G["system_I"] += offset(m_turb, dm_turb, cg_all - cg_turb, dcg_all - dcg_turb)[1]
+        G["system_I"] -= offset(m_turb, dm_turb, base - cg_turb, dbase - dcg_turb)[1]
 
         for of, names_wrt in self._depends.items():
             for wrt in names_wrt:

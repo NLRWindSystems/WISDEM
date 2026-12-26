@@ -11,7 +11,7 @@ dependencies:
   - jsonmerge
   - jsonschema
   - matplotlib
-  - moorpy==1.2.1
+  - moorpy>=1.3.0
   - ninja
   - nlopt
   - nanobind>=2.4

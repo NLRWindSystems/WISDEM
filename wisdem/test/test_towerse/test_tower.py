@@ -3,6 +3,7 @@ import unittest
 
 import numpy as np
 import openmdao.api as om
+from openmdao.utils.assert_utils import assert_check_partials
 import numpy.testing as npt
 
 import wisdem.towerse.tower as tow
@@ -32,25 +33,31 @@ class TestPreDiscretization(unittest.TestCase):
 
 class TestMass(unittest.TestCase):
     def testAll(self):
-        inputs = {}
-        outputs = {}
-        inputs["joint2"] = np.array([0.0, 0.0, 125.0])
-        inputs["rna_mass"] = np.array([ 1000.0 ])
-        inputs["rna_I"] = 3e4 * np.ones(6)
-        inputs["rna_cg"] = 20.0 * np.ones(3)
-        inputs["tower_mass"] = np.array([ 3000.0 ])
-        inputs["tower_center_of_mass"] = 0.5 * inputs["joint2"][-1]
-        inputs["tower_I_base"] = 2e4 * np.ones(6)
+        base, top = np.array([1.0, 2.0, 15.0]), np.array([1.0, 2.0, 125.0])
+        cg_rna, m_rna, m_tower, z_tower = np.array([-7.0, 0.3, 4.0]), 1000.0, 3000.0, 50.0
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("mass", tow.TurbineMass(), promotes=["*"])
+        p.setup(force_alloc_complex=True)
+        p["joint1"], p["joint2"] = base, top
+        p["rna_mass"], p["rna_cg"] = m_rna, cg_rna
+        p["tower_mass"], p["tower_center_of_mass"] = m_tower, z_tower
+        I_tower = np.array([3e7, 3.1e7, 2e4, 0.0, 0.0, 0.0])
+        p["tower_I_base"] = I_tower
 
-        myobj = tow.TurbineMass()
-        myobj.compute(inputs, outputs)
+        def point(x):
+            return m_rna * np.array([x[1] ** 2 + x[2] ** 2, x[0] ** 2 + x[2] ** 2, x[0] ** 2 + x[1] ** 2, -x[0] * x[1], -x[0] * x[2], -x[1] * x[2]])
 
-        self.assertEqual(outputs["turbine_mass"], 4e3)
-        h = np.r_[0.0, 0.0, 125.0]
-        npt.assert_equal(outputs["turbine_center_of_mass"], (1e3 * (inputs["rna_cg"] + h) + 3e3 * 0.5 * h) / 4e3)
-        # npt.assert_array_less(5e4, np.abs(outputs["turbine_I_base"]))
+        own = np.array([3e4, 4e4, 5e4, 1e2, 2e2, 3e2])  # inertia about the center of mass of the RNA
+        p["rna_I"] = own + point(cg_rna)
+        p.run_model()
+        self.assertEqual(p["turbine_mass"], 4e3)
+        cg = (m_rna * (cg_rna + top - base) + m_tower * np.array([0.0, 0.0, z_tower])) / 4e3
+        npt.assert_allclose(p["turbine_cg_base"], cg)
+        npt.assert_allclose(p["turbine_center_of_mass"], base + cg)
+        npt.assert_allclose(p["turbine_I_base"], I_tower + own + point(cg_rna + top - base), rtol=1e-12)
+        assert_check_partials(p.check_partials(out_stream=None, method="cs"), rtol=1e-8, atol=1e-6)
 
-        
+
 class TestLumpedMass(unittest.TestCase):
     def testNodes(self):
         """The masses stay at the nodes of the input."""

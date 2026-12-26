@@ -10,6 +10,7 @@ import wisdem.commonse.utilities as util
 import wisdem.commonse.cylinder_member as member
 from wisdem.commonse import gravity as g
 from wisdem.commonse.cross_sections import Tube
+from wisdem.gradframe import Frame, tube
 
 NULL = member.NULL
 NHEIGHT = 6
@@ -762,6 +763,7 @@ class TestHydro(unittest.TestCase):
         self.inputs["s_full"] = np.linspace(0, 1.0, npts)
         self.inputs["z_full"] = np.linspace(0, 50.0, npts)
         self.inputs["outer_diameter_full"] = 10.0 * np.ones(npts)
+        self.inputs["ca_usr_grid_full"] = -np.ones(npts)
         self.inputs["s_all"] = np.linspace(0, 1.0, 2 * npts)
         self.inputs["nodes_xyz"] = np.c_[
             1 * np.ones(2 * npts), 2 * np.ones(2 * npts), np.linspace(0, 50.0, 2 * npts) - 75
@@ -773,6 +775,24 @@ class TestHydro(unittest.TestCase):
         self.inputs["joint2"] = self.inputs["nodes_xyz"][-1, :]
 
         self.hydro = member.MemberHydro(n_full=npts)
+
+    def added_mass(self, a, b, ends):
+        """Added mass from the kinetic energy of many slices between the points a and b, for motions of the origin."""
+        n = 20000
+        axis, length = (b - a) / np.linalg.norm(b - a), np.linalg.norm(b - a)
+
+        def velocity(x):  # (points, 3, motions)
+            turn = np.stack([np.cross(np.broadcast_to(e, x.shape), x) for e in np.eye(3)], axis=2)
+            return np.concatenate((np.broadcast_to(np.eye(3), (len(x), 3, 3)), turn), axis=2)
+
+        v = velocity(a + (np.arange(n)[:, np.newaxis] + 0.5) / n * (b - a))
+        v = v - np.einsum("i,j,njk->nik", axis, axis, v)
+        A = 1e3 * np.pi * 25.0 * length / n * np.einsum("nik,nil->kl", v, v)
+        end = 0.6 * 1e3 * np.pi * 10.0**3 / 12.0
+        for x in ends:
+            u = axis @ velocity(x[np.newaxis])[0]
+            A += end * np.outer(u, u)
+        return A
 
     def testVerticalSubmerged(self):
         npts = self.inputs["s_full"].size
@@ -793,11 +813,13 @@ class TestHydro(unittest.TestCase):
         npt.assert_almost_equal(self.outputs["z_dim"], np.linspace(0, 50.0, npts) - 75)
         npt.assert_almost_equal(self.outputs["d_eff"], self.inputs["outer_diameter_full"])
 
-        m_a = np.zeros(6)
-        m_a[:2] = V_expect * rho_w
-        m_a[2] = 0.5 * (8.0 / 3.0) * rho_w * 125
-        m_a[3:5] = np.pi * rho_w * 25.0 * ((-25 - cb_expect[-1]) ** 3.0 - (-75 - cb_expect[-1]) ** 3.0) / 3.0
-        npt.assert_almost_equal(self.outputs["added_mass"], m_a, decimal=-5)
+        a, b = self.inputs["joint1"], self.inputs["joint2"]
+        npt.assert_allclose(self.outputs["added_mass"], self.added_mass(a, b, [a, b]), rtol=1e-6, atol=1.0)
+        # The first end is inside of another member, and the user gives a coefficient
+        more = {"s_ghost1": 1e-9, "ca_usr_grid_full": 0.0 * self.inputs["s_full"]}
+        self.hydro.compute({**self.inputs, **more}, self.outputs)
+        npt.assert_allclose(self.outputs["added_mass"][2, 2], 0.6 * rho_w * np.pi * 1e3 / 12.0)
+        npt.assert_allclose(self.outputs["added_mass"][0, 0], 0.0, atol=1e-3)
 
         self.inputs["s_ghost1"] = 0.25
         self.inputs["s_ghost2"] = 0.75
@@ -826,15 +848,12 @@ class TestHydro(unittest.TestCase):
         npt.assert_almost_equal(self.outputs["z_dim"], np.linspace(0, 50.0, npts) - 25)
         npt.assert_almost_equal(self.outputs["d_eff"], self.inputs["outer_diameter_full"])
 
-        m_a = np.zeros(6)
-        m_a[:2] = V_expect * rho_w
-        m_a[2] = 0.5 * (8.0 / 3.0) * rho_w * 125
-        m_a[3:5] = np.pi * rho_w * 25.0 * ((0 - cb_expect[-1]) ** 3.0 - (-25 - cb_expect[-1]) ** 3.0) / 3.0
-        npt.assert_almost_equal(self.outputs["added_mass"], m_a, decimal=-5)
+        a = self.inputs["joint1"]
+        npt.assert_allclose(self.outputs["added_mass"], self.added_mass(a, np.array([1.0, 2.0, 0.0]), [a]), rtol=1e-6, atol=1.0)
 
     def test45deg(self):
         npts = self.inputs["s_full"].size
-        xy = np.linspace(0, 50.0, npts) - 25
+        xy = (np.linspace(0, 50.0, npts) - 25) / np.sqrt(2.0)  # 50 m long
         self.inputs["nodes_xyz"] = np.c_[xy, np.zeros(npts), xy]
         self.inputs["joint1"] = self.inputs["nodes_xyz"][0, :]
         self.inputs["joint2"] = self.inputs["nodes_xyz"][-1, :]
@@ -842,7 +861,7 @@ class TestHydro(unittest.TestCase):
 
         rho_w = self.inputs["rho_water"]
         V_expect = np.pi * 25.0 * 25.0
-        cb_expect = np.array([-12.5, 0.0, -12.5])
+        cb_expect = np.array([-12.5, 0.0, -12.5]) / np.sqrt(2.0)
         Ixx = 0.25 * np.pi * 625
         Axx = np.pi * 25
         self.assertAlmostEqual(self.outputs["displacement"], V_expect)
@@ -852,15 +871,11 @@ class TestHydro(unittest.TestCase):
         self.assertAlmostEqual(self.outputs["Iwaterx"], Ixx)
         self.assertAlmostEqual(self.outputs["Awater"], Axx)
         npt.assert_almost_equal(self.outputs["waterline_centroid"], [0.0, 0.0])
-        npt.assert_almost_equal(self.outputs["z_dim"], np.linspace(0, 50.0, npts) - 25)
+        npt.assert_almost_equal(self.outputs["z_dim"], xy)
         npt.assert_almost_equal(self.outputs["d_eff"], self.inputs["outer_diameter_full"] / np.cos(0.25 * np.pi))
 
-        m_a = np.zeros(6)
-        m_a[:2] = V_expect * rho_w
-        m_a[2] = 0.5 * (8.0 / 3.0) * rho_w * 125
-        m_a[3:5] = np.pi * rho_w * 25.0 * ((0 - cb_expect[-1]) ** 3.0 - (-25 - cb_expect[-1]) ** 3.0) / 3.0
-        for k in range(6):
-            self.assertAlmostEqual(self.outputs["added_mass"][k], m_a[k], -5)
+        a = self.inputs["joint1"]
+        npt.assert_allclose(self.outputs["added_mass"], self.added_mass(a, np.zeros(3), [a]), rtol=1e-6, atol=1.0)
 
 
 class TestGlobal2Member(unittest.TestCase):
@@ -947,6 +962,25 @@ class TestGlobal2Member(unittest.TestCase):
         npt.assert_almost_equal(outputs["Py"], Py)
         npt.assert_almost_equal(outputs["Pz"], Pz)
         npt.assert_almost_equal(outputs["qdyn"], qdyn)
+
+
+    def testInclined(self):
+        """The loads are the same vector in the local directions of gradframe, also for members towards -x."""
+        n = 5
+        load = np.array([3.0, -2.0, 5.0])
+        for end in ([30.0, 0.0, 40.0], [-30.0, 0.0, 40.0], [-20.0, 10.0, -5.0], [0.0, 25.0, 0.0], [0.0, 0.0, -30.0]):
+            inputs = {"s_full": np.linspace(0, 1, n), "s_all": np.linspace(0, 1, n), "joint1": np.zeros(3), "joint2": np.array(end)}
+            inputs.update({f"P{c}_global": v * np.ones(n) for c, v in zip("xyz", load)}, qdyn_global=np.ones(n))
+            outputs = {}
+            member.Global2MemberLoads(n_full=n, memmax=False).compute(inputs, outputs)
+            local = np.array([outputs[f"P{c}"][0] for c in "xyz"])
+            reactions = []
+            for w, axes in ((local, "local"), (load, "global")):
+                frame = Frame(np.array([np.zeros(3), end]), [[0, 1]]).fix(0)
+                frame.set_sections(**tube(5.0, 0.05, 2e11, 8e10, 7850.0))
+                frame.add_case().add_dist_load(0, w, frame=axes)
+                reactions.append(frame.build().static().reactions)
+            npt.assert_allclose(*reactions, atol=1e-9)
 
 
 class TestPartials(unittest.TestCase):

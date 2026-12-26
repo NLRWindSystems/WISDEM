@@ -5,6 +5,7 @@ import numpy.testing as npt
 from openmdao.api import Problem
 
 from wisdem.floatingse.floating import FloatingSE
+from wisdem.floatingse.mooring import symmetric_mooring
 
 npts = 5
 
@@ -42,11 +43,7 @@ class TestOC3Mass(unittest.TestCase):
         opt["WISDEM"]["FloatingSE"]["gamma_n"] = 1.0  # Safety factor on consequence of failure
         opt["WISDEM"]["FloatingSE"]["gamma_b"] = 1.1  # Safety factor on buckling
         opt["WISDEM"]["FloatingSE"]["gamma_fatigue"] = 1.755  # Not used
-        opt["mooring"] = {}
-        opt["mooring"]["n_attach"] = 3
-        opt["mooring"]["n_anchors"] = 3
-        opt["mooring"]["line_anchor"] = ["custom"] * 3
-        opt["mooring"]["line_material"] = ["custom"] * 3
+        opt["mooring"], mooring_nodes = symmetric_mooring(3, 3, 10.0, 70.0, 853.87, 320.0)
 
         opt["materials"] = {}
         opt["materials"]["n_mat"] = 2
@@ -100,14 +97,13 @@ class TestOC3Mass(unittest.TestCase):
 
         # Mooring parameters
         prob["line_diameter"] = 0.09  # Diameter of mooring line/chain [m]
-        prob["line_length"] = 300 + 902.2  # Unstretched mooring line length
-        prob["line_mass_density_coeff"] = 19.9e3
-        prob["line_stiffness_coeff"] = 8.54e10
-        prob["line_breaking_load_coeff"] = 176972.7
-        prob["line_cost_rate_coeff"] = 3.415e4
-        prob["fairlead_radius"] = 10.0  # Offset from shell surface for mooring attachment [m]
-        prob["fairlead"] = 70.0
-        prob["anchor_radius"] = 853.87  # Distance from centerline to sea floor landing [m]
+        prob["unstretched_length"] = 902.2  # Unstretched mooring line length
+        prob["line_mass_density"] = 77.7066
+        prob["line_stiffness"] = 384.243e6
+        prob["line_breaking_load"] = 8e6
+        prob["line_cost_rate"] = 300.0
+        prob["mooring_nodes"] = mooring_nodes
+        prob["mooring_fairlead_joints"] = mooring_nodes[:3]
         prob["anchor_cost"] = 1e5
         prob["anchor_mass"] = 0.0
 

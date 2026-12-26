@@ -5,6 +5,7 @@ import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 from scipy import sparse
 from moorpy.helpers import getLineProps, loadLineProps
+from wisdem.floatingse.mooring import kinds
 from wisdem.commonse.cnumpy import PchipInterpolator
 
 from wisdem.ccblade.Polar import Polar, _alpha_window_in_bounds, _find_alpha0, _find_linear_region
@@ -3152,6 +3153,7 @@ class Mooring(om.Group):
 
         n_nodes = mooring_init_options["n_nodes"]
         n_lines = mooring_init_options["n_lines"]
+        n_anchors = mooring_init_options["n_anchors"]
 
         n_design = 1 if mooring_init_options["symmetric"] else n_lines
 
@@ -3176,16 +3178,24 @@ class Mooring(om.Group):
         ivc.add_output("line_tangential_added_mass_coeff", val=np.zeros(n_lines), units="kg/m**3")
         ivc.add_output("line_transverse_drag_coeff", val=np.zeros(n_lines), units="N/m**2")
         ivc.add_output("line_tangential_drag_coeff", val=np.zeros(n_lines), units="N/m**2")
-        ivc.add_output("anchor_mass", val=np.zeros(n_lines), units="kg")
-        ivc.add_output("anchor_cost", val=np.zeros(n_lines), units="USD")
-        ivc.add_output("anchor_max_vertical_load", val=1e30 * np.ones(n_lines), units="N")
-        ivc.add_output("anchor_max_lateral_load", val=1e30 * np.ones(n_lines), units="N")
+        ivc.add_output("anchor_mass", val=np.zeros(n_anchors), units="kg")
+        ivc.add_output("anchor_cost", val=np.zeros(n_anchors), units="USD")
+        ivc.add_output("anchor_max_vertical_load", val=1e30 * np.ones(n_anchors), units="N")
+        ivc.add_output("anchor_max_lateral_load", val=1e30 * np.ones(n_anchors), units="N")
 
         self.add_subsystem("moorprop", MooringProperties(mooring_init_options=mooring_init_options), promotes=["*"])
         self.add_subsystem("moorjoint", MooringJoints(options=self.options["options"]), promotes=["*"])
 
 
+# Names in MoorPy of the types of lines in windIO
+LINE_MATERIALS = {"chain": "chain", "chain_stud": "chain_studlink", "nylon": "nylon", "polyester": "polyester", "wire": "wire",
+                  "wire_wire": "wire", "wire_fiber": "wire", "iwrc": "wire"}  # fmt: skip
+
+
 class MooringProperties(ExplicitComponent):
+    """Properties of the lines, from the library of MoorPy or from the user for lines of type custom.  Diameters in windIO are
+    those of cylinders with the same volume."""
+
     def initialize(self):
         self.options.declare("mooring_init_options")
 
@@ -3194,6 +3204,12 @@ class MooringProperties(ExplicitComponent):
         n_lines = mooring_init_options["n_lines"]
         n_design = 1 if mooring_init_options["symmetric"] else n_lines
         self.line_props = loadLineProps("default")
+        for lm in mooring_init_options["line_material"]:
+            if lm != "custom" and lm not in LINE_MATERIALS:
+                raise ValueError(
+                    f"There are no properties for mooring lines of type '{lm}'. Use one of {sorted(LINE_MATERIALS)}, or 'custom' "
+                    "with diameter, mass_density, stiffness, breaking_load and cost."
+                )
 
         self.add_input("unstretched_length_in", val=np.zeros(n_design), units="m")
         self.add_input("line_diameter_in", val=np.zeros(n_design), units="m")
@@ -3230,10 +3246,10 @@ class MooringProperties(ExplicitComponent):
                     outputs[var][i_line] = d2[i_line] * inputs[var + "_coeff"][i_line]
                 line_props = None
 
-            elif lm == "chain_stud":
-                line_props = getLineProps(1e3 * d[i_line] / 1.89, material="chain_studlink", lineProps=self.line_props)
             else:
-                line_props = getLineProps(1e3 * d[i_line] / 1.8, material="chain", lineProps=self.line_props)
+                material = LINE_MATERIALS[lm]
+                nominal = d[i_line] / self.line_props[material]["dvol_dnom"]
+                line_props = getLineProps(1e3 * nominal, material=material, lineProps=self.line_props)
             if line_props is not None:
                 outputs["line_mass_density"][i_line] = line_props["m"]
                 outputs["line_stiffness"][i_line] = line_props["EA"]
@@ -3311,25 +3327,10 @@ class MooringJoints(ExplicitComponent):
             node_loc[k, :] = joints_loc[idx, :]
         outputs["mooring_nodes"] = node_loc
 
-        # node_loc = np.unique(node_loc, axis=0)      # this step re-orders!  I'm not sure how there would be duplicates, unless there were duplicate mooring nodes
-        depth = np.abs(node_loc[:, 2].min())
-
-        ifair = np.where(np.array(mooring_init_options["node_type"]) == "vessel")[0]
-        ianch = np.where(np.array(mooring_init_options["node_type"]) == "fixed")[0]
-
-        z_fair = node_loc[ifair, 2].mean()
-        z_anch = node_loc[ianch, 2].mean()
-
-        node_fair = node_loc[ifair, :]
-        node_anch = node_loc[ianch, :]
-        ang_fair = np.arctan2(node_fair[:, 1], node_fair[:, 0])
-        ang_anch = np.arctan2(node_anch[:, 1], node_anch[:, 0])
-        node_fair = np.unique(node_fair[np.argsort(ang_fair), :], axis=0)
-        node_anch = np.unique(node_anch[np.argsort(ang_anch), :], axis=0)
-
-        outputs["fairlead_nodes"] = node_fair
-        outputs["anchor_nodes"] = node_anch
-        outputs["fairlead"] = -z_fair  # Positive is defined below the waterline here
+        fairleads, anchors, _ = kinds(mooring_init_options)
+        outputs["fairlead_nodes"] = node_fair = node_loc[fairleads, :]
+        outputs["anchor_nodes"] = node_anch = node_loc[anchors, :]
+        outputs["fairlead"] = -node_fair[:, 2].mean()  # Positive is defined below the waterline here
         outputs["fairlead_radius"] = np.sqrt(np.sum(node_fair[:, :2] ** 2, axis=1))
         outputs["anchor_radius"] = np.sqrt(np.sum(node_anch[:, :2] ** 2, axis=1))
 
@@ -3351,12 +3352,8 @@ class MooringJoints(ExplicitComponent):
             d_nodes[source][k, np.arange(3), i, np.arange(3)] = 1.0
         d_nodes = {k: v.reshape((n_nodes, 3, -1)) for k, v in d_nodes.items()}
 
-        ends = {}
-        for name, kind in (("fairlead", "vessel"), ("anchor", "fixed")):
-            idx = np.flatnonzero(np.array(mooring_init_options["node_type"]) == kind)
-            order = idx[np.argsort(np.arctan2(nodes[idx, 1], nodes[idx, 0]))]
-            ends[name] = order[np.unique(nodes[order], axis=0, return_index=True)[1]]
-        vessel = np.flatnonzero(np.array(mooring_init_options["node_type"]) == "vessel")
+        vessel, anchors, _ = kinds(mooring_init_options)
+        ends = {"fairlead": vessel, "anchor": anchors}
         for wrt, d in d_nodes.items():
             partials["mooring_nodes", wrt] = d.reshape((3 * n_nodes, -1))
             partials["fairlead", wrt] = np.tile(-d[vessel, 2].mean(axis=0), (mooring_init_options["n_lines"], 1))
