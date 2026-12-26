@@ -159,23 +159,21 @@ Discretization
 ~~~~~~~~~~~~~~
 
 For the finite element structural analysis of the substructure, the
-discretization of the main columns into a handful of sections is still
-too coarse to capture the appropriate physics. Long slender components,
-such as the tower and substructure columns, are broken up into a
-three-times finer discretization than the physical cans that they are
-actually made of. The sectional and nodal variables are re-sampled at
+discretization of the members into a handful of sections is still
+too coarse to capture the appropriate physics. Every member of the
+platform, whether column or pontoon, is therefore divided into several
+beam elements per section. The modeling option ``n_refine`` sets their
+number, which is 2 by default. Additional nodes lie at bulkheads and at
+the joints with other members. The parts of a member that lie inside of
+another one at a joint are represented by stiff and nearly massless
+elements. The sectional and nodal variables are re-sampled at
 this finer spacing. These additional discretization points give greater
-resolution of internal forces and natural frequencies. Substructure
-pontoons are represented as single frame elements. Frame elements are
+resolution of internal forces. Frame elements are
 described by their cross sectional properties (area, moments of inertia,
 modulus of elasticity, and mass density) and starting and ending nodes.
-For simple geometries, such as pontoons with tubular cross sections,
-these properties are straightforward calculations. For the turbine
-tower, tubular cross section properties are also used, albeit at a finer
-discretization. For substructure columns, it is assumed that the
-permanent or variable ballast and bulkheads are not load-bearing, so
-tubular cross section properties are also used to represent the column
-shell. However, the material mass density of the frame element is scaled
+It is assumed that the permanent or variable ballast and bulkheads are
+not load-bearing, so the cross section properties are those of the
+shell, for both circular and rectangular members. However, the material mass density of the frame element is scaled
 to reflect the true mass of the whole section, including ballast, to
 ensure that gravity loads are captured correctly.
 
@@ -238,14 +236,30 @@ the gravity loads, and the buoyancy acting on the submerged elements.
 Boundary Conditions
 ~~~~~~~~~~~~~~~~~~~
 
-Multiple boundary conditions are applied to the structure. The mooring
-system stiffness matrix (linearized about the neutral position) is
-applied at the mooring connection nodes. However, even with the mooring
-stiffness, the finite element analysis would otherwise still regard the
-structure as unrestrained and incapable of supporting any static loads.
-Thus, in order to successfully compute stress and buckling limits in a
-well-posed problem, an additional rigid boundary condition (in all 6
-DOF) is imposed at the bottom node of the main column.
+A floating structure is unrestrained and would be incapable of supporting
+any static loads in a finite element analysis. Thus, in order to
+successfully compute stress and buckling limits in a well-posed problem,
+the platform is fixed in all 6 DOF at the nodes closest to the
+fairleads. The forces of the mooring lines in the neutral position are
+applied there, but the stiffness of the mooring system does not enter
+the static analysis.
+
+Tower Modes
+~~~~~~~~~~~
+
+The frequencies and mode shapes of the tower are those of a tower that is
+free at both ends. The platform, with its added mass, is a rigid mass at the
+tower base, and the RNA is a rigid mass at the tower top. Very weak springs
+at the tower base, with a frequency of about 0.005 Hz, only keep the
+equations solvable. The modes in which the turbine moves as a rigid body are
+recognized by their small strain energy and left out; their periods are
+computed separately, see :ref:`hydrodynamic-label`. The kinetic
+energy of the others identifies them as fore-aft, side-side or torsional.
+Before polynomials are fitted to the mode shapes, the motion of the tower
+base is taken out, in the form that ElastoDyn of OpenFAST needs.
+
+The weight of the tower and the RNA only influences the modes if the option
+``geom`` for geometric stiffness is set.
 
 Outputs
 ~~~~~~~
@@ -256,13 +270,11 @@ properties include the total mass of the floating turbine and the mass
 of the substructure itself. The calculations also allow for easy
 computation of the center of mass of the structure (not accounting for
 variable ballast) and the center of buoyancy (centroid of the submerged
-volume). The first two natural frequencies of the structure are also
+volume). The first two natural frequencies of the tower are also
 computed to compare against the range of standard wave frequencies and
-rotor passing frequencies (1P and 3P). Next, the reaction forces and
-moments at the boundary node at the keel are taken as the total loading
-on the structure. These are used later in the static stability
-calculations to ensure that the mooring lines provide adequate restoring
-force and moment. Finally, the axial and shear forces within each frame
+rotor passing frequencies (1P and 3P). Next, the sum of the reaction forces and
+moments at the fixed nodes is taken as the total loading
+on the structure. Finally, the axial and shear forces within each frame
 element are extracted and converted to stresses using cross-sectional
 properties. These element member follow the sign convention in :numref:`fig_frameCS`,
 
@@ -322,53 +334,37 @@ chosen as the relevant hoop stress. The von Mises stress is compared
 against the yield stress, :math:`\sigma_y`, and a safety factor as a
 utilization criterion.
 
-Main column, offset column, and tower segment stresses and geometry are
-also evaluated against a shell buckling criterion published by :cite:`Eurocode` and a
-global buckling criterion published by :cite:`Germanischer`. Note that the implementation of
-the Eurocode buckling is modified slightly so as to produce continuously
-differentiable output. See :cite:`JacketSE` for a more detailed exposition.
+Shell buckling and global buckling of members with circular cross sections, including the
+tower, are evaluated with the DNVGL method for cylindrical shells. The length of
+the shell between supports is the distance between ring stiffeners, or the length of the beam element if that is
+shorter. Members with rectangular cross sections are evaluated with
+the yield criterion and the global buckling criterion of the Eurocode
+:cite:`Eurocode`. Shell buckling is not evaluated for them.
 
-For submerged columns, additional code standard utilization ratios are
-taken from the American Petroleum Institute, Bulletin 2U (specifically the procedure outlined in
-Appendix B) :cite:`api2U`. These standards also apply shell and general buckling
-criterion with a margin of safety in a manner that accounts for
-stiffeners and the common buckling modes of submerged structures. Future
-efforts will also apply Bulletin 2V, the standards for plates, to the
-legs that support taut mooring lines.
+The utilizations of the stiff elements inside of joints are set to zero, because
+they do not represent real structure.
 
 Mooring Lines
 -------------
 
-The quasi-steady mooring system analysis is handled by the external
-`Mooring Analysis Program (MAP++) <https://nwtc.nrel.gov/MAP>`_ library :cite:`MAP`, which has convenient Python
-bindings to access the simulation output, bundled into the WISDEM
-`pyMAP <http://www.github.com/WISDEM/pyMAP>`_ module. `MAP++ <https://nwtc.nrel.gov/MAP>`_ is designed to model the steady-state forces on a
-Multi-Segmented, Quasi-Static (MSQS) mooring line. Seabed contact,
-seabed friction, and multi-element mooring lines with arbitrary
-connection configurations can be analyzed. `MAP++ <https://nwtc.nrel.gov/MAP>`_ inputs include sea
-depth, geometry descriptions of the mooring line connections, and
-material properties of the lines. For chain and rope-based cables, these
-material properties are not easily derived and would be typically
-provided by a manufacturer. We borrow from the approach of the popular
-Orcina OrcaFlex software :cite:`orca` and use the following expressions,
+The quasi-steady mooring system analysis is handled by
+:doc:`MoorPy </wisdem/moorpy/index>`, which models the steady-state forces of lines
+with seabed contact. All lines have the same
+length, diameter and material, and are spread evenly around the platform.
 
-.. math::
+The properties of chains with and without studs (``chain_stud`` and ``chain``) come from
+MoorPy as functions of the diameter: minimum breaking load,
+mass per length, axial stiffness and cost. Other lines should use the type
+``custom``, with coefficients that are multiplied by the square of the diameter,
+because the forces of other named materials are currently computed with the
+properties of a chain.
 
-   \begin{aligned}
-   MBL &= 2.74\times 10^7  d^2 \left(44 - 80d\right) \,[N] \\
-   mass &= 19.9\times 10^3 d^2 \,[kg/m]\\
-   A &= 2\left(\pi d^2 / 4 \right)\,[m^2]\\
-   EA &= 8.54\times 10^{10} d^2\,[N]\\
-   cost &= 3.415\times 10^4 d^2 \,[USD]\end{aligned}
+Anchors are sized with the relations of MoorPy for the type of
+anchor, from the largest vertical and lateral loads on an anchor when the platform is at the survival angle of
+heel. The type ``custom`` takes the cost and mass of an anchor from the
+user. The constraints on the anchors compare the same loads with the maximum loads that the user allows.
 
-where :math:`MBL` is minimum breaking load, :math:`d` is the diameter of
-a single half-chain link, :math:`A` is the chain cross-sectional area,
-:math:`E` is the Young’s modulus, :math:`EA` is the axial stiffness.
-When conducting optimization, the expression for :math:`MBL` is poorly
-posed due to its limited range of diameter applicability, so a linear
-fit is used instead,
-
-.. math:: MBL = 1000 \max\left(1.0, -5445.3 + 176972.7 d\right)
+The model is evaluated with real numbers only, so that its derivatives come from finite differences, see :ref:`derivatives`.
 
 
 .. _static-label:
@@ -401,30 +397,29 @@ Surge/Sway Stability
 ~~~~~~~~~~~~~~~~~~~~
 
 Surge and sway stability is not actively tracked over the coarse of a
-load case. Instead the total surge force on the structure is calculated
-at the initial conditions and compared to the restoring force of the
+load case. Instead the surge force of the turbine at the transition piece,
+the largest of all load cases, is compared to the restoring force of the
 mooring system at the maximum allowable surge offset, which is specified
 by the user.
 
 The surge direction is assumed to be aligned with the wind vector, which
 is aligned with the :math:`x`-axis. Since the rotor yaw is assumed to be
-:math:`0^{\circ}`, the surge forces on the turbine include the rotor
-thrust and the wind and wave drag on the tower and substructure. The
-final surge force over the whole structure is taken from the
-:math:`x`-direction reaction force of the reaction node in gradframe.
+:math:`0^{\circ}`, the surge force includes the rotor
+thrust and the wind drag on the tower. The wind and wave loads on the
+substructure are not included.
 
 The restoring force is calculated as the smallest possible restoring
 force after a displacement in any angular direction in the mooring
 model. Since the alignment of the mooring lines relative to the incoming
 wind direction is arbitrary, a maximum offset is simulated at
-:math:`2^{\circ}` increments around the unit circle. Also recorded in
+:math:`5^{\circ}` increments around the unit circle. Also recorded in
 this survey is the maximum mooring line tension in any line, in any
 direction, for comparison against the minimum breaking load value,
 
 .. math::
 
    F_{x,restore} = \min_{i\in a} F_{x,i}\quad {\mathbb{T}}_{moor} = \max_{l\in L,i\in a} {\mathbb{T}}_{l,i}\,;
-   \qquad L=\left\{1,2\ldots nlines\right\}, \, a= \left\{0^{\circ}, 2^{\circ}\ldots 360^{\circ}\right\}
+   \qquad L=\left\{1,2\ldots nlines\right\}, \, a= \left\{0^{\circ}, 5^{\circ}\ldots 355^{\circ}\right\}
 
 where :math:`F_x` is the surge force and :math:`{\mathbb{T}}` is the
 tension. If restoring force at this maximum offset is greater than the
@@ -436,22 +431,14 @@ Pitch Stability
 ~~~~~~~~~~~~~~~
 
 The approach to pitch stability determination is similar to that of
-surge stability. The total pitching moment on the floating turbine is
-calculated and compared to the restoring moment at the maximum allowable
-angle of heel. If the restoring moment at this max heel angle is greater
-than the pitching moment applied, the system is said to be statically
-stable in pitch.
-
-Similar to the surge force calculation, the total pitching moment is
-determined from the reaction moment at the boundary condition in the
-gradframe analysis. The pitching moment has contributions from the wind
-and wave loads on the structure, the rotor forces and torques, the
-buoyancy forces on the submerged substructure, and the off-center weight
-of components (e.g. the RNA).
+surge stability. The largest pitching moment of the turbine about the center of mass,
+from the forces and moments at the transition piece, is
+compared to the restoring moment of the mooring lines at the largest angle of heel in
+operation.
 
 The restoring pitching moment has two primary contributions. The first
 is from the mooring lines. Similar to the surge force calculation, here
-the floating turbine is deflected in pitch by the maximum allowable heel
+the floating turbine is deflected in pitch by this heel
 angle and the mooring forces are recorded. The restoring moment
 contribution from the mooring system is computed as,
 
@@ -459,9 +446,7 @@ contribution from the mooring system is computed as,
 
 where :math:`r_{cm-l}` is the vector from the center of mass to the
 mooring connection, and :math:`F_l` is the force applied by the
-:math:`l`-.5exmooring line. As above, :math:`F_l` is taken as the
-minimum set over the possible orientations of the mooring lines relative
-to the direction.
+:math:`l`-th mooring line. Only heel about the :math:`y`-axis is considered.
 
 
 .. _fig_metaA:
@@ -512,8 +497,8 @@ parallel axis theorem for all of the columns at the waterplane,
 .. math:: I_w = \sum_i \left( I_{w,i} + S_ir_i^2 \right)
 
 where :math:`S_i` is the waterplane cross sectional area of the
-:math:`i`-.5excolumn and :math:`r_i` is the distance from the waterplane
-centroid to the :math:`i`-.5excolumn centroid.
+:math:`i`-th column and :math:`r_i` is the distance from the waterplane
+centroid to the :math:`i`-th column centroid.
 
 The restoring moment is then the buoyancy force acting through the
 restoring arm, :math:`GZ`,
@@ -534,6 +519,12 @@ The total restoring pitching moment is then the sum of two
 contributions,
 
 .. math:: M_{y,restore} = M_{y,moor} + M_{meta}
+
+The two are separate constraints in *FloatingSE*: the moment of the mooring
+lines alone is compared with the moment of the turbine, which is
+conservative, and the metacentric heights in roll and pitch have to be positive.
+
+.. _hydrodynamic-label:
 
 Hydrodynamic Stability
 ----------------------
@@ -579,16 +570,15 @@ Where the coordinate system notation is consistent with that of Figure
 [fig:diagram].
 
 The added mass matrix diagonal entries are evaluated via standard strip
-theory for the tapered vertical columns. The added mass for the system
-is a summation over the columns, using the parallel axis theorem for the
-rotational degrees of freedom. Pontoon contributions to system added
-mass are currently ignored. The column quantities are calculated as,
+theory. The added mass for the system
+is a summation over the members, using the parallel axis theorem for the
+rotational degrees of freedom. The quantities of circular members are calculated as,
 
 .. math::
 
    A_{11} = A_{22} = \rho V;\quad A_{33} =
      \left(\frac{1}{2}\right)\frac{8}{3} \rho \max \left[ R^3(z)\right] ; \quad A_{44} =
-     A_{55} = \pi\rho\int\left(z-z_{cb}\right)R^2(z)dz;\quad A_{66} = 0.0;
+     A_{55} = \pi\rho\int\left(z-z_{cb}\right)^2R^2(z)dz;\quad A_{66} = 0.0;
 
 where :math:`\rho` is the water density, :math:`R(z)` is the column
 radius along its axis, and :math:`V` is the submerged volume. The extra
@@ -599,15 +589,16 @@ of the column.
 
 The stiffness matrix is comprised of contributions from the mooring and
 hydrostatic stiffness. The mooring linearized stiffness matrix is output
-directly from `MAP++ <https://nwtc.nrel.gov/MAP>`_ and needs no additional processing within
+directly from MoorPy and needs no additional processing within
 *FloatingSE*. The hydrostatic stiffness, for a vertical column, is
-derived from the same principals described above regarding the
-metacentric height,
+derived from the same principles described above regarding the
+metacentric height. In roll and pitch, the weight of the system with its center of
+mass at :math:`z_{cg}` is also included,
 
 .. math::
 
-   K_{ii} = K_{ii}^{moor} + K_{ii}^{hydro};\quad K_{33}^{hydro} = \rho g
-     S_{sys};\quad K_{44}^{hydro} =  K_{55}^{hydro} = \rho g V h_{meta}
+   K_{ii} = K_{ii}^{moor} + K_{ii}^{hydro} + K_{ii}^{weight};\quad K_{33}^{hydro} = \rho g
+     S_{sys};\quad K_{44}^{hydro} =  K_{55}^{hydro} = \rho g V h_{meta};\quad K_{44}^{weight} = K_{55}^{weight} = \left| m_{sys}\, g\, z_{cg} \right|
 
 where :math:`S_{sys}` is the waterplane area of the system.
 

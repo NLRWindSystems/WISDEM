@@ -96,7 +96,7 @@ article.
 Stiffeners
 ~~~~~~~~~~
 
-The ring stiffener geometry is depicted in :numref:`fig_stiffenerCut`, and :numref:`fig_stiffenerZoom`.
+The ring stiffener geometry is depicted in :numref:`fig_stiffenerCut`, and :numref:`fig_stiffenerZoom`. The number of ring stiffeners follows from their spacing. It is not rounded to a whole number, and their mass is spread evenly along the member outside of joints, so that the mass changes smoothly in optimizations.
 
 .. _fig_stiffenerCut:
 .. figure::  /images/floatingse/stiffenerCut.*

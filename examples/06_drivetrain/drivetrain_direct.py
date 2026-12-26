@@ -75,7 +75,7 @@ if opt_flag:
 
 
 # Set up the OpenMDAO problem
-prob.setup()
+prob.setup(mode="fwd")
 # ---
 
 # Set input values
@@ -158,7 +158,6 @@ prob["material_names"] = ["steel", "steel_drive", "cast_iron", "glass_uni"]
 
 # Run the analysis or optimization
 if opt_flag:
-    prob.model.approx_totals()
     prob.run_driver()
 else:
     prob.run_model()

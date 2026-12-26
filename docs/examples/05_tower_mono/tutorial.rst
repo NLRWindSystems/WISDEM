@@ -99,6 +99,7 @@ Some constraints are based on the tower geometry and others are based on the str
     :end-before: # ---
 
 We then call :code:`setup()` on the OpenMDAO problem, which finalizes the components and groups for the tower analysis or optimization.
+The gradients for the optimization come from the derivatives of the components, see :ref:`derivatives`, and the mode ``fwd`` is the faster way to combine them if there are fewer design variables than constraints.
 Once :code:`setup()` has been called, we can access the problem values or modify them for a given analysis.
 
 .. literalinclude:: ../../../examples/05_tower_monopile/tower_direct.py
@@ -107,7 +108,7 @@ Once :code:`setup()` has been called, we can access the problem values or modify
     :end-before: # ---
 
 Now that we've set up the tower problem, we set values for tower, soil, and RNA assembly properties.
-For the soil, shear and modulus properties for the soil can be defined, but in this example we assume that all directions are rigid (3 translation and 3 rotation).
+For the soil, shear and modulus properties for the soil can be defined, but in this example the tower base is fixed in all directions (3 translation and 3 rotation).
 As mentioned above, all forces, moments, and inertia properties are taken about the tower top centerline, in the yaw-aligned coordinate system.
 
 .. literalinclude:: ../../../examples/05_tower_monopile/tower_direct.py
@@ -149,17 +150,19 @@ We can now run the model and display some of the outputs.
 Results
 *******
 
-Whether invoking from the yaml files or running via python directly, the optimization result is the same.  It should look something like this:
+The python script ``tower_direct.py`` runs the optimization until it converges.  The result should look something like this:
 
 .. code:: console
 
     Optimization terminated successfully    (Exit mode 0)
-                Current function value: [0.24021234]
-                Iterations: 11
-                Function evaluations: 12
-                Gradient evaluations: 11
+                Current function value: 0.21762754241950638
+                Iterations: 16
+                Function evaluations: 20
+                Gradient evaluations: 16
     Optimization Complete
     -----------------------------------
+
+The file ``analysis_options.yaml`` limits the optimization to one iteration with :code:`max_iter`, to keep the example short.  Increase this number to run it until it converges, with a tower mass of about 231 metric tons.
 
 The python scripts, whether passing the yaml files or calling TowerSE directly, also print information to the screen and make a quick plot of the constraints along the tower,
 
@@ -172,44 +175,48 @@ This generates the terminal screen output of,
 
 .. code:: console
 
-    zs = [ 0. 15. 30. 45. 60. 75. 90.]
-    ds = [7.96388868 6.87580097 5.78771327 4.69962557 4.42308371 4.14654186
+    zs = [ 0.  14.6 29.2 43.8 58.4 73.  87.6]
+    ds = [6.93461293 5.97181122 5.00900952 4.04620781 3.98747188 3.92873594
      3.87      ]
-    ts = [0.02013107 0.02013107 0.02013107 0.01793568 0.01793568 0.01793568]
-    mass (kg) = [240212.34456004]
-    cg (m) = [37.93106541]
-    d:t constraint = [314.5266543  238.89879914]
-    taper ratio constraint = [0.59011693 0.82346986]
+    ts = [0.01954824 0.01954824 0.01954824 0.01698739 0.01698739 0.01698739]
+    mass (kg) = [217627.54241951]
+    cg (m) = [37.51495327]
+    d:t constraint = [280.86466918 233.00242808]
+    taper ratio constraint = [0.58347998 0.95645112]
 
     wind:  [11.73732]
-    freq (Hz) = [0.2853175  0.30495281 1.1010711  1.39479868 2.07478329 4.33892568]
-    Fore-aft mode shapes = [[  1.1546986   -2.42796755   5.84302789  -4.96078724   1.39102831]
-     [-22.13651124  -0.8234945  -26.50387043  97.18894013 -46.72506397]
-     [  3.11541112 -39.78452985  93.18953008 -71.6279523   16.10754095]]
-    Side-side mode shapes = [[  1.11000804  -2.37064728   5.66892857  -4.71973984   1.3114505 ]
-     [  7.52307725  -8.97016119  27.37999066 -38.29492352  13.3620168 ]
-     [  1.70121561 -35.45954107  80.57590888 -55.60717732   9.78959389]]
-    top_deflection1 (m) = [0.97689316]
-    Tower base forces1 (N) = [ 1.30095663e+06 -1.51339918e-09 -7.91629763e+06]
-    Tower base moments1 (Nm) = [ 4.41475791e+06  1.17246595e+08 -3.46781682e+05]
-    stress1 = [0.65753555 0.72045705 0.7845276  0.77742207 0.45864489 0.30017858]
-    GL buckling = [0.66188317 0.73147334 0.82483738 0.8835392  0.64351218 0.54382796]
-    Shell buckling = [0.99999989 0.9999999  0.99999997 0.99999998 0.41360128 0.21722867]
-
-    wind:  [70.]
-    freq (Hz) = [0.2853767  0.30501523 1.10109606 1.39479974 2.07484605 4.33899489]
-    Fore-aft mode shapes = [[  1.1547354   -2.42783958   5.84278876  -4.96078471   1.39110013]
-     [-22.13257499  -0.82895388 -26.48359914  97.15514766 -46.71001964]
-     [  3.11513974 -39.78378163  93.18861708 -71.62733409  16.10735889]]
-    Side-side mode shapes = [[  1.11003145  -2.37051178   5.66866315  -4.71969548   1.31151264]
-     [  7.5229338   -8.96852486  27.37550871 -38.28969538  13.35977773]
-     [  1.70100363 -35.45896917  80.57556268 -55.60741575   9.78981861]]
-    top_deflection2 (m) = [0.88335072]
-    Tower base forces2 (N) = [ 1.67397530e+06 -4.65661287e-10 -7.88527891e+06]
-    Tower base moments2 (Nm) = [-1.87422266e+06  1.19912567e+08  1.47301970e+05]
-    stress2 = [0.64216922 0.66921096 0.69062355 0.64457187 0.35261396 0.27325483]
-    GL buckling = [0.6482481  0.68801235 0.74578503 0.77196602 0.55533402 0.52692342]
-    Shell buckling = [0.98272504 0.90444378 0.81799653 0.74124285 0.2767209  0.17886837]
+    freq (Hz) = [0.2454396  0.26186681 1.02322683 1.22659582 1.90282576 3.99295161]
+    Fore-aft mode shapes = [[   0.84944633   -1.23439471    4.06822148   -3.71279009    1.02951698]
+     [ 146.70527496 -174.70564064  440.46372455 -751.6392484   340.17588954]
+     [ -65.82065937  -42.51512221  360.87423281 -292.7376889    41.19923767]]
+    Side-side mode shapes = [[   0.80217968   -1.16027644    3.84908964   -3.40092125    0.90992837]
+     [   8.68191434  -12.72293044   36.94117952  -52.45167153   20.55150811]
+     [ -57.98769505  -12.4635083   197.22642339 -107.67844454  -18.09677551]]
+    top_deflection (m) = [1.3746864 1.2175136]
+    Tower base forces (N) = [[ 1.29833534e+06  1.54437638e+06]
+     [ 2.47950993e-10  6.27267127e-11]
+     [-5.04825234e+06 -5.01723362e+06]]
+    Tower base moments (Nm) = [[ 4.27915125e+06 -1.81664883e+06]
+     [ 1.15692059e+08  1.13232318e+08]
+     [-2.81366507e+05  1.22880794e+05]]
+    stress1 = [[0.64114248 0.60524211]
+     [0.7083481  0.64069593]
+     [0.78116072 0.67426325]
+     [0.7654332  0.62661816]
+     [0.41112368 0.31469652]
+     [0.1628394  0.1259699 ]]
+    GL buckling = [[0.66920687 0.6383713 ]
+     [0.7471936  0.68952138]
+     [0.85310139 0.76250756]
+     [0.90111189 0.78358554]
+     [0.59629246 0.51515585]
+     [0.37202416 0.34560698]]
+    Shell buckling = [[1.         0.91374217]
+     [0.99351091 0.84232279]
+     [1.         0.77681312]
+     [1.         0.71081724]
+     [0.35319786 0.22609757]
+     [0.08999853 0.05916467]]
 
 The stress, buckling, and damage loads are shown in :numref:`Figure %s <utilization-fig>`.
 Each is a utilization and so should be <1 for a feasible result.
@@ -243,12 +250,11 @@ To run just the monopile, there is an additional :code:`monopile` section that m
     :start-after: values: [0.027, 0.0222
     :end-before: materials:
 
-The :code:`environment` section must also be updated with the offshore properties,
+The :code:`environment` section of ``modeling_options_monopile.yaml`` must also be updated with the offshore properties,
 
-.. literalinclude:: ../../../examples/05_tower_monopile/nrel5mw_monopile.yaml
+.. literalinclude:: ../../../examples/05_tower_monopile/modeling_options_monopile.yaml
     :language: yaml
-    :start-after: air_speed_sound
-    :end-before: costs:
+    :start-at: Environment:
 
 The ``modeling_options_monopile.yaml`` file already contains a section for the monopile, with entries identical to the tower section.  The input :code:`loading` scenarios are also the same. The ``analysis_options.yaml`` file, however, is different and activates the design variables and constraints associated with the monopile.  Note also that the objective function now says :code:`structural_mass`, to capture the combined mass of both the tower and monopile,
 
@@ -326,19 +332,14 @@ The offshore environment parameters, such as significant wave heights and water 
     :start-after: # cost rates
     :end-before: # ---
 
-The load cases are exactly the same as in the tower-only design case,
+The two load cases are the same as in the tower-only design case.  Here the loads of both cases are set at once, with one column for each of them,
 
 .. literalinclude:: ../../../examples/05_tower_monopile/monopile_direct.py
     :language: python
-    :start-after: # --- loading case 1
+    :start-after: # --- two loading cases
     :end-before: # ---
 
-.. literalinclude:: ../../../examples/05_tower_monopile/monopile_direct.py
-    :language: python
-    :start-after: # --- loading case 2
-    :end-before: # ---
-
-We can now run the model and display some of the outputs, such as in :numref:`Figure %s <utilization-mono-fig>`.
+We can now run the model and display some of the outputs, such as in :numref:`Figure %s <utilization-mono-fig>`.  The optimization converges after 8 iterations to a monopile mass of 532 metric tons.
 
 .. literalinclude:: ../../../examples/05_tower_monopile/monopile_direct.py
     :language: python

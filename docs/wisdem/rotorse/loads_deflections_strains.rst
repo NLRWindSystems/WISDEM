@@ -13,7 +13,11 @@ The blade loads computed with such setup are used to compute blade deflections, 
 
 Deflections
 ===========
-The loads computed with CCBlade are applied to the beam model of gradframe, which returns the overall blade deflections. From those, the tip deflections are exctracted.
+The loads computed with CCBlade are applied to the beam model of gradframe, which returns the overall blade deflections. From those, the tip deflections are extracted.
+
+The blade is a cantilever of beam elements along its curved reference axis, fixed at the root. The deflections are those in which the deflected blade is in equilibrium with the loads, so that the stiffening from centrifugal forces is included. PreComp does not give shear stiffnesses, and shear deformation is neglected.
+
+Natural frequencies are those of small motions about the loaded blade. Their kinetic energy identifies the modes as flapwise, edgewise or torsional, and polynomials are fitted to the bending modes in the form that ElastoDyn of OpenFAST needs.
 
 
 Strains

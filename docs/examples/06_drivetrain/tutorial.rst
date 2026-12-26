@@ -108,7 +108,7 @@ Finally, the material properties that are used in the design are set.  Here we a
     :start-after: # Material
     :end-before: # ---
 
-The simulation can now be run.  If doing an optimization, we select finite differencing around the total derivatives instead of the partial derivatives.
+The simulation can now be run.  If doing an optimization, the gradients come from the derivatives of the components, see :ref:`derivatives`.
 
 .. literalinclude:: ../../../examples/06_drivetrain/drivetrain_direct.py
     :language: python
@@ -122,7 +122,10 @@ All of the inputs and outputs are displayed on the screen, followed by a curated
     :start-after: # Display
     :end-before: # ---
 
-The screen output should look something like the following,
+The screen output should have the form below.
+
+.. note::
+    The numbers are from an earlier version of WISDEM.  With the current models the optimizer stops without an optimum that satisfies all constraints, and the masses are larger.
 
 .. code-block:: console
 
@@ -278,7 +281,10 @@ All of the inputs and outputs are displayed on the screen, followed by a curated
     :start-after: # Display
     :end-before: # ---
 
-The screen output should look something like the following,
+The screen output should have the form below.
+
+.. note::
+    The numbers are from an earlier version of WISDEM.  With the current models the optimizer stops at the iteration limit set in the script, and the masses are larger.
 
 .. code-block:: console
 

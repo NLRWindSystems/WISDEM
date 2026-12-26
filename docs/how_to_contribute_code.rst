@@ -29,6 +29,9 @@ Each discipline sub-directory contains tests in the `test` folder.
 For example, `wisdem/test/test_ccblade` hosts the tests for CCBlade within WISDEM.
 Look at `test_ccblade.py` within that folder for a simple unit test that you can mimic when you add new components.
 
+New components also need derivatives and a test of them, because one component without them makes the gradients of the whole model wrong.
+See :ref:`derivatives` for how to write and check them.
+
 Pull requests
 -------------
 Once you have added or modified code, submit a pull request via the GitHub interface.

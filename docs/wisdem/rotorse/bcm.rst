@@ -10,4 +10,4 @@ The blade cost model is described in detail in the NREL technical report `https:
 
 Users should be made aware that the absolute values of the costs estimated by the cost models implemented in WISDEM certainly suffer a wide band of uncertainty, but the hope is that the models are able to capture the relative trends sufficiently well.
 
-The blade cost model is implemented in the file wisdem/rotorse/rotor_cost.py and it is called in the file wisdem/rotorse/rotor_elasticity.py
+The blade cost model is implemented in the file ``wisdem/rotorse/blade_cost.py`` and its component ``BladeCost`` is part of the group in ``wisdem/rotorse/rotor.py``.

@@ -15,9 +15,9 @@ Precomp should be handled as a preliminary/conceptual design tool. Users interes
 Code
 ====
 
-The underlying code PreComp is written in Fortran and is linked to this class with f2py. The source code is available in the file wisdem/rotorse/PreCompPy.f90
+PreComp was originally written in Fortran. WISDEM uses a version in Python with the same equations, which needs no Fortran compiler. The section properties are computed in the file ``wisdem/precomp/properties.py`` and their derivatives in ``wisdem/precomp/section_derivatives.py``, while ``wisdem/precomp/precomp.py`` describes the sections of a blade. The original source code is kept for reference in ``wisdem/precomp/src/PreCompPy.f90``.
 
-A Python wrapper to the code is implemented in the file wisdem/rotorse/rotor_elasticity.py. The wrapper itself is wrapped within an OpenMDAO explicit component in the same file.
+The OpenMDAO component ``RunPreComp`` in the file ``wisdem/rotorse/rotor_elasticity.py`` runs PreComp for all sections of the blade.
 
 
 Bibliography

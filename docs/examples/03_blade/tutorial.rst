@@ -98,7 +98,7 @@ Another good command is
 
     $ python load_log.py
 
-Some screen output is generated, as well as plots (contained in the `outputs` folder), such as in :numref:`_fig_opt1_chord`.
+Some screen output is generated, as well as plots (contained in the `outputs` folder), such as in :numref:`fig_opt1_chord`.
 
 .. _fig_opt1_chord:
 .. figure:: /images/blade/chord.png
@@ -179,7 +179,7 @@ and then do,
 
     $ python blade_driver.py
 
-(parallel calculation is also available if desired).
+(parallel calculation is also available with ``derivatives: finite_difference``).
 
 Once the optimization terminates, the same ``compare_designs`` script can be used again to plot the differences:
 
@@ -237,7 +237,7 @@ One more change for this final example is tighter optimization convergence toler
 .. literalinclude:: /../examples/03_blade/analysis_options_aerostruct.yaml
     :language: yaml
     :start-after: driver:
-    :end-before: form:
+    :end-before: step_size:
 
 To run the optimization, just be sure to pass in this new analysis options
 

@@ -88,7 +88,7 @@ if opt_flag:
 
 
 # Set up the OpenMDAO problem
-prob.setup()
+prob.setup(mode="fwd")
 # ---
 
 # Set geometry and turbine values
@@ -163,7 +163,6 @@ prob["tower.rna_F"] = np.c_[[Fx1, Fy1, Fz1], [Fx2, Fy2, Fz2]]
 prob["tower.rna_M"] = np.c_[[Mxx1, Myy1, Mzz1], [Mxx2, Myy2, Mzz2]]
 
 # run the analysis or optimization
-prob.model.approx_totals()
 if opt_flag:
     prob.run_driver()
 else:

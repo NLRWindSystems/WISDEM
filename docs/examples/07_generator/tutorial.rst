@@ -42,7 +42,7 @@ Now, the long list of electromechanical and structural inputs are set prior to e
     :start-after: # Input
     :end-before: # --
 
-The script can now be executed.  If running an optimization, we activate finite differencing for the total derivatives instead of the partials,
+The script can now be executed.  If running an optimization, this script uses finite differencing of the whole model with :code:`approx_totals()` instead of the derivatives of the components, see :ref:`derivatives`,
 
 .. literalinclude:: /../examples/07_generator/pmsg_outer.py
     :language: python

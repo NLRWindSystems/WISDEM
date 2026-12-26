@@ -46,9 +46,10 @@ The installation instructions below use the environment name, "wisdem-env," but 
 * To setup an environment based on a different Github branch of WISDEM, simply substitute the branch name for ``master`` in the setup line.
 
 .. important::
-    For Windows users, we recommend installing ``git`` and the ``m2w64`` packages in separate environments as some of the
-    libraries appear to conflict such that WISDEM cannot be successfully built from source.  The ``git`` package is best
-    installed in the ``base`` environment.
+    WISDEM has parts in C++, which are compiled during the installation.  The environment files below include the package
+    ``cxx-compiler``, so that no other compiler is needed on Linux and Mac.  On Windows please install the "Desktop
+    development with C++" part of the `Visual Studio Build Tools <https://visualstudio.microsoft.com/visual-cpp-build-tools/>`_
+    first.  Compilers from the ``m2w64`` packages and Fortran compilers are no longer needed.
 
 Direct use
 ^^^^^^^^^^
@@ -59,7 +60,7 @@ desired, please use the following instructions.
 Setup and activate the Anaconda environment from a prompt (Anaconda3 Power Shell on Windows or Terminal.app on Mac)
 
 .. important::
-    In the ``environment.yaml`` please uncomment out the OS-dependent dependencies at the top
+    In the ``environment.yml`` please comment out ``petsc4py`` and ``mpi4py`` on Windows, where they are not available
 
 1. Install ``git`` if you don't already have it:
 
@@ -101,13 +102,12 @@ Setup and activate the Anaconda environment from a prompt (Anaconda3 Power Shell
 Development
 ^^^^^^^^^^^
 
-In order to directly use the examples in the repository and peek at the code when necessary, we recommend all users install WISDEM in *developer / editable* mode using the instructions here.  If you really just want to use WISDEM as a library and lean on the documentation, you can always do ``conda install wisdem`` and be done.  Note the differences between Windows and Mac/Linux build systems.
+In order to directly use the examples in the repository and peek at the code when necessary, we recommend all users install WISDEM in *developer / editable* mode using the instructions here.  If you really just want to use WISDEM as a library and lean on the documentation, you can always do ``conda install wisdem`` and be done.
 
 .. important::
-    In the ``environment_dev.yaml`` please uncomment out the OS-dependent dependencies at the top
+    In the ``environment_dev.yml`` please uncomment ``petsc4py`` and ``mpi4py`` on Linux and Mac if you want to run optimizations in parallel with MPI
 
-    The compiled parts of WISDEM only need a C++17 compiler: gcc or clang on Linux and Mac, and on Windows the
-    "Desktop development with C++" part of the Visual Studio Build Tools.  Fortran is no longer needed.
+    Without the environment files, any C++17 compiler can build WISDEM.
 
 Please follow steps 1-3 in the Direct Use section above, replacing steps 4 & 5 (and the additional 6) with the following
 to ensure the development dependencies for building, testing, and documentation are also installed:
@@ -135,6 +135,7 @@ to ensure the development dependencies for building, testing, and documentation 
 
     .. code-block:: bash
 
+        pip install pre-commit
         pre-commit install
 
 
@@ -153,5 +154,5 @@ Users can add either the ``--unit`` or ``--integration`` flags if they would lik
 the examples or just run the examples. Otherwise, all tests will be run.
 
 .. note::
-    Legacy users can continue to run ``python test/test_all.py`` to run the scipts, though it is recommend to adopt the
+    Legacy users can continue to run ``python test/test_all.py`` to run the scripts, though it is recommended to adopt the
     simpler ``pytest`` call. In a future version, ``test_all.py`` will be removed.

@@ -102,7 +102,7 @@ if opt_flag:
     # ---
 
 # Set up the OpenMDAO problem
-prob.setup()
+prob.setup(mode="fwd")
 # ---
 
 # Set geometry and turbine values
@@ -156,9 +156,7 @@ if modeling_options["WISDEM"]["FixedBottomSE"]["wind"] == "PowerWind":
 # ---
 
 
-# two load cases.  TODO: use a case iterator
-
-# --- loading case 1: max Thrust ---
+# --- two loading cases: max Thrust, and max Wind Speed ---
 prob["env1.Uref"] = 11.73732
 prob["env2.Uref"] = 70.0
 prob["turbine_F"] = np.c_[[1.28474420e06, 0.0, -1.05294614e07], [9.30198601e05, 0.0, -1.13508479e07]]
@@ -168,7 +166,6 @@ prob["turbine_M"] = np.c_[
 # ---------------
 
 # run the analysis or optimization
-prob.model.approx_totals(form='forward',step=1e-5)
 if opt_flag:
     prob.run_driver()
 else:

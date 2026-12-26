@@ -19,12 +19,14 @@ Gradient-based optimizations use the derivatives of all components, which OpenMD
 
 The options ``step_size``, ``form`` and ``step_calc`` have no effect on ``partials``.
 
+Scripts that build an OpenMDAO problem from WISDEM's groups get the derivatives of the components without further options.  They should not call ``prob.model.approx_totals()``, which replaces them with finite differences of the whole model.  Most models have fewer design variables than constraints, for which the forward mode is faster: ``prob.setup(mode="fwd")``.  WISDEM itself uses it.
+
 The step size study (``step_size_study``) also stores the exact derivatives, under the key ``partials``, to compare the finite differences with.
 
 Writing components
 ------------------
 
-Components derive from ``wisdem.commonse.component.ExplicitComponent``, which computes derivatives with the complex step method from ``compute`` itself:
+Components derive from ``wisdem.commonse.component.ExplicitComponent``.  Each has a method ``setup_partials`` that declares which outputs depend on which inputs, and how the derivatives are found.  The simplest way is the complex step method, which evaluates ``compute`` itself with complex numbers and is as exact as formulas:
 
 .. code-block:: python
 
@@ -41,11 +43,55 @@ Components derive from ``wisdem.commonse.component.ExplicitComponent``, which co
         def compute(self, inputs, outputs):
             outputs["A"] = np.pi * inputs["t"] * (inputs["d"] - inputs["t"])
 
-Nothing else has to be declared.  ``compute`` must work with complex numbers:
+        def setup_partials(self):
+            self.declare_partials("A", ["d", "t"], method="cs")
+
+A component without ``setup_partials`` stops with an error, because OpenMDAO would take its derivatives as zero.  Declare only the dependencies that exist, with ``rows`` and ``cols`` if an output only depends on some entries of an input.  For the complex step method ``compute`` must work with complex numbers:
 
 - Use ``wisdem.commonse.cnumpy`` in place of NumPy.  It has versions of ``abs``, ``sqrt``, ``interp``, ``arctan2``, ``linalg.norm`` and others that keep derivatives.
 - Do not use ``abs``, ``float``, ``min`` and ``max`` of Python, or the module ``math``.  ``np.scalar(x)`` replaces ``float(x)``.
 - Use ``brentq`` and ``newton`` from ``wisdem.commonse.solvers`` for roots of equations.
 - Do not change arrays of ``inputs``; work on copies.
 
-Components that call other codes set ``derivative_method = "fd"`` and get finite differences.  Components with handwritten derivatives derive from ``openmdao.api.ExplicitComponent``.
+Analytic derivatives
+^^^^^^^^^^^^^^^^^^^^
+
+The complex step method evaluates ``compute`` once for every entry of the inputs.  Components that are slow or have large inputs have a method ``compute_partials`` instead, and ``setup_partials`` declares their dependencies without a ``method``:
+
+.. code-block:: python
+
+        def setup_partials(self):
+            self.declare_partials("A", ["d", "t"])
+
+        def compute_partials(self, inputs, partials):
+            partials["A", "d"] = np.pi * inputs["t"]
+            partials["A", "t"] = np.pi * (inputs["d"] - 2 * inputs["t"])
+
+``self.directional_derivative(inputs, {"d": change})`` returns the derivatives of all outputs along a change of some of the inputs, from one evaluation of ``compute`` with complex numbers.  It is useful within ``compute_partials`` for inputs that act on separate outputs, such as those at the stations of a blade.
+
+Other base classes
+^^^^^^^^^^^^^^^^^^
+
+- ``wisdem.commonse.component.MatrixFreeComponent`` gives products of the derivatives with a change of the inputs, and never builds the whole matrix.  It is for components with very large inputs, such as the airfoil tables of all blade stations, and for slow models of which only a few inputs change in an optimization.  ``setup_partials`` declares the dependencies without a ``method``; ``compute_partials`` is not needed.
+- ``wisdem.commonse.frame.FrameComponent`` is a ``MatrixFreeComponent`` for one frame of gradframe, whose equations are factored once per design and then serve all design variables.
+- ``wisdem.ccblade.derivatives.SparseJacobianComponent`` is for analyses of the rotor with CCBlade, whose derivatives are sparse.
+
+Models that only work with real numbers, such as those that call other codes, need finite differences.  An ``ExplicitComponent`` declares them with ``method="fd"``.  A ``MatrixFreeComponent`` sets ``derivative_method = "fd"``, and can choose the relative step ``fd_step``, other steps for single inputs in the dictionary ``fd_steps``, and ``fd_form``, which is ``"central"`` or ``"forward"``.
+
+Checking derivatives
+^^^^^^^^^^^^^^^^^^^^
+
+Every component needs a test that compares its derivatives with those of ``compute``.  This also finds dependencies that were not declared:
+
+.. code-block:: python
+
+    import openmdao.api as om
+
+    prob = om.Problem()
+    prob.model.add_subsystem("tube", Tube(), promotes=["*"])
+    prob.setup(force_alloc_complex=True)
+    prob.set_val("d", 6.0)
+    prob.run_model()
+    prob.check_partials(method="cs", compact_print=True)
+
+Use ``method="fd"`` for components that only work with real numbers.

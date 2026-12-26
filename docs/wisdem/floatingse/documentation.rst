@@ -4,52 +4,64 @@ Documentation
 
 The class structure for all the modules is listed below.
 
-*FloatingSE* High-Level Group
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+*FloatingSE* High-Level Groups
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. module:: wisdem.floatingse.floating
 .. class:: FloatingSE
+.. class:: FloatingSEProp
+.. class:: FloatingSEPerf
 
 
-*FloatingSE* Vertical, Submerged Column of Frustums
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Platform Members
+~~~~~~~~~~~~~~~~
 
-.. module:: wisdem.floatingse.column
-.. class:: DiscretizationYAML
-.. class:: ColumnGeometry
-.. class:: BulkheadMass
-.. class:: BuoyancyTankProperties
-.. class:: StiffenerMass
-.. class:: ColumnProperties
-.. class:: ColumnBuckling
-.. class:: Column
+.. module:: wisdem.commonse.cylinder_member
+.. class:: MemberDetailed
+.. class:: MemberComplex
+.. class:: MemberHydro
+.. class:: RectangularMemberHydro
+.. class:: MemberLoads
+
+
+*FloatingSE* Assembly of the Platform
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. module:: wisdem.floatingse.floating_system
+.. class:: FloatingSystem
+.. class:: PlatformFrame
+.. class:: PlatformTurbineSystem
 
 
 *FloatingSE* Structural Analysis
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. module:: wisdem.floatingse.loading
+.. module:: wisdem.floatingse.floating_frame
 .. class:: FloatingFrame
-.. class:: TrussIntegerToBoolean
-.. class:: Loading
+.. class:: PlatformLoads
+.. class:: FrameAnalysis
+.. class:: TowerModal
+.. class:: FloatingPost
 
 
 *FloatingSE* Mooring Analysis
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. module:: wisdem.floatingse.map_mooring
-.. class:: MapMooring
+.. module:: wisdem.floatingse.mooring
+.. class:: Mooring
 
 
 *FloatingSE* Stability Analysis
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. module:: wisdem.floatingse.substructure
-.. class:: SubstructureGeometry
-.. class:: Substructure
+.. module:: wisdem.floatingse.constraints
+.. class:: FloatingConstraints
+.. class:: RigidModes
+
 
 *FloatingSE* Visualization
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. module:: wisdem.floatingse.visualize
 .. class:: Visualize

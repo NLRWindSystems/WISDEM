@@ -13,8 +13,8 @@ The file, ``analysis_options_user.yaml``, specifies user-defined design variable
 
 .. literalinclude:: /../examples/03_blade/analysis_options_user.yaml
     :language: yaml
-    :start-after: fname_output: blade_out
-    :end-before: # This will
+    :start-at: # List of user-defined design variables
+    :end-before: # Multiple merit
 
 A user-defined design variable is added by specifying the variable name, lower bound, upper bound, and reference order-of-magnitude (for better numerical conditioning).  The bounds and reference values are given with brackets to support vector variables where the bounds and scaling might change for each index.  For vector design variables, you can optionally provide an ``indices:`` entry that only actives select vector indexes to be design variables.
 

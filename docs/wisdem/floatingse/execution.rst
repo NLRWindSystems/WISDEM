@@ -32,7 +32,7 @@ organized by the flowchart in :numref:`fig_floatingse`.
 From a more
 technical perspective, *FloatingSE* is an OpenMDAO Group, so the
 analysis sequence is broken down by the sub-groups and sub-components in
-the order that they are listed in Table [tbl:exec]. In an OpenMDAO
+the order that they are listed in :numref:`tbl_exec`. In an OpenMDAO
 group, sub-groups and components are given prefixes to aid in referring
 to specific variables. The prefixes used in *FloatingSE* are also listed
 in :numref:`tbl_exec`.
@@ -42,23 +42,21 @@ in :numref:`tbl_exec`.
 .. table::
    Components and sub-groups within *FloatingSE*.
 
-   +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+
-   |      | **Prefix**   | **Name**                 | **Description**                                                                                                        |
-   +======+==============+==========================+========================================================================================================================+
-   | 1)   | ``tow``      | *TowerLeanSE*            | Discretization of tower geometry (but no analysis)                                                                     |
-   +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+
-   | 2)   | ``main``     | *Column*                 | Discretization and API Bulletin 2U compliance of main.vertical column                                                  |
-   +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+
-   | 3)   | ``off``      | *Column*                 | Discretization and API Bulletin 2U compliance of offset columns                                                        |
-   +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+
-   | 4)   | ``sg``       | *SubstructureGeometry*   | Geometrical constraints on substructure                                                                                |
-   +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+
-   | 5)   | ``mm``       | *MapMooring*             | Mooring system analysis via `pyMAP <http://www.github.com/WISDEM/pyMAP>`_                                              |
-   +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+
-   | 6)   | ``load``     | *FloatingLoading*        | Structural analysis of complete floating turbine load path via gradframe                                               |
-   +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+
-   | 7)   | ``subs``     | *Substructure*           | Static stability and final mass and cost summation for generic substructure                                            |
-   +------+--------------+--------------------------+------------------------------------------------------------------------------------------------------------------------+
+   +----+------------------------------+-----------------------+----------------------------------------------------------------------------------------------+
+   |    | **Prefix**                   | **Name**              | **Description**                                                                              |
+   +====+==============================+=======================+==============================================================================================+
+   | 1) | ``prop.member0_<name>``, ... | *MemberDetailed*      | Discretization, mass, cost and buoyancy of each member of the platform                       |
+   +----+------------------------------+-----------------------+----------------------------------------------------------------------------------------------+
+   | 2) | ``prop.mm``                  | *Mooring*             | Mooring system analysis via MoorPy                                                           |
+   +----+------------------------------+-----------------------+----------------------------------------------------------------------------------------------+
+   | 3) | ``perf.sys``                 | *FloatingSystem*      | Nodes, elements and properties of the whole platform, and of platform and turbine            |
+   +----+------------------------------+-----------------------+----------------------------------------------------------------------------------------------+
+   | 4) | ``perf.load``                | *FloatingFrame*       | Loads of wind and waves, structural analysis via gradframe, code compliance, and tower modes |
+   +----+------------------------------+-----------------------+----------------------------------------------------------------------------------------------+
+   | 5) | ``perf.cons``                | *FloatingConstraints* | Static stability, freeboard, draft and mooring constraints                                   |
+   +----+------------------------------+-----------------------+----------------------------------------------------------------------------------------------+
+   | 6) | ``perf.modal``               | *RigidModes*          | Periods of the platform motions as a rigid body                                              |
+   +----+------------------------------+-----------------------+----------------------------------------------------------------------------------------------+
 
 
 Outputs are accumulated in each sub-group or component, and they either

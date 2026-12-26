@@ -26,25 +26,27 @@ design variables and constraints for optimization problems in Section
 Package Files
 -------------
 
-The files that comprise the *FloatingSE* package are listed in :numref:`tbl_package`. Each file has a corresponding unit test file in the :file:`test_floatingse` directory.
+The files that comprise the *FloatingSE* package are listed in :numref:`tbl_package`. Their tests are in the :file:`wisdem/test/test_floatingse` directory.
 
 .. _tbl_package:
 
 .. table::
    File contents of the *FloatingSE* module.
 
-   +---------------------------+----------------------------------------------------------------------------------------------------------------------+
-   | **File Name**             | **Description**                                                                                                      |
-   +===========================+======================================================================================================================+
-   | :file:`floating.py`       | Top level *FloatingSE* OpenMDAO Group                                                                                |
-   +---------------------------+-----------------------------+----------------------------------------------------------------------------------------+
-   | :file:`column.py`         | Components calculating mass, buoyancy, and static stability of vertical frustum columns                              |
-   +---------------------------+----------------------------------------------------------------------------------------------------------------------+
-   | :file:`loading.py`        | Components for gradframe analysis of structure, mass summation, and displacement                                     |
-   +---------------------------+----------------------------------------------------------------------------------------------------------------------+
-   | :file:`map_mooring.py`    | Mooring analysis using `pyMAP <http://www.github.com/WISDEM/pyMAP>`_ module                                          |
-   +---------+-----------------+----------------------------------------------------------------------------------------------------------------------+
-   | :file:`substructure.py`   | Final buoyancyand stability checks of the substructure                                                               |
-   +---------------------------+----------------------------------------------------------------------------------------------------------------------+
-   | :file:`visualize.py`      | Standalone script that uses MayaVI to view substructure geometry                                                     |
-   +---------------------------+----------------------------------------------------------------------------------------------------------------------+
+   +----------------------------+-------------------------------------------------------------------------------------------------------------+
+   | **File Name**              | **Description**                                                                                             |
+   +============================+=============================================================================================================+
+   | :file:`floating.py`        | Top level *FloatingSE* OpenMDAO Group                                                                       |
+   +----------------------------+-------------------------------------------------------------------------------------------------------------+
+   | :file:`floating_system.py` | Assembly of all members to one platform, with its mass, buoyancy and other properties, and with the turbine |
+   +----------------------------+-------------------------------------------------------------------------------------------------------------+
+   | :file:`floating_frame.py`  | Structural analysis of the platform with gradframe, code compliance, and the modes of the tower             |
+   +----------------------------+-------------------------------------------------------------------------------------------------------------+
+   | :file:`mooring.py`         | Mooring analysis using :doc:`MoorPy </wisdem/moorpy/index>`                                                 |
+   +----------------------------+-------------------------------------------------------------------------------------------------------------+
+   | :file:`constraints.py`     | Stability and geometry constraints of the platform, and periods of its motions as a rigid body              |
+   +----------------------------+-------------------------------------------------------------------------------------------------------------+
+   | :file:`visualize.py`       | Standalone script that uses MayaVI to view substructure geometry                                            |
+   +----------------------------+-------------------------------------------------------------------------------------------------------------+
+
+The members of the platform, with their mass, cost, buoyancy and loads, are analyzed in :file:`wisdem/commonse/cylinder_member.py`, which *TowerSE* and *FixedBottomSE* also use.
