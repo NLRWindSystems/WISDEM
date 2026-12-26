@@ -58,6 +58,7 @@ jobs:
 
       - name: Install WISDEM with setup
         run: |
+          export CXX=${CONDA_PREFIX}/bin/g++
           pip install --no-build-isolation --no-deps -e . -vv
 
       # Debugging session
