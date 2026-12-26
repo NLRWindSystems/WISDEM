@@ -54,10 +54,11 @@ jobs:
           which pip
           which -a g++
           echo $CXX
+          echo $CONDA_PREFIX
 
       - name: Install WISDEM with setup
         run: |
-          pip install --no-build-isolation --no-deps -e . -v
+          pip install --no-build-isolation --no-deps -e . -vv
 
       # Debugging session
       #- name: Setup tmate session
