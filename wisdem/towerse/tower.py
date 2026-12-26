@@ -6,7 +6,7 @@ import wisdem.commonse.cylinder_member as mem
 from wisdem.commonse import NFREQ, gravity
 from wisdem.commonse.cylinder_member import get_nfull
 from wisdem.commonse.component import ExplicitComponent
-from wisdem.commonse.frame import SECTION, Links, ModeShapes, frame_model, linear_loads, mass_about_node
+from wisdem.commonse.frame import SECTION, FrameComponent, Links, ModeShapes, frame_model, linear_loads, mass_about_node
 
 # Columns of the forces at the upper end of the elements in gradframe, and their signs, for the outputs of TowerFrame
 FORCES = {"Fz": (6, 1.0), "Vx": (8, -1.0), "Vy": (7, 1.0), "Mxx": (11, -1.0), "Myy": (10, 1.0), "Mzz": (9, 1.0)}
@@ -154,7 +154,7 @@ class TurbineMass(ExplicitComponent):
             partials["turbine_I_base", "joint2"][:, k] = m_rna * util.unassembleI(dI)
         
 
-class TowerFrame(ExplicitComponent):
+class TowerFrame(FrameComponent):
     """
     Static and modal analysis of the tower with gradframe
 
@@ -296,10 +296,8 @@ class TowerFrame(ExplicitComponent):
 
     def setup_partials(self):
         self.declare_partials("*", "*")
-        n = self.options["n_full"] - 1
-        rows = np.tile(np.arange(n), (6, 1)).T.ravel()
         self.declare_partials("section_L", "*", dependent=False)
-        self.declare_partials("section_L", "nodes_xyz", rows=rows, cols=(np.arange(6) + 3 * np.arange(n)[:, np.newaxis]).ravel())
+        self.declare_partials("section_L", "nodes_xyz")
 
     def model(self, inputs):
         """The model of gradframe: a chain of elements with a fixed base."""
@@ -383,43 +381,54 @@ class TowerFrame(ExplicitComponent):
                 links.add(load, (elem, 5 + i), name, (elem + 1) * nLC + k)
         return links
 
-    def compute_partials(self, inputs, partials):
+    def linearize(self, inputs):
         nLC = self.options["nLC"]
-        xyz = inputs["nodes_xyz"]
-        d = np.diff(xyz, axis=0)
-        d = d / np.sqrt(np.sum(d**2, axis=1))[:, np.newaxis]
-        partials["section_L", "nodes_xyz"] = np.c_[-d, d].ravel()
-
         model = self.model(inputs)
         states = [model.static(k) for k in range(nLC)]
-        modes, shapes = self.modes(model)
+        _, shapes = self.modes(model)
+        # Derivatives of the shapes are the most expensive part, so ask for no more modes than are used
+        modes = model.modes(max(NFREQ, 1 + max(np.max(v.mode) for v in shapes.values())), case=nLC - 1)
         links = self.links(model, inputs)
         of = ["case{}.{}".format(k, v) for k in range(nLC) for v in ("disp", "reactions", "end_forces")]
-        J = links.jacobian(of + ["freq", "shapes"], {k: inputs[k].size for k in inputs})
+        links.linearize(of + ["freq", "shapes"], {k: inputs[k].size for k in inputs})
+        return links, states, modes, shapes
 
-        for wrt in inputs:
-            size = inputs[wrt].size
-            deflection = np.zeros((len(xyz), nLC, size))
-            for k, static in enumerate(states):
-                case = "case{}.".format(k)
-                u = static.disp[:, :2]
-                size_u = np.sqrt(np.sum(u**2, axis=1))
-                unit = u / np.where(size_u > 0.0, size_u, 1.0)[:, np.newaxis]  # the base does not move
-                deflection[:, k, :] = np.einsum("ij,ijk->ik", unit, J[case + "disp", wrt].reshape(-1, 6, size)[:, :2])
-                reactions = J[case + "reactions", wrt]
-                partials["turbine_F", wrt][k::nLC] = -reactions[:3]
-                partials["turbine_M", wrt][k::nLC] = -reactions[3:6]
-                for name, (i, sign) in FORCES.items():
-                    partials["tower_" + name, wrt][k::nLC] = sign * J[case + "end_forces", wrt][i::12]
-            partials["tower_deflection", wrt] = deflection.reshape(-1, size)
-            partials["top_deflection", wrt] = deflection[-1]
+    def frame_product(self, state, inputs, direction):
+        links, states, modes, shapes = state
+        nLC = self.options["nLC"]
+        J = links.product(direction)
+        size = next(iter(direction.values())).shape[1]
+        n = self.options["n_full"]
+        out = {k: np.zeros((3 * nLC, size)) for k in ("turbine_F", "turbine_M")}
+        out.update({"tower_" + k: np.zeros(((n - 1) * nLC, size)) for k in FORCES})
 
-            freq = np.zeros((NFREQ, size))
-            freq[: len(modes.freq)] = J["freq", wrt][:NFREQ]
-            partials["structural_frequencies", wrt] = freq
-            partials["f1", wrt], partials["f2", wrt] = freq[0], freq[1]
-            for name, v in shapes.items():
-                partials[name + "_freqs", wrt], partials[name + "_modes", wrt] = v.jacobian(links, J["freq", wrt], wrt)
+        out["section_L"] = np.zeros((n - 1, size))
+        if "nodes_xyz" in direction:
+            d = np.diff(inputs["nodes_xyz"], axis=0)
+            d = d / np.sqrt(np.sum(d**2, axis=1))[:, np.newaxis]
+            out["section_L"] = np.einsum("ij,ijk->ik", d, np.diff(direction["nodes_xyz"].reshape(n, 3, size), axis=0))
+
+        deflection = np.zeros((n, nLC, size))
+        for k, static in enumerate(states):
+            case = "case{}.".format(k)
+            u = static.disp[:, :2]
+            size_u = np.sqrt(np.sum(u**2, axis=1))
+            unit = u / np.where(size_u > 0.0, size_u, 1.0)[:, np.newaxis]  # the base does not move
+            deflection[:, k, :] = np.einsum("ij,ijk->ik", unit, J[case + "disp"].reshape(-1, 6, size)[:, :2])
+            out["turbine_F"][k::nLC] = -J[case + "reactions"][:3]
+            out["turbine_M"][k::nLC] = -J[case + "reactions"][3:6]
+            for name, (i, sign) in FORCES.items():
+                out["tower_" + name][k::nLC] = sign * J[case + "end_forces"][i::12]
+        out["tower_deflection"] = deflection.reshape(-1, size)
+        out["top_deflection"] = deflection[-1]
+
+        freq = np.zeros((NFREQ, size))
+        freq[: len(modes.freq)] = J["freq"][:NFREQ]
+        out["structural_frequencies"] = freq
+        out["f1"], out["f2"] = freq[:1], freq[1:2]
+        for name, v in shapes.items():
+            out[name + "_freqs"], out[name + "_modes"] = v.jacobian(links, J["freq"])
+        return out
 
 
 class TowerSEProp(om.Group):

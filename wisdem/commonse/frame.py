@@ -13,7 +13,7 @@ A component builds its model with frame_model, from arrays with the names and sh
 
 compute reads the results of the model.  compute_partials describes how each of these arrays depends on the inputs of the
 component with Links, which are sparse because most inputs are copied into an array, and combines them with the Jacobian of
-gradframe.  Local y-axes are horizontal, and point along the global y-axis for vertical elements.
+gradframe, or with its products with directions in a FrameComponent.  Local y-axes are horizontal, and point along the global y-axis for vertical elements.
 """
 
 import logging
@@ -21,6 +21,7 @@ import logging
 import numpy as np
 import scipy.sparse as sparse
 
+from wisdem.commonse.component import MatrixFreeComponent
 from wisdem.gradframe import Frame
 
 logger = logging.getLogger("wisdem/weis")
@@ -165,12 +166,65 @@ class Links:
                 self._shapes[wrt] = out["shapes", wrt], B[wrt, "xyz"].toarray() if (wrt, "xyz") in B else None
         return out
 
-    def polynomial(self, fit, wrt):
-        """Derivatives of the coefficients of a PolynomialFit, after jacobian() with shapes."""
+    def linearize(self, of, sizes):
+        """Prepare products with directions, which are much faster than jacobian() for few design variables."""
+        self._matrices = self.matrices(sizes)
+        self._linear = self.model.linearize(of, sorted({array for _, array in self._matrices}))
+
+    def product(self, direction):
+        """Derivatives {of: array (size of the result, k)} for changes of inputs {input: array (size of the input, k)}."""
+        seed = {}
+        for (wrt, array), b in self._matrices.items():
+            if wrt in direction:
+                v = b @ direction[wrt]
+                seed[array] = seed[array] + v if array in seed else v
+        k = np.shape(next(iter(direction.values())))[1]
+        out = self._linear.product(seed, k)
+        if "shapes" in out:
+            self._shapes = {None: (out["shapes"], seed.get("xyz"))}
+        return out
+
+    def polynomial(self, fit, wrt=None):
+        """Derivatives of the coefficients of a PolynomialFit, after jacobian() with shapes, or after product() without wrt."""
         shapes, xyz = self._shapes[wrt]
         n = 6 * self.model.n_nodes
         dphi = shapes[fit.mode * n : (fit.mode + 1) * n]
         return fit._J(dphi, np.zeros((3 * self.model.n_nodes, dphi.shape[1])) if xyz is None else xyz)
+
+
+class FrameComponent(MatrixFreeComponent):
+    """Component with one frame, whose derivatives are products of the linearized frame with changes of the inputs.
+
+    The derivatives of a frame are dense: every deflection and mode depends on every section.  The whole Jacobian has one
+    column for each of thousands of inputs, but an optimization only needs the changes along its design variables.  Each of
+    them costs one solution of equations that are factored once per design.
+
+    Classes define linearize(inputs), which returns the state for frame_product(state, inputs, direction).  That one gives the
+    derivatives {output: array (size, k)} for k changes {input: array (size, k)} of some of the inputs, without those outputs
+    that do not change.
+    """
+
+    def _state(self, inputs):
+        now = self._point(inputs)
+        if getattr(self, "_kept_state", None) is None or self._kept_state[0] != now:
+            self._kept_state = now, self.linearize(inputs), {}
+        return self._kept_state[1:]
+
+    def _forward(self, inputs, direction):
+        dy = self.frame_product(self._state(inputs)[0], inputs, {k: np.reshape(v, (-1, 1)) for k, v in direction.items()})
+        shapes = {k: self._var_rel2meta[k]["shape"] for k in self._var_rel_names["output"]}
+        return {k: dy[k].reshape(shape) if k in dy else np.zeros(shape) for k, shape in shapes.items()}
+
+    def compute_jacvec_product(self, inputs, d_inputs, d_outputs, mode, discrete_inputs=None):
+        if mode == "fwd":
+            return super().compute_jacvec_product(inputs, d_inputs, d_outputs, mode, discrete_inputs)
+        # The reverse mode takes the whole Jacobian with respect to an input, which then serves all outputs
+        state, kept = self._state(inputs)
+        for wrt in d_inputs:
+            if wrt not in kept:
+                kept[wrt] = self.frame_product(state, inputs, {wrt: np.eye(inputs[wrt].size)})
+            for of in (k for k in d_outputs if k in kept[wrt]):
+                d_inputs[wrt] += (kept[wrt][of].T @ d_outputs[of].ravel()).reshape(inputs[wrt].shape)
 
 
 class ModeShapes:
@@ -200,8 +254,9 @@ class ModeShapes:
         found = self.mode >= 0
         self.freq[found] = modes.freq[self.mode[found]]
 
-    def jacobian(self, links, freq, wrt):
-        """Derivatives of freq and coeffs with respect to an input; freq is d freq / d wrt from Links.jacobian."""
+    def jacobian(self, links, freq, wrt=None):
+        """Derivatives of freq and coeffs with respect to an input; freq is d freq / d wrt from Links.jacobian.  Without wrt
+        they are those along the directions of the last Links.product."""
         dfreq = np.zeros((len(self.mode), freq.shape[1]))
         dcoeffs = np.zeros((len(self.mode), 5, freq.shape[1]))
         for i, (m, fit) in enumerate(zip(self.mode, self.fits)):

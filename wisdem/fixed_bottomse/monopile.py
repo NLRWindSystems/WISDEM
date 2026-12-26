@@ -6,7 +6,7 @@ import wisdem.commonse.cylinder_member as mem
 from wisdem.commonse import NFREQ, gravity
 from wisdem.commonse.environment import MonopileSoil
 from wisdem.commonse.component import STEP, ExplicitComponent
-from wisdem.commonse.frame import Links, ModeShapes, frame_model, linear_loads, mass_about_node
+from wisdem.commonse.frame import FrameComponent, Links, ModeShapes, frame_model, linear_loads, mass_about_node
 
 # Columns of the forces at the upper end of the elements in gradframe, and their signs, for the outputs of the frames
 FORCES = {"Fz": (6, 1.0), "Vx": (8, -1.0), "Vy": (7, 1.0), "Mxx": (11, -1.0), "Myy": (10, 1.0), "Mzz": (9, 1.0)}
@@ -256,7 +256,7 @@ class MonopileMass(ExplicitComponent):
         partials["monopile_I_base", "z_full"] = 2 * m["transition_piece"] * h * np.array([-1.0, -1.0, 1.0, 1.0])
 
 
-class MonopileFrame(ExplicitComponent):
+class MonopileFrame(FrameComponent):
     """
     Static and modal analysis of the monopile, with the tower on top if there is one, with gradframe
 
@@ -497,32 +497,17 @@ class MonopileFrame(ExplicitComponent):
             of += ["tower_" + d + "_modes" for d in ("fore_aft", "side_side", "torsion")]
         self.declare_partials(of, self._wrt)
 
-        n = n_mono + max(n_tow - 1, 0)
-        elem = np.arange(n - 1)
-        rows = np.repeat(elem, 6)
-        cols = (np.arange(6) + 3 * elem[:, np.newaxis]).ravel()
-        split = 3 * (n_mono - 1 if n_tow > 0 else n_mono)  # coordinates that come from the monopile
-        self._from_monopile = low = cols < split
-        self.declare_partials("section_L", "nodes_xyz", rows=rows[low], cols=cols[low])
-        if n_tow == 0:
-            return
-        self.declare_partials("section_L", "tower_xyz", rows=rows[~low], cols=cols[~low] - split)
+        self.declare_partials("section_L", [m[0] for m in members])
+        if n_tow > 0:
+            for of, wrt in self._copied().items():
+                self.declare_partials("monopile_tower_" + of, wrt)
+            self.declare_partials("monopile_tower_z_full", ["nodes_xyz", "tower_xyz"])
+            self.declare_partials("monopile_tower_bending_height", ["bending_height", "tower_bending_height"])
 
-        def join(of, below, above, n_below, n_above):
-            i = np.arange(n_below)
-            self.declare_partials("monopile_tower_" + of, below, rows=i, cols=i, val=1.0)
-            i = np.arange(n_above)
-            self.declare_partials("monopile_tower_" + of, above, rows=n_below + i, cols=i, val=1.0)
-
-        for of, (below, above) in self._joined().items():
-            join(of, below, above, n_mono - 1, n_tow - 1)
-        join("outer_diameter_full", "outer_diameter_full", "tower_outer_diameter_full", n_mono - 1, n_tow)
-        join("qdyn", "qdyn", "tower_qdyn", (n_mono - 1) * nLC, n_tow * nLC)
-        i = np.arange(n_mono - 1)
-        self.declare_partials("monopile_tower_z_full", "nodes_xyz", rows=i, cols=3 * i + 2, val=1.0)
-        i = np.arange(n_tow)
-        self.declare_partials("monopile_tower_z_full", "tower_xyz", rows=n_mono - 1 + i, cols=3 * i + 2, val=1.0)
-        self.declare_partials("monopile_tower_bending_height", ["bending_height", "tower_bending_height"], val=1.0)
+    def _copied(self):
+        """Outputs that _joined has, and those at nodes, for which the shared node comes from the tower."""
+        nodal = {k: (k, "tower_" + k) for k in ("outer_diameter_full", "qdyn")}
+        return {**self._joined(), **nodal}
 
     def _positions(self, inputs):
         if self.options["n_full_tow"] > 0:
@@ -682,24 +667,16 @@ class MonopileFrame(ExplicitComponent):
                     links.add(load, (first + elem, 5 + i), prefix + name, (elem + 1) * nLC + k)
         return links
 
-    def compute_partials(self, inputs, partials):
+    def linearize(self, inputs):
         nLC = self.options["nLC"]
-        n_mono = self.options["n_full"]
-        d = np.diff(self._positions(inputs), axis=0)
-        d = d / np.sqrt(np.sum(d**2, axis=1))[:, np.newaxis]
-        d = np.c_[-d, d].ravel()
-        partials["section_L", "nodes_xyz"] = d[self._from_monopile]
-        if self.options["n_full_tow"] > 0:
-            partials["section_L", "tower_xyz"] = d[~self._from_monopile]
-
         model = self.model(inputs)
         states = [model.static(k) for k in range(nLC)]
         _, shapes, tower = self.modes(model)
         # Derivatives of the shapes are the most expensive part, so ask for no more modes than are used
         modes = model.modes(max(NFREQ, 1 + max(np.max(v.mode) for v in shapes.values())), case=nLC - 1)
-        of = ["case{}.{}".format(k, v) for k in range(nLC) for v in ("disp", "end_forces")]
         links = self.links(model, inputs)
-        J = links.jacobian(of + ["freq", "shapes"], {k: inputs[k].size for k in inputs})
+        of = ["case{}.{}".format(k, v) for k in range(nLC) for v in ("disp", "end_forces")]
+        links.linearize(of + ["freq", "shapes"], {k: inputs[k].size for k in inputs})
 
         # Rotation matrix of the mudline loads, and their derivatives with respect to the rotation, for each load case
         turned = []
@@ -710,34 +687,66 @@ class MonopileFrame(ExplicitComponent):
                 np.stack([np.imag(util.rotate_by_vector(v, turn + 1j * STEP * t)) / STEP for t in np.eye(3)], axis=1) for v in (F, M)
             ]
             turned.append((e, R, by_turn))
+        return links, states, modes, shapes, tower, turned
 
-        for wrt in self._wrt:
-            size = inputs[wrt].size
-            deflection = np.zeros((model.n_nodes, nLC, size))
-            for k, static in enumerate(states):
-                du, df = J["case{}.disp".format(k), wrt], J["case{}.end_forces".format(k), wrt]
-                deflection[:, k, :] = lateral_partials(static.disp, du)
-                for name, (i, sign) in FORCES.items():
-                    partials["monopile_tower_" + name, wrt][k::nLC] = sign * df[i::12]
-                    partials["monopile_" + name, wrt][k::nLC] = sign * df[i::12][: n_mono - 1]
+    def _copies(self, inputs, direction, size):
+        """Derivatives of the outputs with the geometry of the monopile and the tower, which have values of the inputs."""
+        n_mono, n_tow, nLC = self.options["n_full"], self.options["n_full_tow"], self.options["nLC"]
+        change = lambda name: direction[name] if name in direction else np.zeros((inputs[name].size, size))
+        out = {}
+        dxyz = change("nodes_xyz").reshape(n_mono, 3, size)
+        if n_tow > 0:
+            for of, (below, above) in self._copied().items():
+                if below in direction or above in direction:
+                    last = {"outer_diameter_full": n_mono - 1, "qdyn": (n_mono - 1) * nLC}.get(of)
+                    out["monopile_tower_" + of] = np.concatenate((change(below)[:last], change(above)))
+            dxyz = np.concatenate((dxyz[:-1], change("tower_xyz").reshape(n_tow, 3, size)))
+            out["monopile_tower_z_full"] = dxyz[:, 2]
+            out["monopile_tower_bending_height"] = change("bending_height") + change("tower_bending_height")
+        d = np.diff(self._positions(inputs), axis=0)
+        d = d / np.sqrt(np.sum(d**2, axis=1))[:, np.newaxis]
+        out["section_L"] = np.einsum("ij,ijk->ik", d, np.diff(dxyz, axis=0))
+        return out
 
-                e, R, (F_turn, M_turn) = turned[k]
-                df = df[12 * e : 12 * e + 6]
-                dturn = 0.5 * (du[6 * e + 3 : 6 * e + 6] + du[6 * e + 9 : 6 * e + 12])
-                partials["mudline_F", wrt][k::nLC] = -(R @ np.stack((-df[2], df[1], df[0])) + F_turn @ dturn)
-                partials["mudline_M", wrt][k::nLC] = -(R @ np.stack((-df[5], df[4], df[3])) + M_turn @ dturn)
-            partials["monopile_deflection", wrt] = deflection.reshape(-1, size)
-            partials["top_deflection", wrt] = deflection[-1]
+    def frame_product(self, state, inputs, direction):
+        links, states, modes, shapes, tower, turned = state
+        nLC, n_mono = self.options["nLC"], self.options["n_full"]
+        size = next(iter(direction.values())).shape[1]
+        out = self._copies(inputs, direction, size)
+        if not any(k in direction for k in self._wrt):
+            return out
 
-            freq = np.zeros((NFREQ, size))
-            freq[: len(modes.freq)] = J["freq", wrt][:NFREQ]
-            partials["structural_frequencies", wrt] = freq
-            partials["f1", wrt], partials["f2", wrt] = freq[0], freq[1]
-            for name, v in shapes.items():
-                partials[name + "_freqs", wrt], partials[name + "_modes", wrt] = v.jacobian(links, J["freq", wrt], wrt)
-                if name in tower:
-                    dc = [np.zeros((5, size)) if fit is None else links.polynomial(fit, wrt) for fit in tower[name]]
-                    partials["tower_" + name + "_modes", wrt] = np.vstack(dc)
+        J = links.product(direction)
+        n = len(states[0].disp)
+        out.update({k: np.zeros((3 * nLC, size)) for k in ("mudline_F", "mudline_M")})
+        for name in FORCES:
+            out["monopile_tower_" + name] = np.zeros(((n - 1) * nLC, size))
+        deflection = np.zeros((n, nLC, size))
+        for k, static in enumerate(states):
+            du, df = J["case{}.disp".format(k)], J["case{}.end_forces".format(k)]
+            deflection[:, k, :] = lateral_partials(static.disp, du)
+            for name, (i, sign) in FORCES.items():
+                out["monopile_tower_" + name][k::nLC] = sign * df[i::12]
+
+            e, R, (F_turn, M_turn) = turned[k]
+            df = df[12 * e : 12 * e + 6]
+            dturn = 0.5 * (du[6 * e + 3 : 6 * e + 6] + du[6 * e + 9 : 6 * e + 12])
+            out["mudline_F"][k::nLC] = -(R @ np.stack((-df[2], df[1], df[0])) + F_turn @ dturn)
+            out["mudline_M"][k::nLC] = -(R @ np.stack((-df[5], df[4], df[3])) + M_turn @ dturn)
+        for name in FORCES:
+            out["monopile_" + name] = out["monopile_tower_" + name][: (n_mono - 1) * nLC]
+        out["monopile_deflection"] = deflection.reshape(-1, size)
+        out["top_deflection"] = deflection[-1]
+
+        freq = np.zeros((NFREQ, size))
+        freq[: len(modes.freq)] = J["freq"][:NFREQ]
+        out["structural_frequencies"] = freq
+        out["f1"], out["f2"] = freq[:1], freq[1:2]
+        for name, v in shapes.items():
+            out[name + "_freqs"], out[name + "_modes"] = v.jacobian(links, J["freq"])
+            if name in tower:
+                out["tower_" + name + "_modes"] = np.vstack([np.zeros((5, size)) if fit is None else links.polynomial(fit) for fit in tower[name]])
+        return out
 
 
 class MonopileSEProp(om.Group):

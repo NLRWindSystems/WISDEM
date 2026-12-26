@@ -40,6 +40,27 @@ def check_partials(comp):
                 npt.assert_allclose(comp._dresiduals[of], r, atol=tol, rtol=0, err_msg=of + " " + k)
 
 
+def check_reverse(comp):
+    """The products with the transposed Jacobian have to fit those with the Jacobian: y (J x) = (y J) x for each input."""
+    comp.run_linearize()
+    rng = np.random.default_rng(0)
+    y = {k: rng.uniform(-1, 1, comp._outputs[k].shape) / max(np.max(np.abs(comp._outputs[k])), 1e-3) for k in comp._outputs}
+    x = {k: rng.uniform(-1, 1, comp._inputs[k].shape) for k in comp._inputs}
+    comp._dinputs.set_val(0.0)
+    for k, v in y.items():
+        comp._dresiduals[k] = v
+    comp.run_apply_linear("rev")
+    reverse = {k: np.sum(comp._dinputs[k] * v) for k, v in x.items()}
+    comp._doutputs.set_val(0.0)  # has the result of the reverse product, and would add to the forward one
+    for k, v in x.items():
+        comp._dinputs.set_val(0.0)
+        comp._dresiduals.set_val(0.0)
+        comp._dinputs[k] = v
+        comp.run_apply_linear("fwd")
+        terms = [np.sum(comp._dresiduals[of] * w) for of, w in y.items()]
+        npt.assert_allclose(reverse[k], np.sum(terms), rtol=1e-7, atol=1e-9 * np.sum(np.abs(terms)), err_msg=k)
+
+
 def frame_inputs(n_full, n_full_tow, nLC, n_refine, soil):
     """A monopile of 60 m, with 20 m below the sea floor, and a tower of 80 m if n_full_tow is not zero."""
     rng = np.random.default_rng(1)
@@ -94,6 +115,7 @@ class TestPartials(unittest.TestCase):
                     comp = mon.MonopileFrame(n_full_tow=n_tow, soil_springs=soil, gravity_foundation=gravity, **opt)
                     run_component(comp, frame_inputs(7, n_tow, 2, 3, soil))
                     check_partials(comp)
+                    check_reverse(comp)
 
     def testTowerLoads(self):
         """The base of the structure carries the loads along the monopile and along the tower, each on its own nodes."""

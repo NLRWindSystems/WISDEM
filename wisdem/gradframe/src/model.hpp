@@ -4,6 +4,7 @@
 #include <Eigen/Sparse>
 #include <array>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,21 @@ using MatC = Eigen::MatrixXcd;
 struct ComplexStatic { VecC u, reactions; MatC end_forces, section_forces, section_disp; };
 struct ComplexModes { VecC lam; MatC phi; };
 
+// Derivatives at the solution of one load case.  A product costs one solution of the factored linear equations for each
+// direction, and far less than the Jacobian for models with many parameters.  It stays valid if the model changes.
+class Linearization {
+ public:
+  // Derivatives of the outputs along the columns of the seed, which has a row for each parameter of linearize().
+  JacMap product(const Matd* seed) const;
+  int n_cols() const;
+
+ private:
+  friend class Model;
+  struct Data;
+  explicit Linearization(std::shared_ptr<const Data> d) : d_(std::move(d)) {}
+  std::shared_ptr<const Data> d_;
+};
+
 class Model {
  public:
   explicit Model(const ModelDef& def);
@@ -96,6 +112,7 @@ class Model {
   // parameter indices.  Outputs: u, reactions, end_forces, section_forces,
   // section_disp, mass, lam, phi, lam_buckling, mode_coupling.
   JacMap jacobian(const std::vector<std::string>& outputs, int lc, const IVec& cols);
+  Linearization linearize(const std::vector<std::string>& outputs, int lc, const IVec& cols);
 
   // The solved load case and modes for parameters p whose real part is that of the model.
   ComplexStatic complex_static(int lc, const VecC& p) const;

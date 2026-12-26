@@ -403,6 +403,11 @@ class Frame:
         return f
 
 
+# names of results in the core
+CORE_NAMES = {"disp": "u", "reactions": "reactions", "end_forces": "end_forces",
+              "section_forces": "section_forces", "section_disp": "section_disp"}
+
+
 class Model:
     """Analysable model.  Continuous inputs can be changed with set(); topology is frozen."""
 
@@ -575,12 +580,28 @@ class Model:
         'caseN.section_disp', 'mass', 'cg', and after modes(): 'freq', 'shapes',
         after buckling(): 'buckling'.  wrt: input names (all by default).
         """
-        of = [of] if isinstance(of, str) else list(of)
         wrt = list(self.inputs) if wrt is None else [wrt] if isinstance(wrt, str) else list(wrt)
-        cols = np.concatenate([np.arange(*np.cumsum(self._range[w])) for w in wrt]).astype(int).tolist()
         split = np.cumsum([self._range[w][1] for w in wrt])[:-1]
-        core = {"disp": "u", "reactions": "reactions", "end_forces": "end_forces",
-                "section_forces": "section_forces", "section_disp": "section_disp"}
+        cols = self._columns(wrt)
+        of, todo = self._sort_outputs(of)
+        raw = {(*k, name): J for k, outs in todo.items() for name, J in self._m.jacobian(outs, k[1], cols).items()}
+        res = {}
+        for o in of:
+            for w, block in zip(wrt, np.split(self._output_jacobian(o, raw), split, axis=1)):
+                res[o, w] = block
+        return res
+
+    def linearize(self, of, wrt=None):
+        """The derivatives of jacobian() in factored form, for products with a few directions: see Linearization."""
+        wrt = list(self.inputs) if wrt is None else [wrt] if isinstance(wrt, str) else list(wrt)
+        return Linearization(self, of, wrt)
+
+    def _columns(self, wrt):
+        return np.concatenate([np.arange(*np.cumsum(self._range[w])) for w in wrt]).astype(int).tolist()
+
+    def _sort_outputs(self, of):
+        """Outputs as a list, and the results of the core that they need, {(kind, case): names}."""
+        of = [of] if isinstance(of, str) else list(of)
         todo = {}
         for o in of:
             if o in ("mass", "cg"):
@@ -595,39 +616,32 @@ class Model:
                 todo.setdefault(("buckling", self._buck[0]), set()).add("lam_buckling")
             else:
                 c, _, name = o.partition(".")
-                if not c.startswith("case") or name not in core:
+                if not c.startswith("case") or name not in CORE_NAMES:
                     raise KeyError(f"unknown output {o!r}")
-                todo.setdefault(("static", int(c[4:])), set()).add(core[name])
-        raw = {}
-        for (kind, case), outs in todo.items():
-            for k, v in self._m.jacobian(sorted(outs), case, cols).items():
-                raw[kind, case, k] = v
-        res = {}
-        for o in of:
-            if o in ("mass", "cg"):
-                J = raw["static", 0, "mass"]
-                if o == "mass":
-                    J = J[:1]
-                else:
-                    v = self._m.mass_properties()
-                    J = (J[1:] - np.outer(v[1:] / v[0], J[0])) / v[0]
-            elif o == "freq":
-                J = raw["static", self._modal[0], "lam"]
-                lam = self._modal[1].lam[:len(J)]
-                big = np.abs(self._modal[1].lam).max()
-                rigid = np.abs(lam) < 1e-8 * big  # zero-frequency modes: sqrt is not differentiable
-                w = np.where(rigid, np.inf, np.sqrt(np.abs(lam)))
-                J = J / (4 * np.pi * w[:, None])
-            elif o == "shapes":
-                J = raw["static", self._modal[0], "phi"]
-            elif o == "buckling":
-                J = raw["buckling", self._buck[0], "lam_buckling"]
-            else:
-                c, _, name = o.partition(".")
-                J = raw["static", int(c[4:]), core[name]]
-            for w, block in zip(wrt, np.split(J, split, axis=1)):
-                res[o, w] = block
-        return res
+                todo.setdefault(("static", int(c[4:])), set()).add(CORE_NAMES[name])
+        return of, {k: sorted(v) for k, v in todo.items()}
+
+    def _output_jacobian(self, o, raw):
+        """Derivatives of one output from those of the core."""
+        if o in ("mass", "cg"):
+            J = raw["static", 0, "mass"]
+            if o == "mass":
+                return J[:1]
+            v = self._m.mass_properties()
+            return (J[1:] - np.outer(v[1:] / v[0], J[0])) / v[0]
+        if o == "freq":
+            J = raw["static", self._modal[0], "lam"]
+            lam = self._modal[1].lam[:len(J)]
+            big = np.abs(self._modal[1].lam).max()
+            rigid = np.abs(lam) < 1e-8 * big  # zero-frequency modes: sqrt is not differentiable
+            w = np.where(rigid, np.inf, np.sqrt(np.abs(lam)))
+            return J / (4 * np.pi * w[:, None])
+        if o == "shapes":
+            return raw["static", self._modal[0], "phi"]
+        if o == "buckling":
+            return raw["buckling", self._buck[0], "lam_buckling"]
+        c, _, name = o.partition(".")
+        return raw["static", int(c[4:]), CORE_NAMES[name]]
 
     def mode_coupling(self, wrt=None):
         """|phi_b' (dK - lam dM) phi_a| for modes sharing a repeated eigenvalue.
@@ -641,6 +655,36 @@ class Model:
             at, size = self._range[w]
             out[w] = self._m.jacobian(["mode_coupling"], self._modal[0], list(range(at, at + size)))["mode_coupling"]
         return out
+
+
+class Linearization:
+    """Derivatives of a model at its solution, as products with directions.
+
+    The derivatives of all elements and the factors of the linear equations are kept, so that a product only costs the
+    solution of the equations for each direction.  This is much faster than Model.jacobian if there are fewer directions
+    than parameters.  Changes of the model after linearize() have no effect, but do not solve for other modes before the
+    last product.
+    """
+
+    def __init__(self, model, of, wrt):
+        self.model = model
+        self.of, todo = model._sort_outputs(of)
+        cols = model._columns(wrt)
+        self._at, at = {}, 0
+        for w in wrt:
+            size = model._range[w][1]
+            self._at[w] = slice(at, at + size)
+            at += size
+        self._size = at
+        self._parts = {k: model._m.linearize(outs, k[1], cols) for k, outs in todo.items()}
+
+    def product(self, direction, k=1):
+        """{of: array (of.size, k)} for k changes {input: array (input.size, k)} of some of the inputs."""
+        seed = np.zeros((self._size, k), order="F")
+        for w, v in direction.items():
+            seed[self._at[w]] = v
+        raw = {(*key, name): J for key, part in self._parts.items() for name, J in part.product(seed).items()}
+        return {o: self.model._output_jacobian(o, raw) for o in self.of}
 
 
 class StaticResult:

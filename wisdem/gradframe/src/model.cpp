@@ -765,16 +765,33 @@ Vec Model::mass_properties() const {
 }
 
 // ---- derivatives -----------------------------------------------------------
-namespace {
 // Local derivative storage: columns are the active kernel inputs.
 struct Local {
   IVec dofs, cols;               // cols >= 0: parameter column; < 0: -1-dof
   Matd r, Q, sF, sD, mass;
   std::vector<Matd> G, H;        // per mode: d(A phi - lam B phi), d(B phi)
 };
-}  // namespace
+
+// The equations at the solution, whose derivatives and factors serve any number of products.
+struct Linearization::Data {
+  bool u, re, ef, sf, sd, m, lam, phi, cp, buck, need_state;
+  int n, nE, ns, na, n_out = 0;
+  size_t first_matrix = 0;       // kernels from here on are node matrices
+  std::vector<Local> loc;
+  IVec free, F, disp;            // F, disp: column of the nodal forces and prescribed displacements, or -1
+  std::vector<char> fixed;
+  SpMat KT, Kf;                  // tangent stiffness, and that of the free degrees of freedom
+  Lu lu;
+  EigenState es;
+  struct Bordered { IVec group; double sc = 1; SpMat S; Lu lu; };
+  std::vector<std::unique_ptr<Bordered>> mode;  // for the derivatives of eigenvectors
+};
 
 JacMap Model::jacobian(const std::vector<std::string>& outputs, int lc, const IVec& cols) {
+  return linearize(outputs, lc, cols).product(nullptr);
+}
+
+Linearization Model::linearize(const std::vector<std::string>& outputs, int lc, const IVec& cols) {
   auto has = [&](const char* s) { return std::find(outputs.begin(), outputs.end(), s) != outputs.end(); };
   const bool w_u = has("u"), w_re = has("reactions"), w_ef = has("end_forces"), w_sf = has("section_forces"),
              w_sd = has("section_disp"), w_m = has("mass"), w_lam = has("lam"), w_phi = has("phi"),
@@ -803,7 +820,8 @@ JacMap Model::jacobian(const std::vector<std::string>& outputs, int lc, const IV
     }
     return l;
   };
-  std::vector<Local> loc;
+  auto data = std::make_shared<Linearization::Data>();
+  std::vector<Local>& loc = data->loc;
   loc.reserve(nE + d_.mass_node.size() + d_.matrix_node.size() + d_.cases[lc].arm_node.size());
   const int nmode = es ? int(es->lam.size()) : 0;
 
@@ -893,133 +911,181 @@ JacMap Model::jacobian(const std::vector<std::string>& outputs, int lc, const IV
   for (size_t i = 0; i < d_.matrix_node.size(); ++i)
     node_lanes(matrix_index(int(i)), [&](const D12* x, NodeOut<D12>& o) { node_matrix(x, d_.cases[lc].geometric, o); }, false);
 
-  // 2. displacement derivatives from the converged equilibrium equations
+  // 2. factors for the derivatives of the displacements and of the eigenvectors
+  Linearization::Data& D = *data;
+  D.u = w_u; D.re = w_re; D.ef = w_ef; D.sf = w_sf; D.sd = w_sd; D.m = w_m; D.lam = w_lam; D.phi = w_phi; D.cp = w_cp; D.buck = w_b;
+  D.need_state = need_state; D.n = n; D.nE = nE; D.ns = ns; D.na = na; D.first_matrix = first_matrix;
+  D.free = free_; D.fixed = d_.fixed;
+  D.F.resize(n); D.disp.resize(n);
+  for (int i = 0; i < n; ++i) { D.F[i] = colmap[oc_[lc].F + i]; D.disp[i] = colmap[oc_[lc].disp + i]; }
+  if (need_state) {
+    std::vector<Trip> t;
+    for (const Local& L : loc)
+      for (int j = 0; j < L.r.cols(); ++j) if (L.cols[j] < 0) for (int i = 0; i < L.r.rows(); ++i)
+        if (L.r(i, j) != 0.0) t.emplace_back(L.dofs[i], -1 - L.cols[j], L.r(i, j));
+    D.KT.resize(n, n); D.KT.setFromTriplets(t.begin(), t.end());
+    D.Kf = reduce(D.KT);
+    D.lu.compute(D.Kf);
+    if (D.lu.info() != Eigen::Success) throw std::runtime_error("singular tangent stiffness");
+  }
+  if (es) { D.es = *es; D.n_out = es->n_requested; }
+  if (w_phi) {
+    const SpMat Af = reduce(stiffness(lc)), Bf = reduce(mass_matrix(lc));
+    for (int k = 0; k < D.n_out; ++k) {
+      // bordered system: removes the null space of (K - lam M)
+      D.mode.push_back(std::make_unique<Linearization::Data::Bordered>());
+      auto& b = *D.mode.back();
+      for (int j = 0; j < nmode; ++j) if (es->group[j] == es->group[k]) b.group.push_back(j);
+      const int c = int(b.group.size());
+      std::vector<Trip> t;
+      const SpMat A = Af - es->lam(k) * Bf;
+      double scale = 0;
+      for (int o = 0; o < A.outerSize(); ++o) for (SpMat::InnerIterator it(A, o); it; ++it) { t.emplace_back(it.row(), it.col(), it.value()); scale = std::max(scale, std::abs(it.value())); }
+      Matd P(nf, c);
+      for (int j = 0; j < c; ++j) for (int i = 0; i < nf; ++i) P(i, j) = es->phi(free_[i], b.group[j]);
+      const Matd BP = Bf * P;
+      b.sc = scale / BP.cwiseAbs().maxCoeff();
+      for (int j = 0; j < c; ++j) for (int i = 0; i < nf; ++i) if (BP(i, j) != 0.0) {
+        t.emplace_back(i, nf + j, -b.sc * BP(i, j)); t.emplace_back(nf + j, i, -b.sc * BP(i, j));
+      }
+      b.S.resize(nf + c, nf + c); b.S.setFromTriplets(t.begin(), t.end());
+      b.lu.compute(b.S);
+      if (b.lu.info() != Eigen::Success) throw std::runtime_error("singular eigenvector derivative system");
+    }
+  }
+  return Linearization(data);
+}
+
+int Linearization::n_cols() const { return d_->na; }
+
+// Without a seed the directions are the parameters themselves, whose sparsity saves most of the products.
+JacMap Linearization::product(const Matd* seed) const {
+  const Data& D = *d_;
+  if (seed && seed->rows() != D.na) throw std::invalid_argument("the seed needs a row for each parameter");
+  const int n = D.n, nf = int(D.free.size()), nE = D.nE, ns = D.ns, na = seed ? int(seed->cols()) : D.na;
   Matd dU;
-  auto apply = [&](const Local& L, const Matd& J, auto&& row) {  // J (local) -> dense total rows
+  std::vector<Matd> dx(seed ? D.loc.size() : 0);  // change of the inputs of each kernel
+  auto apply = [&](size_t l, const Matd& J, auto&& row) {  // J (local) -> dense total rows
+    const Local& L = D.loc[l];
+    if (seed) {
+      const Matd y = J * dx[l];
+      for (int i = 0; i < y.rows(); ++i) row(i) += y.row(i);
+      return;
+    }
     for (int j = 0; j < J.cols(); ++j) {
       if (L.cols[j] >= 0) { for (int i = 0; i < J.rows(); ++i) row(i)(L.cols[j]) += J(i, j); }
       else if (dU.size()) for (int i = 0; i < J.rows(); ++i) if (J(i, j) != 0.0) row(i) += J(i, j) * dU.row(-1 - L.cols[j]);
     }
   };
-  if (need_state) {
-    std::vector<Trip> t;
-    Matd Rp = Matd::Zero(n, na);
-    for (const Local& L : loc)
-      for (int j = 0; j < L.r.cols(); ++j) for (int i = 0; i < L.r.rows(); ++i) {
-        if (L.cols[j] >= 0) Rp(L.dofs[i], L.cols[j]) += L.r(i, j);
-        else if (L.r(i, j) != 0.0) t.emplace_back(L.dofs[i], -1 - L.cols[j], L.r(i, j));
-      }
-    for (int i = 0; i < n; ++i) { const int c = colmap[oc_[lc].F + i]; if (c >= 0) Rp(i, c) -= 1.0; }
-    SpMat KT(n, n); KT.setFromTriplets(t.begin(), t.end());
-    dU = Matd::Zero(n, na);
-    for (int i = 0; i < n; ++i) if (d_.fixed[i]) { const int c = colmap[oc_[lc].disp + i]; if (c >= 0) dU(i, c) = 1.0; }
-    const Matd full = Rp + KT * dU;
-    Matd rhs(nf, na);
-    for (int i = 0; i < nf; ++i) rhs.row(i) = -full.row(free_[i]);
-    const SpMat Kf = reduce(KT);
-    Lu lu; lu.compute(Kf);
-    if (lu.info() != Eigen::Success) throw std::runtime_error("singular tangent stiffness");
-    Matd x = lu.solve(rhs);
-    x += lu.solve(Matd(rhs - Kf * x));
-    for (int i = 0; i < nf; ++i) dU.row(free_[i]) = x.row(i);
+  auto parameter = [&](Matd& J, int i, int col, double v) {  // J.row(i) += v * d parameter
+    if (col < 0) return;
+    if (seed) J.row(i) += v * seed->row(col); else J(i, col) += v;
+  };
+  for (size_t l = 0; l < dx.size(); ++l) {
+    const Local& L = D.loc[l];
+    dx[l] = Matd::Zero(L.cols.size(), na);
+    for (size_t j = 0; j < L.cols.size(); ++j) if (L.cols[j] >= 0) dx[l].row(j) = seed->row(L.cols[j]);
   }
 
-  // 3. outputs
+  // displacements from the converged equilibrium equations
+  if (D.need_state) {
+    Matd Rp = Matd::Zero(n, na);
+    for (size_t l = 0; l < D.loc.size(); ++l) apply(l, D.loc[l].r, [&](int i) { return Rp.row(D.loc[l].dofs[i]); });
+    for (int i = 0; i < n; ++i) parameter(Rp, i, D.F[i], -1.0);
+    Matd du = Matd::Zero(n, na);
+    for (int i = 0; i < n; ++i) if (D.fixed[i]) parameter(du, i, D.disp[i], 1.0);
+    const Matd full = Rp + D.KT * du;
+    Matd rhs(nf, na);
+    for (int i = 0; i < nf; ++i) rhs.row(i) = -full.row(D.free[i]);
+    Matd x = D.lu.solve(rhs);
+    x += D.lu.solve(Matd(rhs - D.Kf * x));
+    for (int i = 0; i < nf; ++i) du.row(D.free[i]) = x.row(i);
+    dU = std::move(du);
+    for (size_t l = 0; l < dx.size(); ++l)
+      for (size_t j = 0; j < D.loc[l].cols.size(); ++j) if (D.loc[l].cols[j] < 0) dx[l].row(j) = dU.row(-1 - D.loc[l].cols[j]);
+  }
+
   JacMap out;
-  if (w_u) out["u"] = dU;
-  if (w_re) {
+  if (D.u) out["u"] = dU;
+  if (D.re) {
     Matd J = Matd::Zero(n, na);
-    for (size_t l = 0; l < loc.size(); ++l) {
-      Local& L = loc[l];
+    for (size_t l = 0; l < D.loc.size(); ++l) {
+      const Local& L = D.loc[l];
       Matd r = L.r;
+      bool any = false;
       for (int i = 0; i < r.rows(); ++i) {
-        const double keep = d_.fixed[L.dofs[i]] ? 1.0 : 0.0;  // nodal springs report their own force
-        r.row(i) *= l >= first_matrix ? keep - 1.0 : keep;
+        const double keep = D.fixed[L.dofs[i]] ? 1.0 : 0.0;  // nodal springs report their own force
+        const double f = l >= D.first_matrix ? keep - 1.0 : keep;
+        r.row(i) *= f; any = any || f != 0.0;
       }
-      apply(L, r, [&](int i) { return J.row(L.dofs[i]); });
+      if (any) apply(l, r, [&](int i) { return J.row(L.dofs[i]); });
     }
-    for (int i = 0; i < n; ++i) if (d_.fixed[i]) { const int c = colmap[oc_[lc].F + i]; if (c >= 0) J(i, c) -= 1.0; }
+    for (int i = 0; i < n; ++i) if (D.fixed[i]) parameter(J, i, D.F[i], -1.0);
     out["reactions"] = J;
   }
-  if (w_ef) {
+  if (D.ef) {
     Matd J = Matd::Zero(12 * nE, na);
-    for (int e = 0; e < nE; ++e) apply(loc[e], loc[e].Q, [&](int i) { return J.row(12 * e + i); });
+    for (int e = 0; e < nE; ++e) apply(e, D.loc[e].Q, [&](int i) { return J.row(12 * e + i); });
     out["end_forces"] = J;
   }
-  if (w_sf) {
+  if (D.sf) {
     Matd J = Matd::Zero(6 * ns * nE, na);
-    for (int e = 0; e < nE; ++e) apply(loc[e], loc[e].sF, [&](int i) { return J.row(6 * ns * e + i); });
+    for (int e = 0; e < nE; ++e) apply(e, D.loc[e].sF, [&](int i) { return J.row(6 * ns * e + i); });
     out["section_forces"] = J;
   }
-  if (w_sd) {
+  if (D.sd) {
     Matd J = Matd::Zero(6 * ns * nE, na);
-    for (int e = 0; e < nE; ++e) apply(loc[e], loc[e].sD, [&](int i) { return J.row(6 * ns * e + i); });
+    for (int e = 0; e < nE; ++e) apply(e, D.loc[e].sD, [&](int i) { return J.row(6 * ns * e + i); });
     out["section_disp"] = J;
   }
-  if (w_m) {
+  if (D.m) {  // of the undeflected structure
     Matd J = Matd::Zero(4, na);
-    for (const Local& L : loc)
-      for (int j = 0; j < L.mass.cols(); ++j) if (L.cols[j] >= 0) J.col(L.cols[j]) += L.mass.col(j);
+    for (const Local& L : D.loc)
+      for (int j = 0; j < L.mass.cols(); ++j) if (L.cols[j] >= 0) for (int i = 0; i < 4; ++i) parameter(J, i, L.cols[j], L.mass(i, j));
     out["mass"] = J;
   }
-  if (!es) return out;
+  if (!D.lam && !D.phi && !D.cp && !D.buck) return out;
 
-  // 4. eigenvalue and eigenvector derivatives
-  const int nout = es->n_requested;
-  Matd dlam = Matd::Zero(nout, na), dphi, coup;
-  if (w_phi) dphi = Matd::Zero(nout * n, na);
-  if (w_cp) coup = Matd::Zero(nout, na);
-  SpMat Af, Bf;
-  if (w_phi) { Af = reduce(stiffness(lc)); Bf = reduce(mass_matrix(lc)); }
-  for (int k = 0; k < nout; ++k) {
-    if (!w_phi && !w_cp) {  // contract with the left vector first: far less work
+  // eigenvalues and eigenvectors
+  const EigenState& es = D.es;
+  Matd dlam = Matd::Zero(D.n_out, na), dphi, coup;
+  if (D.phi) dphi = Matd::Zero(D.n_out * n, na);
+  if (D.cp) coup = Matd::Zero(D.n_out, na);
+  for (int k = 0; k < D.n_out; ++k) {
+    if (!D.phi && !D.cp) {  // contract with the left vector first: far less work
       Vec by_dof = Vec::Zero(n);
-      for (const Local& L : loc)
+      for (const Local& L : D.loc)
         for (int j = 0; j < L.G[k].cols(); ++j) {
           double v = 0;
-          for (size_t i = 0; i < L.dofs.size(); ++i) v += es->psi(L.dofs[i], k) * L.G[k](i, j);
-          if (L.cols[j] >= 0) dlam(k, L.cols[j]) += v; else by_dof(-1 - L.cols[j]) += v;
+          for (size_t i = 0; i < L.dofs.size(); ++i) v += es.psi(L.dofs[i], k) * L.G[k](i, j);
+          if (L.cols[j] >= 0) parameter(dlam, k, L.cols[j], v); else by_dof(-1 - L.cols[j]) += v;
         }
       if (dU.size()) dlam.row(k) += by_dof.transpose() * dU;
       continue;
     }
     Matd G = Matd::Zero(n, na), H = Matd::Zero(n, na);
-    for (const Local& L : loc) {
-      apply(L, L.G[k], [&](int i) { return G.row(L.dofs[i]); });
-      if (w_phi) apply(L, L.H[k], [&](int i) { return H.row(L.dofs[i]); });
+    for (size_t l = 0; l < D.loc.size(); ++l) {
+      const Local& L = D.loc[l];
+      apply(l, L.G[k], [&](int i) { return G.row(L.dofs[i]); });
+      if (D.phi) apply(l, L.H[k], [&](int i) { return H.row(L.dofs[i]); });
     }
-    dlam.row(k) = es->psi.col(k).transpose() * G;
-    IVec grp;
-    for (int j = 0; j < nmode; ++j) if (es->group[j] == es->group[k]) grp.push_back(j);
-    if (w_cp) for (int j : grp) if (j != k) coup.row(k) = coup.row(k).cwiseMax((es->psi.col(j).transpose() * G).cwiseAbs());
-    if (!w_phi) continue;
-    // bordered system: removes the null space of (K - lam M)
-    const int c = int(grp.size());
-    std::vector<Trip> t;
-    const SpMat D = Af - es->lam(k) * Bf;
-    double scale = 0;
-    for (int o = 0; o < D.outerSize(); ++o) for (SpMat::InnerIterator it(D, o); it; ++it) { t.emplace_back(it.row(), it.col(), it.value()); scale = std::max(scale, std::abs(it.value())); }
-    Matd P(nf, c);
-    for (int j = 0; j < c; ++j) for (int i = 0; i < nf; ++i) P(i, j) = es->phi(free_[i], grp[j]);
-    const Matd BP = Bf * P;
-    const double sc = scale / BP.cwiseAbs().maxCoeff();
-    for (int j = 0; j < c; ++j) for (int i = 0; i < nf; ++i) if (BP(i, j) != 0.0) {
-      t.emplace_back(i, nf + j, -sc * BP(i, j)); t.emplace_back(nf + j, i, -sc * BP(i, j));
-    }
-    SpMat S(nf + c, nf + c); S.setFromTriplets(t.begin(), t.end());
+    dlam.row(k) = es.psi.col(k).transpose() * G;
+    if (D.cp) for (int j = 0; j < int(es.group.size()); ++j)
+      if (j != k && es.group[j] == es.group[k]) coup.row(k) = coup.row(k).cwiseMax((es.psi.col(j).transpose() * G).cwiseAbs());
+    if (!D.phi) continue;
+    const auto& b = *D.mode[k];
+    const int c = int(b.group.size());
     Matd rhs(nf + c, na);
-    for (int i = 0; i < nf; ++i) rhs.row(i) = -G.row(free_[i]);
-    for (int j = 0; j < c; ++j) rhs.row(nf + j) = 0.5 * sc * (es->phi.col(grp[j]).transpose() * H);
-    Lu lu; lu.compute(S);
-    if (lu.info() != Eigen::Success) throw std::runtime_error("singular eigenvector derivative system");
-    Matd x = lu.solve(rhs);
-    x += lu.solve(Matd(rhs - S * x));
-    for (int i = 0; i < nf; ++i) dphi.row(k * n + free_[i]) = x.row(i);
+    for (int i = 0; i < nf; ++i) rhs.row(i) = -G.row(D.free[i]);
+    for (int j = 0; j < c; ++j) rhs.row(nf + j) = 0.5 * b.sc * (es.phi.col(b.group[j]).transpose() * H);
+    Matd x = b.lu.solve(rhs);
+    x += b.lu.solve(Matd(rhs - b.S * x));
+    for (int i = 0; i < nf; ++i) dphi.row(k * n + D.free[i]) = x.row(i);
   }
-  if (w_lam) out["lam"] = dlam;
-  if (w_b) out["lam_buckling"] = dlam;
-  if (w_phi) out["phi"] = dphi;
-  if (w_cp) out["mode_coupling"] = coup;
+  if (D.lam) out["lam"] = dlam;
+  if (D.buck) out["lam_buckling"] = dlam;
+  if (D.phi) out["phi"] = dphi;
+  if (D.cp) out["mode_coupling"] = coup;
   return out;
 }
 

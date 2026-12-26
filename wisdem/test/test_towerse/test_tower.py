@@ -7,6 +7,7 @@ import numpy.testing as npt
 
 import wisdem.towerse.tower as tow
 from wisdem.commonse import gravity as g
+from wisdem.test.test_fixed_bottomse.test_monopile import check_partials, check_reverse, run_component
 
 npts = 100
 myones = np.ones((npts,))
@@ -180,6 +181,30 @@ class TestTowerSE(unittest.TestCase):
         p.run_model()
         above = np.cumsum(m[::-1])[:-1][::-1]
         npt.assert_allclose(p["tower_Fz"][:, 0], -g * (100.0 * np.array([20.0, 10.0, 0.0]) + above), rtol=1e-9)
+
+    def testFramePartials(self):
+        """Derivatives of the frame against the complex step, also after the inputs have changed."""
+        n, nLC = 7, 2
+        rng = np.random.default_rng(1)
+        d, t = np.linspace(8.0, 6.0, n - 1), 0.05 * rng.uniform(0.9, 1.1, n - 1)
+        inertia = np.pi / 8 * d**3 * t
+        x = dict(section_A=np.pi * d * t, section_Asx=np.pi * d * t / 2, section_Asy=np.pi * d * t / 2, section_J0=2 * inertia)
+        x.update(section_Ixx=inertia, section_Iyy=inertia, section_E=2e11, section_G=8e10, section_rho=7850.0)
+        x["nodes_xyz"] = np.c_[np.zeros((n, 2)), np.linspace(10.0, 100.0, n)]
+        x.update(lumped_mass=1e3 * rng.uniform(1.0, 2.0, n), rna_mass=5e5, rna_cg=[-4.0, 0.2, 3.0], rna_I=[2e8, 1.5e8, 1.2e8, 1e5, 1e6, 1e4])
+        x["rna_F"] = np.array([[1.5e6], [1e5], [-5e6]]) * rng.uniform(0.7, 1.0, (3, nLC))
+        x["rna_M"] = np.array([[1e7], [2e7], [3e6]]) * rng.uniform(0.7, 1.0, (3, nLC))
+        for k, size in (("Px", -1e2), ("Py", 5e2), ("Pz", -5e3)):
+            x[k] = size * rng.uniform(0.5, 1.0, (n, nLC))
+        for geom in (True, False):
+            with self.subTest(geom=geom):
+                comp = tow.TowerFrame(n_full=n, nLC=nLC, frame3dd_opt=dict(shear=True, geom=geom))
+                p = run_component(comp, x)
+                check_partials(comp)
+                check_reverse(comp)
+                p.set_val("comp.section_A", 1.3 * x["section_A"])
+                p.run_model()
+                check_partials(comp)
 
     def testAddedMassForces(self):
         self.modeling_options["WISDEM"]["TowerSE"]["n_height"] = 3
