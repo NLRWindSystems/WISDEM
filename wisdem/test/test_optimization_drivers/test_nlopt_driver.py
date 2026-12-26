@@ -1562,7 +1562,7 @@ class TestNLoptDriver(unittest.TestCase):
     def test_maxtime(self):
         class SlowParaboloid(Paraboloid):
             def compute(self, inputs, outputs):
-                time.sleep(0.05)  # longer than the steps of the clock on Windows
+                time.sleep(1.1)  # NLopt counts whole seconds on Windows
                 super().compute(inputs, outputs)
 
         prob = om.Problem(reports=False)

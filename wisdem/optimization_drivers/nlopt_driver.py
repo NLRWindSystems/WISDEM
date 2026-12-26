@@ -165,7 +165,7 @@ class NLoptDriver(Driver):
             "maxtime",
             1.0e10,
             lower=0.0,
-            desc="Maximum time in seconds to perform optimization.",
+            desc="Maximum time in seconds to perform optimization.  On Windows NLopt only counts whole seconds.",
         )
         self.options.declare(
             "xtol",
