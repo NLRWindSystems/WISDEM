@@ -6,7 +6,7 @@ import numpy.testing as npt
 
 import wisdem.floatingse.floating_system as sys
 from wisdem.commonse import gravity as g
-from wisdem.commonse.cylinder_member import NULL, MEMMAX
+from wisdem.commonse.cylinder_member import NULL
 from wisdem.test.test_floatingse.partials import problem, set_inputs, assert_partials
 
 
@@ -23,6 +23,9 @@ class TestPlatform(unittest.TestCase):
         self.opt["WISDEM"]["FloatingSE"] = {}
         self.opt["floating"]["members"] = {}
         self.opt["floating"]["members"]["n_members"] = n_member = 6
+        self.opt["floating"]["members"]["n_height"] = [3] * n_member
+        self.opt["floating"]["members"]["n_bulkheads"] = [0] * n_member
+        self.opt["floating"]["members"]["n_axial_joints"] = [0] * n_member
         self.opt["floating"]["members"]["outer_shape"] = n_member * ["circular"]
         self.opt["floating"]["members"]["name"] = [chr(ord('a') + i) for i in range(n_member)]  # a though f
         self.opt["floating"]["rigid_bodies"] = {}
@@ -40,10 +43,11 @@ class TestPlatform(unittest.TestCase):
         self.opt["mooring"] = {}
         self.opt["mooring"]["n_attach"] = 3
 
+        self.n_max = n_max = sys.platform_sizes(self.opt)[0][0]
         for k in range(n_member):
             kname = self.opt["floating"]["members"]["name"][k]
-            self.inputs[f"member{k}_{kname}:nodes_xyz"] = NULL * np.ones((MEMMAX, 3))
-            self.inputs[f"member{k}_{kname}:nodes_r"] = NULL * np.ones(MEMMAX)
+            self.inputs[f"member{k}_{kname}:nodes_xyz"] = NULL * np.ones((n_max, 3))
+            self.inputs[f"member{k}_{kname}:nodes_r"] = NULL * np.ones(n_max)
 
         for var in [
             "D",
@@ -59,10 +63,11 @@ class TestPlatform(unittest.TestCase):
             "G",
             "TorsC",
             "sigma_y",
+            "L_bay",
         ]:
             for k in range(n_member):
                 kname = self.opt["floating"]["members"]["name"][k]
-                self.inputs[f"member{k}_{kname}:section_{var}"] = NULL * np.ones(MEMMAX)
+                self.inputs[f"member{k}_{kname}:section_{var}"] = NULL * np.ones(n_max)
 
         self.inputs["member0_a:nodes_xyz"][:2, :] = np.array([[0, 0, 0], [1, 0, 0]])
         self.inputs["member1_b:nodes_xyz"][:2, :] = np.array([[1, 0, 0], [0.5, 1, 0]])
@@ -87,6 +92,7 @@ class TestPlatform(unittest.TestCase):
             self.inputs[f"member{k}_{kname}:section_G"][:1] = 4 * k * np.ones(1) + 1
             self.inputs[f"member{k}_{kname}:section_TorsC"][:1] = 4 * k * np.ones(1) + 1
             self.inputs[f"member{k}_{kname}:section_sigma_y"][:1] = 5 * k * np.ones(1) + 1
+            self.inputs[f"member{k}_{kname}:section_L_bay"][:1] = 6 * k * np.ones(1) + 1
             self.inputs[f"member{k}_{kname}:idx_cb"] = np.array([ 0 ], dtype=np.int_)
             self.inputs[f"member{k}_{kname}:buoyancy_force"] = np.array([ 1e2 ])
             self.inputs[f"member{k}_{kname}:displacement"] = np.array([ 1e1 ])
@@ -123,6 +129,7 @@ class TestPlatform(unittest.TestCase):
 
     def testTetrahedron(self):
         myobj = sys.PlatformFrame(options=self.opt)
+        myobj.setup()
         myobj.node_mem2glob = {}
         myobj.node_glob2mem = {}
         myobj.compute(self.inputs, self.outputs, self.discrete_inputs, self.discrete_outputs)
@@ -196,6 +203,7 @@ class TestPlatform(unittest.TestCase):
 
     def testPlatformTurbineSystem(self):
         myobj = sys.PlatformFrame(options=self.opt)
+        myobj.setup()
         myobj.node_mem2glob = {}
         myobj.node_glob2mem = {}
         myobj.compute(self.inputs, self.outputs, self.discrete_inputs, self.discrete_outputs)
@@ -204,6 +212,7 @@ class TestPlatform(unittest.TestCase):
         for k in self.discrete_outputs:
             self.discrete_inputs[k] = self.discrete_outputs[k]
         myobj = sys.PlatformTurbineSystem(options=self.opt)
+        myobj.setup()
         myobj.compute(self.inputs, self.outputs)
 
         npt.assert_equal(self.outputs["system_structural_mass"], 6e3 + 1e4 + 1e3)
@@ -268,7 +277,7 @@ class TestPlatform(unittest.TestCase):
         changes = {"member0_a:nodes_xyz": xyz}
         for k, v in self.inputs.items():
             if k.startswith("member0_a:section_"):
-                changes[k] = np.where(np.arange(MEMMAX) == 1, 1.5 * v[0], v)
+                changes[k] = np.where(np.arange(self.n_max) == 1, 1.5 * v[0], v)
         before = platform["platform_elem_n1"].copy(), platform["platform_elem_n2"].copy()
         for p in (platform, system):
             set_inputs(p, changes)
@@ -285,11 +294,11 @@ class TestGroup(unittest.TestCase):
         opt["WISDEM"]["FloatingSE"] = {}
         opt["floating"]["members"] = {}
         opt["floating"]["members"]["n_members"] = n_member = 6
-        opt["floating"]["members"]["n_height"] = [2]
-        opt["floating"]["members"]["n_bulkheads"] = [4]
-        opt["floating"]["members"]["n_layers"] = [1]
-        opt["floating"]["members"]["n_ballasts"] = [0]
-        opt["floating"]["members"]["n_axial_joints"] = [1]
+        opt["floating"]["members"]["n_height"] = [2] * n_member
+        opt["floating"]["members"]["n_bulkheads"] = [4] * n_member
+        opt["floating"]["members"]["n_layers"] = [1] * n_member
+        opt["floating"]["members"]["n_ballasts"] = [0] * n_member
+        opt["floating"]["members"]["n_axial_joints"] = [1] * n_member
         opt["floating"]["members"]["outer_shape"] = n_member * ["circular"]
         opt["floating"]["members"]["name"] = [chr(ord('a') + i) for i in range(n_member)]  # a though f
         opt["floating"]["rigid_bodies"] = {}

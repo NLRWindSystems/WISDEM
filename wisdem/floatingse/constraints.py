@@ -3,7 +3,8 @@ import openmdao.api as om
 
 import wisdem.commonse.utilities as util
 from wisdem.commonse import eps, gravity
-from wisdem.commonse.cylinder_member import NULL, MEMMAX
+from wisdem.commonse.cylinder_member import NULL
+from wisdem.floatingse.floating_system import platform_sizes
 from wisdem.commonse.component import ExplicitComponent
 
 
@@ -15,6 +16,7 @@ class FloatingConstraints(ExplicitComponent):
         opt = self.options["modeling_options"]
         n_dlc = opt["WISDEM"]["n_dlc"]
         n_member = opt["floating"]["members"]["n_members"]
+        sizes, _, _ = platform_sizes(opt)
 
         self.add_input("Hsig_wave", 0.0, units="m")
         self.add_input("variable_ballast_mass", 0.0, units="kg")
@@ -25,7 +27,7 @@ class FloatingConstraints(ExplicitComponent):
         for k in range(n_member):
             kname = opt["floating"]["members"]["name"][k]
             n_ball = opt["floating"]["members"]["n_ballasts"][k]
-            self.add_input(f"member{k}_{kname}:nodes_xyz", NULL * np.ones((MEMMAX, 3)), units="m")
+            self.add_input(f"member{k}_{kname}:nodes_xyz", NULL * np.ones((sizes[k], 3)), units="m")
             self.add_input(f"member{k}_{kname}:constr_ballast_capacity", np.zeros(n_ball))
             tot_ball += n_ball
         self.add_input("platform_Iwaterx", 0.0, units="m**4")
@@ -149,7 +151,7 @@ class FloatingConstraints(ExplicitComponent):
         n_ball = 0
         for k, name in enumerate(members["name"]):
             # The last node of a member can change, so that all of them are declared
-            size = 3 * MEMMAX
+            size = self._var_rel2meta[f"member{k}_{name}:nodes_xyz"]["size"]
             self.declare_partials(margins, f"member{k}_{name}:nodes_xyz", rows=np.full(size, k), cols=np.arange(size))
             i = np.arange(members["n_ballasts"][k])
             if i.size > 0:

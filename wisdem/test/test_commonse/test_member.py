@@ -1,3 +1,4 @@
+import copy
 import unittest
 
 import numpy as np
@@ -519,162 +520,82 @@ class TestMemberComponent(unittest.TestCase):
         self.assertGreater(self.outputs["bulkhead_cost"], 2e3)
 
     def testStiff(self):
-        self.mem.add_main_sections(self.inputs, self.outputs)
-        self.mem.add_ring_stiffener_sections(self.inputs, self.outputs)
-
-        s_stiff = np.array([0.1, 0.3, 0.5, 0.7, 0.9])
-        z_stiff = 100 * s_stiff
-
+        """The rings are spread over the member, also with ghost regions and a number that is not whole."""
         Rwo = 0.5 * (10 - 2 * 0.05)
         Rwi = Rwo - 0.5
         Rfi = Rwi - 0.3
-        self.assertEqual(self.outputs["flange_spacing_ratio"], 0.1)
-        nout = np.where(self.outputs["stiffener_radius_ratio"] == NULL)[0][0]
-        self.assertEqual(nout, 5)
-        npt.assert_almost_equal(self.outputs["stiffener_radius_ratio"][nout:], NULL)
-        npt.assert_almost_equal(self.outputs["stiffener_radius_ratio"][:nout], 1 - Rfi / 5)
-        self.assertEqual(self.outputs["constr_flange_compactness"], 0.375 * np.sqrt(5) * 2 * 0.3)
-        self.assertEqual(self.outputs["constr_web_compactness"], np.sqrt(5) * 0.2 / 0.5)
-
-        # Test Mass
-        A1 = np.pi * (Rwo**2 - Rwi**2)
-        A2 = np.pi * (Rwi**2 - Rfi**2)
-        V1 = A1 * 0.2
-        V2 = A2 * 1.0
-        m1 = V1 * 1e3
-        m2 = V2 * 1e3
+        A = np.pi * 0.25 * (10.0**2 - 9.9**2)
+        m1 = np.pi * (Rwo**2 - Rwi**2) * 0.2 * 1e3
+        m2 = np.pi * (Rwi**2 - Rfi**2) * 1.0 * 1e3
         m = m1 + m2
-        f = 0.2
-        self.assertAlmostEqual(self.outputs["stiffener_mass"], m * 5)
-        self.assertAlmostEqual(self.outputs["stiffener_z_cg"], 50.0)
-        self.assertGreater(self.outputs["stiffener_cost"], 1e3)
+        I_sec = (member.I_cyl(Rwi, Rwo, 0.2, m1) + member.I_cyl(Rfi, Rwi, 1.0, m2)).flatten()
+        for spacing, s1, s2 in ((0.2, 0.0, 1.0), (0.2, 0.0, 0.9), (0.13, 0.05, 0.9)):
+            self.inputs.update(ring_stiffener_spacing=spacing, s_ghost1=s1, s_ghost2=s2)
+            self.mem.sections = member.SortedDict()
+            self.mem.add_main_sections(self.inputs, self.outputs)
+            shell = {k: copy.copy(v) for k, v in self.mem.sections.items()}
+            self.mem.add_ring_stiffener_sections(self.inputs, self.outputs)
 
-        # Test moment
-        I_web = member.I_cyl(Rwi, Rwo, 0.2, m1)
-        I_fl = member.I_cyl(Rfi, Rwi, 1.0, m2)
-        I_sec = (I_web + I_fl).flatten()
+            npt.assert_almost_equal(self.outputs["flange_spacing_ratio"], 0.02 / spacing)
+            npt.assert_almost_equal(self.outputs["stiffener_radius_ratio"], (1 - Rfi / 5) * np.ones(NPTS - 1))
+            self.assertAlmostEqual(self.outputs["constr_flange_compactness"], 0.375 * np.sqrt(5) * 2 * 0.3)
+            self.assertAlmostEqual(self.outputs["constr_web_compactness"], np.sqrt(5) * 0.2 / 0.5)
+            self.assertAlmostEqual(self.mem.L_bay, 100 * spacing)
 
-        I = np.zeros(6)
-        I[0] = np.sum(I_sec[0] + m * z_stiff**2.0)
-        I[1] = I[0]
-        I[2] = 5 * I_sec[2]
-        npt.assert_almost_equal(self.outputs["stiffener_I_base"], I)
+            n = (s2 - s1) / spacing
+            npt.assert_allclose(self.outputs["stiffener_mass"], m * n)
+            npt.assert_allclose(self.outputs["stiffener_z_cg"], 50.0 * (s1 + s2))
+            self.assertGreater(self.outputs["stiffener_cost"], 1e3)
+            I = np.r_[np.ones(2) * (n * I_sec[0] + m / spacing / 100 * 1e6 * (s2**3 - s1**3) / 3), n * I_sec[2], np.zeros(3)]
+            npt.assert_allclose(self.outputs["stiffener_I_base"], I)
 
-        s_full = self.inputs["s_full"]
-        key = list(self.mem.sections.keys())
-        stiffs = np.array([[0.095, 0.105], [0.295, 0.305], [0.495, 0.505], [0.695, 0.705], [0.895, 0.905]])
-        expect = np.unique(np.r_[s_full, stiffs.flatten()])
-        npt.assert_almost_equal(key, expect)
-        for k in key:
-            instiff = np.any(np.logical_and(k >= stiffs[:, 0], k < stiffs[:, 1]))
-            if instiff:
-                a = f * A1 + A2 + np.pi * 0.25 * (10.0**2 - 9.9**2)
-                self.assertAlmostEqual(self.mem.sections[k].A, a)
-                self.assertGreater(self.mem.sections[k].Ixx, np.pi * (10.0**4 - 9.9**4) / 64)
-                self.assertGreater(self.mem.sections[k].Iyy, np.pi * (10.0**4 - 9.9**4) / 64)
-                self.assertGreater(self.mem.sections[k].J0, 2 * np.pi * (10.0**4 - 9.9**4) / 64)
-                self.assertAlmostEqual(self.mem.sections[k].t, 5 - np.sqrt(25 - a / np.pi))
-            elif k == 1.0:
-                self.assertEqual(self.mem.sections[k], None)
-                continue
-            else:
-                self.assertAlmostEqual(self.mem.sections[k].A, np.pi * 0.25 * (10.0**2 - 9.9**2))
-                self.assertAlmostEqual(self.mem.sections[k].Ixx, np.pi * (10.0**4 - 9.9**4) / 64)
-                self.assertAlmostEqual(self.mem.sections[k].Iyy, np.pi * (10.0**4 - 9.9**4) / 64)
-                self.assertAlmostEqual(self.mem.sections[k].J0, 2 * np.pi * (10.0**4 - 9.9**4) / 64)
-                self.assertAlmostEqual(self.mem.sections[k].t, 0.05)
-
-            self.assertAlmostEqual(self.mem.sections[k].D, 10.0)
-            self.assertAlmostEqual(self.mem.sections[k].rho, 1.1 * 1e3)
-            self.assertAlmostEqual(self.mem.sections[k].E, 1e6)
-            self.assertAlmostEqual(self.mem.sections[k].G, 1e5)
-            self.assertAlmostEqual(self.mem.sections[k].sigy, 2e5)
-
-    def testStiffWithGhost(self):
-        self.inputs["s_ghost1"] = 0.0
-        self.inputs["s_ghost2"] = 0.9
-        self.mem.add_main_sections(self.inputs, self.outputs)
-        self.mem.add_ring_stiffener_sections(self.inputs, self.outputs)
-
-        s_stiff = np.array([0.1, 0.3, 0.5, 0.7])
-        z_stiff = 100 * s_stiff
-
-        Rwo = 0.5 * (10 - 2 * 0.05)
-        Rwi = Rwo - 0.5
-        Rfi = Rwi - 0.3
-        self.assertEqual(self.outputs["flange_spacing_ratio"], 0.1)
-        nout = np.where(self.outputs["stiffener_radius_ratio"] == NULL)[0][0]
-        self.assertEqual(nout, 4)
-        npt.assert_almost_equal(self.outputs["stiffener_radius_ratio"][nout:], NULL)
-        npt.assert_almost_equal(self.outputs["stiffener_radius_ratio"][:nout], 1 - Rfi / 5)
-        self.assertEqual(self.outputs["constr_flange_compactness"], 0.375 * np.sqrt(5) * 2 * 0.3)
-        self.assertEqual(self.outputs["constr_web_compactness"], np.sqrt(5) * 0.2 / 0.5)
-
-        # Test Mass
-        A1 = np.pi * (Rwo**2 - Rwi**2)
-        A2 = np.pi * (Rwi**2 - Rfi**2)
-        V1 = A1 * 0.2
-        V2 = A2 * 1.0
-        m1 = V1 * 1e3
-        m2 = V2 * 1e3
-        m = m1 + m2
-        f = 0.2
-        self.assertAlmostEqual(self.outputs["stiffener_mass"], m * 4)
-        self.assertAlmostEqual(self.outputs["stiffener_z_cg"], s_stiff.mean() * 100)
-        self.assertGreater(self.outputs["stiffener_cost"], 1e3)
-
-        # Test moment
-        I_web = member.I_cyl(Rwi, Rwo, 0.2, m1)
-        I_fl = member.I_cyl(Rfi, Rwi, 1.0, m2)
-        I_sec = (I_web + I_fl).flatten()
-
-        I = np.zeros(6)
-        I[0] = np.sum(I_sec[0] + m * z_stiff**2.0)
-        I[1] = I[0]
-        I[2] = 4 * I_sec[2]
-        npt.assert_almost_equal(self.outputs["stiffener_I_base"], I)
-
-        s_full = self.inputs["s_full"]
-        key = list(self.mem.sections.keys())
-        stiffs = np.array([[0.095, 0.105], [0.295, 0.305], [0.495, 0.505], [0.695, 0.705]])
-        expect = np.unique(np.r_[s_full, 0.9, stiffs.flatten()])
-        npt.assert_almost_equal(key, expect)
-        for k in key:
-            instiff = np.any(np.logical_and(k >= stiffs[:, 0], k < stiffs[:, 1]))
-            if instiff:
-                a = f * A1 + A2 + np.pi * 0.25 * (10.0**2 - 9.9**2)
-                self.assertAlmostEqual(self.mem.sections[k].A, a)
-                self.assertGreater(self.mem.sections[k].Ixx, np.pi * (10.0**4 - 9.9**4) / 64)
-                self.assertGreater(self.mem.sections[k].Iyy, np.pi * (10.0**4 - 9.9**4) / 64)
-                self.assertGreater(self.mem.sections[k].J0, 2 * np.pi * (10.0**4 - 9.9**4) / 64)
-                self.assertAlmostEqual(self.mem.sections[k].t, 5 - np.sqrt(25 - a / np.pi))
-                self.assertAlmostEqual(self.mem.sections[k].D, 10.0)
-            elif k == 1.0:
-                self.assertEqual(self.mem.sections[k], None)
-                continue
-            else:
-                if k < 0.9:
-                    self.assertAlmostEqual(self.mem.sections[k].A, np.pi * 0.25 * (10.0**2 - 9.9**2))
-                    self.assertAlmostEqual(self.mem.sections[k].Ixx, np.pi * (10.0**4 - 9.9**4) / 64)
-                    self.assertAlmostEqual(self.mem.sections[k].Iyy, np.pi * (10.0**4 - 9.9**4) / 64)
-                    self.assertAlmostEqual(self.mem.sections[k].J0, 2 * np.pi * (10.0**4 - 9.9**4) / 64)
-                    self.assertAlmostEqual(self.mem.sections[k].t, 0.05)
-                    self.assertAlmostEqual(self.mem.sections[k].rho, 1.1 * 1e3)
-                    self.assertAlmostEqual(self.mem.sections[k].E, 1e6)
-                    self.assertAlmostEqual(self.mem.sections[k].G, 1e5)
-                    self.assertAlmostEqual(self.mem.sections[k].sigy, 2e5)
-                    self.assertAlmostEqual(self.mem.sections[k].D, 10.0)
+            # No new nodes, and only the density of the sections changes, by the mass with outfitting
+            self.assertEqual(list(self.mem.sections), list(shell))
+            for k, before in shell.items():
+                section = self.mem.sections[k]
+                if k == 1.0:
+                    self.assertEqual(section, None)
+                    continue
+                for name in ("D", "t", "A", "Asx", "Ixx", "Iyy", "J0", "E", "G", "sigy"):
+                    self.assertEqual(getattr(section, name), getattr(before, name))
+                if s1 <= k < s2:
+                    npt.assert_allclose(section.rho, 1.1 * (1e3 + m / (spacing * 100) / A))
                 else:
-                    self.assertAlmostEqual(self.mem.sections[k].A, 0.01)
-                    self.assertAlmostEqual(self.mem.sections[k].Ixx, 0.01)
-                    self.assertAlmostEqual(self.mem.sections[k].Iyy, 0.01)
-                    self.assertAlmostEqual(self.mem.sections[k].J0, 0.01)
-                    self.assertAlmostEqual(self.mem.sections[k].t, 0.01)
-                    self.assertAlmostEqual(self.mem.sections[k].rho, 0.01)
-                    self.assertAlmostEqual(self.mem.sections[k].E, 1e8)
-                    self.assertAlmostEqual(self.mem.sections[k].G, 1e7)
-                    self.assertAlmostEqual(self.mem.sections[k].sigy, 2e7)
-                    self.assertAlmostEqual(self.mem.sections[k].D, 0.01)
+                    self.assertEqual(section.rho, before.rho)
+
+        self.inputs["ring_stiffener_spacing"] = 0.0
+        self.mem.add_main_sections(self.inputs, self.outputs)
+        self.mem.add_ring_stiffener_sections(self.inputs, self.outputs)
+        for k in ("mass", "z_cg", "cost", "I_base", "radius_ratio"):
+            npt.assert_array_equal(self.outputs["stiffener_" + k], 0.0)
+        self.assertEqual(self.mem.L_bay, 100.0)
+
+    def testStiffSpacing(self):
+        """Mass and nodes do not jump where another ring fits, and the mass of the sections is that of the member."""
+        mass, nodes = [], []
+        self.inputs["outfitting_full"] = secones
+        self.inputs["outer_diameter_full"] = np.linspace(10.0, 8.0, NPTS)
+        for spacing in (0.1001, 0.1, 0.0999, 0.05):
+            self.inputs["ring_stiffener_spacing"] = spacing
+            self.mem.compute(self.inputs, self.outputs)
+            mass.append(self.outputs["stiffener_mass"] * spacing)
+            nodes.append(np.sum(self.outputs["s_all"] != NULL))
+            density = [(s1 - s0) * self.mem.sections[s0].rho * self.mem.sections[s0].A for s0, s1 in zip(self.mem.sections, list(self.mem.sections)[1:])]
+            self.inputs["ring_stiffener_spacing"] = 0.0
+            without = self.outputs["stiffener_mass"]
+            self.mem.compute(self.inputs, self.outputs)
+            shell = [(s1 - s0) * self.mem.sections[s0].rho * self.mem.sections[s0].A for s0, s1 in zip(self.mem.sections, list(self.mem.sections)[1:])]
+            npt.assert_allclose(100.0 * (sum(density) - sum(shell)), without)
+        npt.assert_allclose(mass, mass[0])
+        self.assertEqual(len(set(nodes)), 1)
+
+    def testSizes(self):
+        """The arrays are long enough if all nodes are at different places, and always end with NULL."""
+        self.inputs["bulkhead_grid"] = np.array([0.031, 0.083, 0.161, 0.477, 0.881, 0.953])
+        self.inputs["bulkhead_thickness"] = 0.1 * np.ones(6)
+        self.inputs["s_ghost1"], self.inputs["s_ghost2"] = 0.013, 0.987
+        self.mem.compute(self.inputs, self.outputs)
+        self.assertEqual(np.flatnonzero(self.outputs["s_all"] == NULL)[0], self.mem.n_max - 1)
 
     def testBallast(self):
         self.mem.add_main_sections(self.inputs, self.outputs)
@@ -815,28 +736,17 @@ class TestMemberComponent(unittest.TestCase):
 
     def testCompute(self):
         self.mem.compute(self.inputs, self.outputs)
-        # 2 points added for bulkheads and stiffeners
+        # 2 points added for bulkheads, and none for stiffeners
         # Bulkheads at 0,1 only get 1 new point
         nbulk = len(self.inputs["bulkhead_grid"])
         s_all = self.outputs["s_all"]
         nout = np.where(s_all == NULL)[0][0]
-        self.assertEqual(nout, NPTS + 3 + 2 * nbulk - 2 + 2 * 5)
+        self.assertEqual(nout, NPTS + 3 + 2 * nbulk - 2)
 
     def testUserMass(self):
         self.inputs["total_mass_user"] = 123456.0
         self.mem.compute(self.inputs, self.outputs)
         self.assertEqual(self.outputs["total_mass"], 123456.0)
-
-    def testDeconflict(self):
-        self.inputs["bulkhead_grid"] = np.array([0.0, 0.1, 1.0])
-        self.mem.add_main_sections(self.inputs, self.outputs)
-        self.mem.add_ring_stiffener_sections(self.inputs, self.outputs)
-
-        s_full = self.inputs["s_full"]
-        key = list(self.mem.sections.keys())
-        stiffs = np.array([[0.075, 0.085], [0.295, 0.305], [0.495, 0.505], [0.695, 0.705], [0.895, 0.905]])
-        expect = np.unique(np.r_[s_full, stiffs.flatten()])
-        npt.assert_almost_equal(key, expect)
 
 
 class TestHydro(unittest.TestCase):
@@ -957,20 +867,21 @@ class TestGlobal2Member(unittest.TestCase):
     def testMemax(self):
         n_height = 4
         npts = member.get_nfull(n_height)
-        myobj = member.Global2MemberLoads(n_full=npts, memmax=True)
+        n_max = 2 * npts + 5
+        myobj = member.Global2MemberLoads(n_full=npts, memmax=n_max)
 
         inputs = {}
         outputs = {}
         inputs["s_full"] = np.linspace(0, 1.0, npts)
-        inputs["s_all"] = NULL * np.ones(member.MEMMAX)
+        inputs["s_all"] = NULL * np.ones(n_max)
         inputs["s_all"][: 2 * npts] = np.linspace(0, 1.0, 2 * npts)
         inputs["joint1"] = np.zeros(3)
         inputs["joint2"] = np.r_[np.zeros(2), 1e2]
 
-        Px = NULL * np.ones(member.MEMMAX)
-        Py = NULL * np.ones(member.MEMMAX)
-        Pz = NULL * np.ones(member.MEMMAX)
-        qdyn = NULL * np.ones(member.MEMMAX)
+        Px = NULL * np.ones(n_max)
+        Py = NULL * np.ones(n_max)
+        Pz = NULL * np.ones(n_max)
+        qdyn = NULL * np.ones(n_max)
         inputs["Px_global"] = np.zeros(npts)
         inputs["Py_global"] = np.zeros(npts)
         inputs["Pz_global"] = np.ones(npts)
@@ -1117,7 +1028,7 @@ class TestPartials(unittest.TestCase):
             bulkhead_thickness=[0.05, 0.06, 0.04], ballast_grid=[[0.0, 0.25], [0.25, 0.5]], ballast_density=[2600.0, 1025.0],
             ballast_volume=[100.0, 0.0], ballast_unit_cost=[0.1, 0.0],
         )  # fmt: skip
-        ring = dict(web_height=0.5, web_thickness=0.02, flange_width=0.4, flange_thickness=0.03, spacing=0.13)  # no ring at a bulkhead
+        ring = dict(web_height=0.5, web_thickness=0.02, flange_width=0.4, flange_thickness=0.03, spacing=0.13)
         circular = {"ring_stiffener_" + k: v for k, v in ring.items()}
         circular.update(outer_diameter_full=np.linspace(10.0, 8.0, n))
         rectangular = dict(side_length_a_full=np.linspace(10.0, 8.0, n), side_length_b_full=np.linspace(6.0, 7.0, n))
@@ -1170,12 +1081,12 @@ class TestPartials(unittest.TestCase):
     def testLoads(self):
         rng = np.random.default_rng(4)
         n = 4
-        s_all = NULL * np.ones(member.MEMMAX)
+        s_all = NULL * np.ones(10)
         s_all[:7] = [0.0, 0.1, 0.3, 0.45, 0.6, 0.9, 1.0]
         loads = {k + "_global": rng.uniform(-1e3, 1e3, n) for k in ("Px", "Py", "Pz", "qdyn")}
         for joint2 in ([4.0, -3.0, 20.0], [9.0, 2.0, -30.0], [-9.0, 2.1, -30.0]):  # any direction, along x, and close to -x
             inputs = dict(joint1=[1.0, 2.0, -30.0], joint2=joint2, s_full=[0.0, 0.3, 0.7, 1.0], **loads)
-            self.check(member.Global2MemberLoads(n_full=n, memmax=True), s_all=s_all, **inputs)
+            self.check(member.Global2MemberLoads(n_full=n, memmax=10), s_all=s_all, **inputs)
             self.check(member.Global2MemberLoads(n_full=n), **inputs)
         for n_dlc in (1, 2):
             self.check(member.LoadMux(n_full=n, n_dlc=n_dlc))

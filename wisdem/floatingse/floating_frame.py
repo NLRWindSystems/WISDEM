@@ -6,10 +6,10 @@ import wisdem.commonse.utilization_dnvgl as util_dnvgl
 import wisdem.commonse.utilization_constraints as util_con
 import wisdem.commonse.utilization_eurocode as util_euro
 from wisdem.commonse import NFREQ, gravity
-from wisdem.commonse.cylinder_member import NULL, MEMMAX, GHOST_SIZE, MemberLoads, get_nfull
+from wisdem.commonse.cylinder_member import NULL, GHOST_SIZE, MemberLoads, get_nfull
 from wisdem.commonse.component import STEP, ExplicitComponent
 from wisdem.commonse.frame import SECTION, Links, ModeShapes, frame_model, mass_about_node
-from wisdem.floatingse.floating_system import NELEM_MAX, NNODES_MAX, Entries, NumberedComponent, member_names
+from wisdem.floatingse.floating_system import Entries, NumberedComponent, member_names, platform_sizes
 
 # Columns of the forces at the second end of the elements in gradframe, and their signs, for the outputs of FrameAnalysis
 FORCES = {"Fz": (6, 1.0), "Vx": (8, -1.0), "Vy": (7, 1.0), "Mxx": (11, -1.0), "Myy": (10, 1.0), "Mzz": (9, 1.0)}
@@ -24,23 +24,24 @@ class PlatformLoads(NumberedComponent):
 
     def setup(self):
         opt = self.options["options"]
+        sizes, _, self.n_elem = platform_sizes(opt)
         n_dlc = opt["WISDEM"]["n_dlc"]
         n_member = opt["floating"]["members"]["n_members"]
 
         for k in range(n_member):
             kname = opt["floating"]["members"]["name"][k]
-            self.add_input(f"member{k}_{kname}:Px", np.zeros((MEMMAX, n_dlc)), units="N/m")
-            self.add_input(f"member{k}_{kname}:Py", np.zeros((MEMMAX, n_dlc)), units="N/m")
-            self.add_input(f"member{k}_{kname}:Pz", np.zeros((MEMMAX, n_dlc)), units="N/m")
-            self.add_input(f"member{k}_{kname}:qdyn", np.zeros((MEMMAX, n_dlc)), units="Pa")
+            self.add_input(f"member{k}_{kname}:Px", np.zeros((sizes[k], n_dlc)), units="N/m")
+            self.add_input(f"member{k}_{kname}:Py", np.zeros((sizes[k], n_dlc)), units="N/m")
+            self.add_input(f"member{k}_{kname}:Pz", np.zeros((sizes[k], n_dlc)), units="N/m")
+            self.add_input(f"member{k}_{kname}:qdyn", np.zeros((sizes[k], n_dlc)), units="Pa")
 
-        self.add_output("platform_elem_Px1", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
-        self.add_output("platform_elem_Px2", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
-        self.add_output("platform_elem_Py1", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
-        self.add_output("platform_elem_Py2", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
-        self.add_output("platform_elem_Pz1", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
-        self.add_output("platform_elem_Pz2", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
-        self.add_output("platform_elem_qdyn", NULL * np.ones((NELEM_MAX, n_dlc)), units="Pa")
+        self.add_output("platform_elem_Px1", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
+        self.add_output("platform_elem_Px2", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
+        self.add_output("platform_elem_Py1", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
+        self.add_output("platform_elem_Py2", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
+        self.add_output("platform_elem_Pz1", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
+        self.add_output("platform_elem_Pz2", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
+        self.add_output("platform_elem_qdyn", NULL * np.ones((self.n_elem, n_dlc)), units="Pa")
 
     def compute(self, inputs, outputs):
         # Load in number of members
@@ -86,13 +87,13 @@ class PlatformLoads(NumberedComponent):
 
         # Store outputs
         nelem = elem_qdyn.shape[0]
-        outputs["platform_elem_Px1"] = NULL * np.ones((NELEM_MAX, n_dlc))
-        outputs["platform_elem_Px2"] = NULL * np.ones((NELEM_MAX, n_dlc))
-        outputs["platform_elem_Py1"] = NULL * np.ones((NELEM_MAX, n_dlc))
-        outputs["platform_elem_Py2"] = NULL * np.ones((NELEM_MAX, n_dlc))
-        outputs["platform_elem_Pz1"] = NULL * np.ones((NELEM_MAX, n_dlc))
-        outputs["platform_elem_Pz2"] = NULL * np.ones((NELEM_MAX, n_dlc))
-        outputs["platform_elem_qdyn"] = NULL * np.ones((NELEM_MAX, n_dlc))
+        outputs["platform_elem_Px1"] = NULL * np.ones((self.n_elem, n_dlc))
+        outputs["platform_elem_Px2"] = NULL * np.ones((self.n_elem, n_dlc))
+        outputs["platform_elem_Py1"] = NULL * np.ones((self.n_elem, n_dlc))
+        outputs["platform_elem_Py2"] = NULL * np.ones((self.n_elem, n_dlc))
+        outputs["platform_elem_Pz1"] = NULL * np.ones((self.n_elem, n_dlc))
+        outputs["platform_elem_Pz2"] = NULL * np.ones((self.n_elem, n_dlc))
+        outputs["platform_elem_qdyn"] = NULL * np.ones((self.n_elem, n_dlc))
 
         outputs["platform_elem_Px1"][:nelem, :] = elem_Px1
         outputs["platform_elem_Px2"][:nelem, :] = elem_Px2
@@ -137,6 +138,7 @@ class FrameAnalysis(NumberedComponent):
 
     def setup(self):
         opt = self.options["options"]
+        _, self.n_node, self.n_elem = platform_sizes(opt)
         n_attach = opt["mooring"]["n_attach"]
         n_dlc = opt["WISDEM"]["n_dlc"]
 
@@ -144,31 +146,31 @@ class FrameAnalysis(NumberedComponent):
         self.add_input("platform_hull_center_of_mass", np.zeros(3), units="m")
         self.add_input("platform_added_mass", np.zeros(6), units="kg")
 
-        self.add_input("platform_nodes", NULL * np.ones((NNODES_MAX, 3)), units="m")
-        self.add_input("platform_Fnode", NULL * np.ones((NNODES_MAX, 3)), units="N")
-        self.add_input("platform_Rnode", NULL * np.ones(NNODES_MAX), units="m")
-        self.add_input("platform_elem_n1", NULL * np.ones(NELEM_MAX, dtype=np.int_))
-        self.add_input("platform_elem_n2", NULL * np.ones(NELEM_MAX, dtype=np.int_))
-        # self.add_input("platform_elem_D", NULL * np.ones(NELEM_MAX), units="m") # Not used
-        self.add_input("platform_elem_t", NULL * np.ones(NELEM_MAX), units="m")
-        self.add_input("platform_elem_L", NULL * np.ones(NELEM_MAX), units="m")
-        self.add_input("platform_elem_A", NULL * np.ones(NELEM_MAX), units="m**2")
-        self.add_input("platform_elem_Asx", NULL * np.ones(NELEM_MAX), units="m**2")
-        self.add_input("platform_elem_Asy", NULL * np.ones(NELEM_MAX), units="m**2")
-        self.add_input("platform_elem_Ixx", NULL * np.ones(NELEM_MAX), units="kg*m**2")
-        self.add_input("platform_elem_Iyy", NULL * np.ones(NELEM_MAX), units="kg*m**2")
-        self.add_input("platform_elem_J0", NULL * np.ones(NELEM_MAX), units="kg*m**2")
-        self.add_input("platform_elem_rho", NULL * np.ones(NELEM_MAX), units="kg/m**3")
-        self.add_input("platform_elem_E", NULL * np.ones(NELEM_MAX), units="Pa")
-        self.add_input("platform_elem_G", NULL * np.ones(NELEM_MAX), units="Pa")
-        self.add_input("platform_elem_TorsC", NULL * np.ones(NELEM_MAX), units="m**3")
+        self.add_input("platform_nodes", NULL * np.ones((self.n_node, 3)), units="m")
+        self.add_input("platform_Fnode", NULL * np.ones((self.n_node, 3)), units="N")
+        self.add_input("platform_Rnode", NULL * np.ones(self.n_node), units="m")
+        self.add_input("platform_elem_n1", NULL * np.ones(self.n_elem, dtype=np.int_))
+        self.add_input("platform_elem_n2", NULL * np.ones(self.n_elem, dtype=np.int_))
+        # self.add_input("platform_elem_D", NULL * np.ones(self.n_elem), units="m") # Not used
+        self.add_input("platform_elem_t", NULL * np.ones(self.n_elem), units="m")
+        self.add_input("platform_elem_L", NULL * np.ones(self.n_elem), units="m")
+        self.add_input("platform_elem_A", NULL * np.ones(self.n_elem), units="m**2")
+        self.add_input("platform_elem_Asx", NULL * np.ones(self.n_elem), units="m**2")
+        self.add_input("platform_elem_Asy", NULL * np.ones(self.n_elem), units="m**2")
+        self.add_input("platform_elem_Ixx", NULL * np.ones(self.n_elem), units="kg*m**2")
+        self.add_input("platform_elem_Iyy", NULL * np.ones(self.n_elem), units="kg*m**2")
+        self.add_input("platform_elem_J0", NULL * np.ones(self.n_elem), units="kg*m**2")
+        self.add_input("platform_elem_rho", NULL * np.ones(self.n_elem), units="kg/m**3")
+        self.add_input("platform_elem_E", NULL * np.ones(self.n_elem), units="Pa")
+        self.add_input("platform_elem_G", NULL * np.ones(self.n_elem), units="Pa")
+        self.add_input("platform_elem_TorsC", NULL * np.ones(self.n_elem), units="m**3")
 
-        self.add_input("platform_elem_Px1", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
-        self.add_input("platform_elem_Px2", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
-        self.add_input("platform_elem_Py1", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
-        self.add_input("platform_elem_Py2", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
-        self.add_input("platform_elem_Pz1", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
-        self.add_input("platform_elem_Pz2", NULL * np.ones((NELEM_MAX, n_dlc)), units="N/m")
+        self.add_input("platform_elem_Px1", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
+        self.add_input("platform_elem_Px2", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
+        self.add_input("platform_elem_Py1", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
+        self.add_input("platform_elem_Py2", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
+        self.add_input("platform_elem_Pz1", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
+        self.add_input("platform_elem_Pz2", NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
 
         self.add_input("transition_node", np.zeros(3), units="m")
         self.add_input("transition_piece_mass", 0.0, units="kg")
@@ -184,12 +186,12 @@ class FrameAnalysis(NumberedComponent):
 
         self.add_output("platform_base_F", np.zeros((3, n_dlc)), units="N")
         self.add_output("platform_base_M", np.zeros((3, n_dlc)), units="N*m")
-        self.add_output("platform_Fz", NULL * np.ones((NELEM_MAX, n_dlc)), units="N")
-        self.add_output("platform_Vx", NULL * np.ones((NELEM_MAX, n_dlc)), units="N")
-        self.add_output("platform_Vy", NULL * np.ones((NELEM_MAX, n_dlc)), units="N")
-        self.add_output("platform_Mxx", NULL * np.ones((NELEM_MAX, n_dlc)), units="N*m")
-        self.add_output("platform_Myy", NULL * np.ones((NELEM_MAX, n_dlc)), units="N*m")
-        self.add_output("platform_Mzz", NULL * np.ones((NELEM_MAX, n_dlc)), units="N*m")
+        self.add_output("platform_Fz", NULL * np.ones((self.n_elem, n_dlc)), units="N")
+        self.add_output("platform_Vx", NULL * np.ones((self.n_elem, n_dlc)), units="N")
+        self.add_output("platform_Vy", NULL * np.ones((self.n_elem, n_dlc)), units="N")
+        self.add_output("platform_Mxx", NULL * np.ones((self.n_elem, n_dlc)), units="N*m")
+        self.add_output("platform_Myy", NULL * np.ones((self.n_elem, n_dlc)), units="N*m")
+        self.add_output("platform_Mzz", NULL * np.ones((self.n_elem, n_dlc)), units="N*m")
 
     def topology(self, inputs):
         """Numbers of nodes and elements, nodes of each element, and the nodes with the masses and with the fairleads."""
@@ -239,7 +241,7 @@ class FrameAnalysis(NumberedComponent):
         model = self.model(inputs)
         outputs["platform_base_F"], outputs["platform_base_M"] = np.zeros((3, n_dlc)), np.zeros((3, n_dlc))
         for name in FORCES:
-            outputs["platform_" + name] = NULL * np.ones((NELEM_MAX, n_dlc))
+            outputs["platform_" + name] = NULL * np.ones((self.n_elem, n_dlc))
         for k in range(n_dlc):
             static = model.static(k)
             total = static.reactions.sum(axis=0)  # zero at the nodes without support
@@ -592,46 +594,50 @@ class FloatingPost(NumberedComponent):
 
     Circular members have a diameter and zeros for the side lengths, and rectangular members the other way around.  The
     stiff connections inside of joints are not real structure: they pass all checks with a utilization of zero.  Buckling
-    is checked for each member with the sum of the lengths of its elements outside of joints.
+    is checked for each member with the sum of the lengths of its elements outside of joints.  The shell of an element buckles
+    over its length, or over the distance between ring stiffeners if that is shorter.
     """
 
     def initialize(self):
         self.options.declare("options")
         self.options.declare("shape", default=None)
         self.options.declare("n_dlc")
+        self.options.declare("n_elem")
 
     def setup(self):
         n_dlc = self.options["n_dlc"]
+        n_elem = self.options["n_elem"]
 
-        self.add_input("platform_elem_L", NULL * np.ones(NELEM_MAX), units="m")
-        self.add_input("platform_elem_D", NULL * np.ones(NELEM_MAX), units="m")
-        self.add_input("platform_elem_a", NULL * np.ones(NELEM_MAX), units="m")
-        self.add_input("platform_elem_b", NULL * np.ones(NELEM_MAX), units="m")
-        self.add_input("platform_elem_t", NULL * np.ones(NELEM_MAX), units="m")
-        self.add_input("platform_elem_A", NULL * np.ones(NELEM_MAX), units="m**2")
-        self.add_input("platform_elem_Asx", NULL * np.ones(NELEM_MAX), units="m**2")
-        self.add_input("platform_elem_Asy", NULL * np.ones(NELEM_MAX), units="m**2")
-        self.add_input("platform_elem_Ixx", NULL * np.ones(NELEM_MAX), units="kg*m**2")
-        self.add_input("platform_elem_Iyy", NULL * np.ones(NELEM_MAX), units="kg*m**2")
-        self.add_input("platform_elem_J0", NULL * np.ones(NELEM_MAX), units="kg*m**2")
-        self.add_input("platform_elem_E", NULL * np.ones(NELEM_MAX), units="Pa")
-        self.add_input("platform_elem_G", NULL * np.ones(NELEM_MAX), units="Pa")
-        self.add_input("platform_elem_TorsC", NULL * np.ones(NELEM_MAX), units="m**3")
-        self.add_input("platform_elem_sigma_y", NULL * np.ones(NELEM_MAX), units="Pa")
-        self.add_discrete_input("platform_elem_memid", [-1] * NELEM_MAX)
-        self.add_input("platform_elem_qdyn", NULL * np.ones((NELEM_MAX, n_dlc)), units="Pa")
+        self.add_input("platform_elem_L", NULL * np.ones(n_elem), units="m")
+        self.add_input("platform_elem_D", NULL * np.ones(n_elem), units="m")
+        self.add_input("platform_elem_a", NULL * np.ones(n_elem), units="m")
+        self.add_input("platform_elem_b", NULL * np.ones(n_elem), units="m")
+        self.add_input("platform_elem_t", NULL * np.ones(n_elem), units="m")
+        self.add_input("platform_elem_A", NULL * np.ones(n_elem), units="m**2")
+        self.add_input("platform_elem_Asx", NULL * np.ones(n_elem), units="m**2")
+        self.add_input("platform_elem_Asy", NULL * np.ones(n_elem), units="m**2")
+        self.add_input("platform_elem_Ixx", NULL * np.ones(n_elem), units="kg*m**2")
+        self.add_input("platform_elem_Iyy", NULL * np.ones(n_elem), units="kg*m**2")
+        self.add_input("platform_elem_J0", NULL * np.ones(n_elem), units="kg*m**2")
+        self.add_input("platform_elem_E", NULL * np.ones(n_elem), units="Pa")
+        self.add_input("platform_elem_G", NULL * np.ones(n_elem), units="Pa")
+        self.add_input("platform_elem_TorsC", NULL * np.ones(n_elem), units="m**3")
+        self.add_input("platform_elem_sigma_y", NULL * np.ones(n_elem), units="Pa")
+        self.add_input("platform_elem_L_bay", NULL * np.ones(n_elem), units="m")
+        self.add_discrete_input("platform_elem_memid", [-1] * n_elem)
+        self.add_input("platform_elem_qdyn", NULL * np.ones((n_elem, n_dlc)), units="Pa")
 
         # Processed Frame3DD/OpenFAST outputs
-        self.add_input("platform_Fz", NULL * np.ones((NELEM_MAX, n_dlc)), units="N")
-        self.add_input("platform_Vx", NULL * np.ones((NELEM_MAX, n_dlc)), units="N")
-        self.add_input("platform_Vy", NULL * np.ones((NELEM_MAX, n_dlc)), units="N")
-        self.add_input("platform_Mxx", NULL * np.ones((NELEM_MAX, n_dlc)), units="N*m")
-        self.add_input("platform_Myy", NULL * np.ones((NELEM_MAX, n_dlc)), units="N*m")
-        self.add_input("platform_Mzz", NULL * np.ones((NELEM_MAX, n_dlc)), units="N*m")
+        self.add_input("platform_Fz", NULL * np.ones((n_elem, n_dlc)), units="N")
+        self.add_input("platform_Vx", NULL * np.ones((n_elem, n_dlc)), units="N")
+        self.add_input("platform_Vy", NULL * np.ones((n_elem, n_dlc)), units="N")
+        self.add_input("platform_Mxx", NULL * np.ones((n_elem, n_dlc)), units="N*m")
+        self.add_input("platform_Myy", NULL * np.ones((n_elem, n_dlc)), units="N*m")
+        self.add_input("platform_Mzz", NULL * np.ones((n_elem, n_dlc)), units="N*m")
 
-        self.add_output("constr_platform_stress", NULL * np.ones((NELEM_MAX, n_dlc)))
-        self.add_output("constr_platform_shell_buckling", NULL * np.ones((NELEM_MAX, n_dlc)))
-        self.add_output("constr_platform_global_buckling", NULL * np.ones((NELEM_MAX, n_dlc)))
+        self.add_output("constr_platform_stress", NULL * np.ones((n_elem, n_dlc)))
+        self.add_output("constr_platform_shell_buckling", NULL * np.ones((n_elem, n_dlc)))
+        self.add_output("constr_platform_global_buckling", NULL * np.ones((n_elem, n_dlc)))
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         opt = self.options["options"]
@@ -650,7 +656,7 @@ class FloatingPost(NumberedComponent):
         column = lambda x: x[:, np.newaxis]
 
         for k in ("stress", "shell_buckling", "global_buckling"):
-            outputs["constr_platform_" + k] = NULL * np.ones((NELEM_MAX, n_dlc))
+            outputs["constr_platform_" + k] = NULL * np.ones((self.options["n_elem"], n_dlc))
             outputs["constr_platform_" + k][:nelem, :] = 0.0
 
         # Circular members
@@ -670,9 +676,11 @@ class FloatingPost(NumberedComponent):
             for m in np.unique(memid[i]):
                 j = np.flatnonzero(memid[i] == m)
                 e = i[j]
+                bay = np.minimum(L[e], elem("L_bay")[e])
                 check = util_dnvgl.CylinderBuckling(
-                    L[e], d[e], t[e], E=elem("E")[e], G=elem("G")[e], sigma_y=sigma_y[e], gamma=gamma_f * gamma_b, A=A[e], I=Iyy[e]
-                )
+                    bay, d[e], t[e], E=elem("E")[e], G=elem("G")[e], sigma_y=sigma_y[e], gamma=gamma_f * gamma_b,
+                    mod_length=np.sum(bay) - np.sum(L[e]), A=A[e], I=Iyy[e],
+                )  # fmt: skip
                 for k in range(n_dlc):
                     results = check.run_buckling_checks(Fz[e, k], M[j, k], hoop[j, k], shear[j, k])
                     outputs["constr_platform_shell_buckling"][e, k] = results["Shell"]
@@ -712,7 +720,7 @@ class FloatingPost(NumberedComponent):
         stress, shell, buckling = set(), set(), set()
         if "circular" in shape:
             stress |= {"D", "t", "A", "Asx", "Iyy", "J0", "sigma_y", *self.loads}
-            shell |= {"L", "D", "t", "Asx", "Iyy", "J0", "E", "G", "sigma_y", *self.loads}
+            shell |= {"L", "L_bay", "D", "t", "Asx", "Iyy", "J0", "E", "G", "sigma_y", *self.loads}
             buckling |= shell | {"A"}
         if "rectangular" in shape:
             stress |= {"a", "b", "t", "A", "Asx", "Asy", "Ixx", "Iyy", "TorsC", "sigma_y", *self.loads}
@@ -736,7 +744,7 @@ class FloatingPost(NumberedComponent):
             # One row for each element and load case
             elem, case = np.repeat(i, n_dlc), np.tile(np.arange(n_dlc), i.size)
             x = {}
-            for k in ("L", "D", "a", "b", "t", "A", "Asx", "Asy", "Ixx", "Iyy", "J0", "TorsC", "E", "G", "sigma_y", *self.loads):
+            for k in ("L", "L_bay", "D", "a", "b", "t", "A", "Asx", "Asy", "Ixx", "Iyy", "J0", "TorsC", "E", "G", "sigma_y", *self.loads):
                 v = inputs[self.input_name(k)]
                 x[k] = v[elem, case] if k in self.loads else v[elem]
             _, group = np.unique(memid[elem] * n_dlc + case, return_inverse=True)
@@ -804,6 +812,10 @@ class FloatingPost(NumberedComponent):
         base = {k: x[k] for k in ("L", "D", "t", "E", "G", "sigma_y", "A", "Iyy", "Fz")}
         base.update(M=M, hoop=hoop, shear=shear)
         length = mean(x["L"]) * count[group]
+        # The shell buckles over the length of the element or the distance between rings
+        rings = 1.0 * (x["L_bay"] < x["L"])
+        base["L"] = np.where(rings, x["L_bay"], x["L"])
+        dbay = {"L": 1.0 - rings, "L_bay": rings}
 
         def cylinder(v, length=length):
             check = util_dnvgl.CylinderBuckling(
@@ -818,8 +830,8 @@ class FloatingPost(NumberedComponent):
 
         def expand(d):
             """Derivatives with respect to the inputs from those with respect to base."""
-            own = {k: v for k, v in d.items() if k not in ("M", "hoop", "shear")}
-            return chain((1.0, own), (d.get("M", 0.0), dM), (d.get("hoop", 0.0), dhoop), (d.get("shear", 0.0), dshear))
+            own = {k: v for k, v in d.items() if k not in ("L", "M", "hoop", "shear")}
+            return chain((1.0, own), (d.get("L", 0.0), dbay), (d.get("M", 0.0), dM), (d.get("hoop", 0.0), dhoop), (d.get("shear", 0.0), dshear))
 
         shell = expand(slopes(shell_utilization, base))
         shell.pop("A")
@@ -936,6 +948,7 @@ class FloatingFrame(om.Group):
         ]
 
 
+        sizes, _, n_elem = platform_sizes(opt)
         U_prom = []
         for iLC in range(nLC):
             lc = "" if nLC == 1 else str(iLC + 1)
@@ -952,7 +965,7 @@ class FloatingFrame(om.Group):
                     n_full=n_full,
                     n_lc=nLC,
                     hydro=True,
-                    memmax=True,
+                    memmax=sizes[k],
                     member_shape=shape,
                 ),
                 promotes= mem_prom_base + U_prom + [("joint1", f"member{k}_{kname}:joint1"), ("joint2", f"member{k}_{kname}:joint2")],
@@ -972,7 +985,7 @@ class FloatingFrame(om.Group):
                 promotes=["*"],
             )
 
-        self.add_subsystem("post", FloatingPost(options=opt["WISDEM"]["FloatingSE"], shape = opt["floating"]["members"]["outer_shape"], n_dlc=nLC), promotes=["*"])
+        self.add_subsystem("post", FloatingPost(options=opt["WISDEM"]["FloatingSE"], shape = opt["floating"]["members"]["outer_shape"], n_dlc=nLC, n_elem=n_elem), promotes=["*"])
 
         for k in range(n_member):
             kname = opt['floating']['members']['name'][k]

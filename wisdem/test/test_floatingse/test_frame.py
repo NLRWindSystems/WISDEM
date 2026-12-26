@@ -9,7 +9,7 @@ from wisdem.commonse import gravity
 from wisdem.commonse.cross_sections import Rectangle, Tube
 import wisdem.floatingse.floating_system as sys
 from wisdem.test.test_floatingse.partials import problem, set_inputs, assert_partials
-from wisdem.commonse.cylinder_member import NULL, MEMMAX
+from wisdem.commonse.cylinder_member import NULL
 
 
 class TestFrame(unittest.TestCase):
@@ -27,6 +27,9 @@ class TestFrame(unittest.TestCase):
         opt["WISDEM"]["FloatingSE"] = {}
         opt["floating"]["members"] = {}
         opt["floating"]["members"]["n_members"] = n_member = 6
+        opt["floating"]["members"]["n_height"] = [3] * n_member
+        opt["floating"]["members"]["n_bulkheads"] = [0] * n_member
+        opt["floating"]["members"]["n_axial_joints"] = [0] * n_member
         opt["floating"]["members"]["outer_shape"] = n_member * ["circular"]
         opt["floating"]["members"]["name"] = [chr(ord('a') + i) for i in range(n_member)]  # a though f
         opt["floating"]["rigid_bodies"] = {}
@@ -43,11 +46,12 @@ class TestFrame(unittest.TestCase):
         opt["WISDEM"]["FloatingSE"]["gamma_fatigue"] = 1.755  # Not used
         opt["mooring"] = {}
         opt["mooring"]["n_attach"] = 3
+        n_max = sys.platform_sizes(opt)[0][0]
 
         for k in range(n_member):
             kname = opt["floating"]["members"]["name"][k]
             for var in ["Px", "Py", "Pz", "qdyn"]:
-                inputs[f"member{k}_{kname}:{var}"] = NULL * np.ones((MEMMAX, 1))
+                inputs[f"member{k}_{kname}:{var}"] = NULL * np.ones((n_max, 1))
 
             inputs[f"member{k}_{kname}:Px"][:2, :] = 1.0
             inputs[f"member{k}_{kname}:Py"][:2, :] = 2.0
@@ -55,6 +59,7 @@ class TestFrame(unittest.TestCase):
             inputs[f"member{k}_{kname}:qdyn"][:2, :] = 4.0
 
         myobj = frame.PlatformLoads(options=opt)
+        myobj.setup()
         myobj.compute(inputs, outputs)
 
         npt.assert_equal(outputs["platform_elem_Px1"][6:, :], NULL)
@@ -86,6 +91,9 @@ class TestFrame(unittest.TestCase):
         opt["WISDEM"]["FloatingSE"] = {}
         opt["floating"]["members"] = {}
         opt["floating"]["members"]["n_members"] = n_member = 6
+        opt["floating"]["members"]["n_height"] = [3] * n_member
+        opt["floating"]["members"]["n_bulkheads"] = [0] * n_member
+        opt["floating"]["members"]["n_axial_joints"] = [0] * n_member
         opt["floating"]["members"]["outer_shape"] = n_member * ["circular"]
         opt["floating"]["members"]["name"] = [chr(ord('a') + i) for i in range(n_member)]  # a though f
         opt["floating"]["rigid_bodies"] = {}
@@ -102,13 +110,14 @@ class TestFrame(unittest.TestCase):
         opt["WISDEM"]["FloatingSE"]["gamma_fatigue"] = 1.755  # Not used
         opt["mooring"] = {}
         opt["mooring"]["n_attach"] = 3
+        n_max = sys.platform_sizes(opt)[0][0]
 
-        inputs["tower_nodes"] = NULL * np.ones((MEMMAX, 3))
-        inputs["tower_Rnode"] = NULL * np.ones(MEMMAX)
+        inputs["tower_nodes"] = NULL * np.ones((n_max, 3))
+        inputs["tower_Rnode"] = NULL * np.ones(n_max)
         for k in range(n_member):
             kname = opt["floating"]["members"]["name"][k]
-            inputs[f"member{k}_{kname}:nodes_xyz"] = NULL * np.ones((MEMMAX, 3))
-            inputs[f"member{k}_{kname}:nodes_r"] = NULL * np.ones(MEMMAX)
+            inputs[f"member{k}_{kname}:nodes_xyz"] = NULL * np.ones((n_max, 3))
+            inputs[f"member{k}_{kname}:nodes_r"] = NULL * np.ones(n_max)
 
         for var in [
             "D",
@@ -124,18 +133,19 @@ class TestFrame(unittest.TestCase):
             "G",
             "TorsC",
             "sigma_y",
+            "L_bay",
             "Px",
             "Py",
             "Pz",
             "qdyn",
         ]:
-            inputs["tower_elem_" + var] = NULL * np.ones(MEMMAX)
+            inputs["tower_elem_" + var] = NULL * np.ones(n_max)
             for k in range(n_member):
                 kname = opt["floating"]["members"]["name"][k]
                 if var in ["Px", "Py", "Pz", "qdyn"]:
-                    inputs[f"member{k}_{kname}:{var}"] = NULL * np.ones((MEMMAX, 1))
+                    inputs[f"member{k}_{kname}:{var}"] = NULL * np.ones((n_max, 1))
                 else:
-                    inputs[f"member{k}_{kname}:section_{var}"] = NULL * np.ones(MEMMAX)
+                    inputs[f"member{k}_{kname}:section_{var}"] = NULL * np.ones(n_max)
 
         inputs["member0_a:nodes_xyz"][:2, :] = np.array([[0, 0, 0], [1, 0, 0]])
         inputs["member1_b:nodes_xyz"][:2, :] = np.array([[1, 0, 0], [0.5, 1, 0]])
@@ -160,6 +170,7 @@ class TestFrame(unittest.TestCase):
             inputs[f"member{k}_{kname}:section_G"][:1] = 4 * k * np.ones(1) + 1
             inputs[f"member{k}_{kname}:section_TorsC"][:1] = 4 * k * np.ones(1) + 1
             inputs[f"member{k}_{kname}:section_sigma_y"][:1] = 5 * k * np.ones(1) + 1
+            inputs[f"member{k}_{kname}:section_L_bay"][:1] = L
             inputs[f"member{k}_{kname}:idx_cb"] = np.array([ 0 ], dtype=np.int_)
             inputs[f"member{k}_{kname}:buoyancy_force"] = np.array([ 1e2 ])
             inputs[f"member{k}_{kname}:displacement"] = np.array([ 1e1 ])
@@ -200,6 +211,7 @@ class TestFrame(unittest.TestCase):
         inputs["turbine_M"] = 1e4 * np.ones((3, 1))
 
         myobj = sys.PlatformFrame(options=opt)
+        myobj.setup()
         myobj.node_mem2glob = {}
         myobj.node_glob2mem = {}
         myobj.compute(inputs, outputs, discrete_inputs, discrete_outputs)
@@ -208,18 +220,21 @@ class TestFrame(unittest.TestCase):
         for k in discrete_outputs:
             discrete_inputs[k] = discrete_outputs[k]
         myobj = sys.PlatformTurbineSystem(options=opt)
+        myobj.setup()
         myobj.compute(inputs, outputs)
         for k in outputs:
             inputs[k] = outputs[k]
         for k in discrete_outputs:
             discrete_inputs[k] = discrete_outputs[k]
         myobj = frame.PlatformLoads(options=opt)
+        myobj.setup()
         myobj.compute(inputs, outputs)
         for k in outputs:
             inputs[k] = outputs[k]
         for k in discrete_outputs:
             discrete_inputs[k] = discrete_outputs[k]
         myobj = frame.FrameAnalysis(options=opt)
+        myobj.setup()
         myobj.compute(inputs, outputs)
         n = np.sum(inputs["platform_elem_A"] != NULL)
         self.assertTrue(np.all(np.isfinite(outputs["platform_Fz"][:n])) and np.all(outputs["platform_Fz"][n:] == NULL))
@@ -316,20 +331,20 @@ class TestTowerModal(unittest.TestCase):
 class TestFloatingPost(unittest.TestCase):
     """Two circular members and a rectangular one, the first with a connection inside of a joint, and two load cases."""
 
-    names = ("D", "a", "b", "t", "L", "A", "Asx", "Asy", "Ixx", "Iyy", "J0", "TorsC", "E", "G", "sigma_y")
+    names = ("D", "a", "b", "t", "L", "L_bay", "A", "Asx", "Asy", "Ixx", "Iyy", "J0", "TorsC", "E", "G", "sigma_y")
 
     def outputs(self, keep=slice(None), scale=1.0, partials=False):
         E, G, fy = 2e11, 7.9e10, 3.5e8
         rows = []
-        for d, L in ((0.01, 3.0), (6.0, 10.0), (6.0, 10.0), (4.0, 20.0)):
+        for d, L, bay in ((0.01, 3.0, 50.0), (6.0, 10.0, 7.0), (6.0, 10.0, 12.0), (4.0, 20.0, 50.0)):  # with and without rings
             s = Tube(max(d, 0.1), 0.04 if d > 1 else 0.01)
-            rows.append([d, 0, 0, s.t, L, s.Area, s.Asx, s.Asy, s.Ixx, s.Iyy, s.J0, s.TorsConst, E, G, fy])
+            rows.append([d, 0, 0, s.t, L, bay, s.Area, s.Asx, s.Asy, s.Ixx, s.Iyy, s.J0, s.TorsConst, E, G, fy])
         s = Rectangle(8.0, 5.0, 0.03)
-        rows.append([0, 8.0, 5.0, 0.03, 30.0, s.Area, s.Asx, s.Asy, s.Ixx, s.Iyy, s.J0, s.TorsConst, E, G, fy])
+        rows.append([0, 8.0, 5.0, 0.03, 30.0, 30.0, s.Area, s.Asx, s.Asy, s.Ixx, s.Iyy, s.J0, s.TorsConst, E, G, fy])
         rows, memid = np.array(rows, dtype=float)[keep], np.array([0, 0, 0, 1, 2])[keep]
         loads = scale * 1e6 * np.array([[-3, 1], [-4, 1], [-5, 2], [-6, 3], [-7, 4.0]])[keep]
         n = len(rows)
-        comp = frame.FloatingPost(options=dict(gamma_f=1.2, gamma_m=1.1, gamma_n=1.0, gamma_b=1.0), n_dlc=2)
+        comp = frame.FloatingPost(options=dict(gamma_f=1.2, gamma_m=1.1, gamma_n=1.0, gamma_b=1.0), n_dlc=2, n_elem=8)
         p = om.Problem(reports=False)
         p.model.add_subsystem("comp", comp, promotes=["*"])
         p.setup()

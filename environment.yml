@@ -3,8 +3,8 @@ channels:
   - defaults
 
 dependencies:
+  - cxx-compiler  # C++ compiler from conda-forge for Linux and macOS; on Windows it uses the installed Visual Studio Build Tools
 # NOTE: uncomment the OS-dependent lines below as needed
-  # - cxx-compiler  # [unix] # only if the system has no C++ compiler; on Windows, install the Visual Studio Build Tools
   - petsc4py  # [unix]
   - mpi4py  # [unix] # only needed if local system has mpi built and is used
   - coveralls

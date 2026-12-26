@@ -96,6 +96,7 @@ class FloatingSE(om.Group):
             "section_G",
             "section_TorsC",
             "section_sigma_y",
+            "section_L_bay",
             "idx_cb",
             "variable_ballast_capacity",
             "variable_ballast_Vpts",

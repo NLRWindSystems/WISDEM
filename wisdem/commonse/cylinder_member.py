@@ -17,7 +17,6 @@ from wisdem.commonse.akima import Akima
 from wisdem.commonse.component import STEP, ExplicitComponent
 
 NULL = -9999
-MEMMAX = 200
 NREFINE_DEFAULT = 1
 GHOST_SIZE = 1e-2  # diameter or side length (m) of the stiff connections inside of joints, which are not real structure
 
@@ -143,6 +142,16 @@ class RectCrossSection(CrossSection):
 def get_nfull(npts, nref=NREFINE_DEFAULT):
     n_full = int(1 + nref * (npts - 1))
     return n_full
+
+
+def get_nmax(options, idx, nref=NREFINE_DEFAULT):
+    """Size of the arrays with all nodes of a member of MemberComplex.
+
+    Its nodes are those of the shell, the ends of the ghost regions, both faces of the bulkheads, and the joints along the
+    axis.  Nodes at the same place become one, so that this is an upper bound for every design.  There is one more entry, so
+    that the arrays always end with NULL.
+    """
+    return get_nfull(options["n_height"][idx], nref=nref) + 2 + 2 * options["n_bulkheads"][idx] + options["n_axial_joints"][idx] + 1
 
 
 def I_cyl(r_i, r_o, h, m):
@@ -1610,6 +1619,8 @@ class MemberComplex(ExplicitComponent):
         Cross-sectional yield stress of all member segments
     section_TorsC : numpy array[npts-1]
         Cross-sectional Torsion constant
+    section_L_bay : numpy array[npts-1], [m]
+        Distance between ring stiffeners, or the length of the member without them, for the buckling of the shell between them
 
     """
 
@@ -1626,6 +1637,7 @@ class MemberComplex(ExplicitComponent):
         n_axial = opt["n_axial_joints"][idx]
         n_bulk = opt["n_bulkheads"][idx]
         n_ball = opt["n_ballasts"][idx]
+        self.n_max = n_max = get_nmax(opt, idx, nref=self.options["n_refine"])
 
         # Inputs
         self.add_input("joint1", val=np.zeros(3), units="m")
@@ -1692,7 +1704,7 @@ class MemberComplex(ExplicitComponent):
         self.add_output("stiffener_cost", 0.0, units="USD")
         self.add_output("stiffener_I_base", np.zeros(6), units="kg*m**2")
         self.add_output("flange_spacing_ratio", 0.0)
-        self.add_output("stiffener_radius_ratio", NULL * np.ones(MEMMAX))
+        self.add_output("stiffener_radius_ratio", np.zeros(n_full - 1))
         self.add_output("constr_flange_compactness", 0.0)
         self.add_output("constr_web_compactness", 0.0)
 
@@ -1713,27 +1725,28 @@ class MemberComplex(ExplicitComponent):
         self.add_output("z_cg", 0.0, units="m")
         self.add_output("I_total", np.zeros(6), units="kg*m**2")
 
-        self.add_output("s_all", NULL * np.ones(MEMMAX))
+        self.add_output("s_all", NULL * np.ones(n_max))
         self.add_output("center_of_mass", np.zeros(3), units="m")
-        self.add_output("nodes_xyz_all", NULL * np.ones((MEMMAX, 3)), units="m")
+        self.add_output("nodes_xyz_all", NULL * np.ones((n_max, 3)), units="m")
         if self.shape == "circular":
-            self.add_output("section_D", NULL * np.ones(MEMMAX), units="m")
+            self.add_output("section_D", NULL * np.ones(n_max), units="m")
         elif self.shape == "rectangular":
-            self.add_output("section_a", NULL * np.ones(MEMMAX), units="m")
-            self.add_output("section_b", NULL * np.ones(MEMMAX), units="m")
-        self.add_output("nodes_r_all", np.zeros(MEMMAX), units="m")
-        self.add_output("section_t", NULL * np.ones(MEMMAX), units="m")
-        self.add_output("section_A", NULL * np.ones(MEMMAX), units="m**2")
-        self.add_output("section_Asx", NULL * np.ones(MEMMAX), units="m**2")
-        self.add_output("section_Asy", NULL * np.ones(MEMMAX), units="m**2")
-        self.add_output("section_Ixx", NULL * np.ones(MEMMAX), units="kg*m**2")
-        self.add_output("section_Iyy", NULL * np.ones(MEMMAX), units="kg*m**2")
-        self.add_output("section_J0", NULL * np.ones(MEMMAX), units="kg*m**2")
-        self.add_output("section_rho", NULL * np.ones(MEMMAX), units="kg/m**3")
-        self.add_output("section_E", NULL * np.ones(MEMMAX), units="Pa")
-        self.add_output("section_G", NULL * np.ones(MEMMAX), units="Pa")
-        self.add_output("section_TorsC", NULL * np.ones(MEMMAX), units="m**3")
-        self.add_output("section_sigma_y", NULL * np.ones(MEMMAX), units="Pa")
+            self.add_output("section_a", NULL * np.ones(n_max), units="m")
+            self.add_output("section_b", NULL * np.ones(n_max), units="m")
+        self.add_output("nodes_r_all", np.zeros(n_max), units="m")
+        self.add_output("section_t", NULL * np.ones(n_max), units="m")
+        self.add_output("section_A", NULL * np.ones(n_max), units="m**2")
+        self.add_output("section_Asx", NULL * np.ones(n_max), units="m**2")
+        self.add_output("section_Asy", NULL * np.ones(n_max), units="m**2")
+        self.add_output("section_Ixx", NULL * np.ones(n_max), units="kg*m**2")
+        self.add_output("section_Iyy", NULL * np.ones(n_max), units="kg*m**2")
+        self.add_output("section_J0", NULL * np.ones(n_max), units="kg*m**2")
+        self.add_output("section_rho", NULL * np.ones(n_max), units="kg/m**3")
+        self.add_output("section_E", NULL * np.ones(n_max), units="Pa")
+        self.add_output("section_G", NULL * np.ones(n_max), units="Pa")
+        self.add_output("section_TorsC", NULL * np.ones(n_max), units="m**3")
+        self.add_output("section_sigma_y", NULL * np.ones(n_max), units="Pa")
+        self.add_output("section_L_bay", NULL * np.ones(n_max), units="m")
 
     def setup_partials(self):
         size = self._var_rel2meta
@@ -1817,6 +1830,8 @@ class MemberComplex(ExplicitComponent):
         self.nodal_discretization(inputs, outputs)
 
     def add_main_sections(self, inputs, outputs):
+        self.L_bay = make_float(inputs["height"])  # distance between the rings, and without them the whole member
+
         # Unpack inputs
         s_full = inputs["s_full"]
         t_full = inputs["t_full"]
@@ -2236,6 +2251,13 @@ class MemberComplex(ExplicitComponent):
         outputs["bulkhead_cost"] = c_bulk
 
     def add_ring_stiffener_sections(self, inputs, outputs):
+        """Ring stiffeners, spread evenly over the member.
+
+        There are 1 / ring_stiffener_spacing rings in the length of a member, which does not have to be a whole number: with
+        whole rings the mass would jump where another one fits, and would not change with the spacing in between.  Rings do
+        not carry forces along the member, so that they add their mass to the sections but no stiffness.  They support the
+        shell against buckling, for which section_L_bay has the distance between them.
+        """
         # Unpack variables
         s_full = inputs["s_full"]
         z_full = inputs["z_full"]
@@ -2244,11 +2266,8 @@ class MemberComplex(ExplicitComponent):
         twall = inputs["t_full"]
         rho = inputs["rho_full"]
         E = inputs["E_full"]
-        G = inputs["G_full"]
-        sigy = inputs["sigma_y_full"]
         sigma_y = inputs["sigma_y_full"]
         coeff = inputs["outfitting_full"]
-        s_bulk = inputs["bulkhead_grid"]
         s_ghost1 = make_float(inputs["s_ghost1"])
         s_ghost2 = make_float(inputs["s_ghost2"])
 
@@ -2256,111 +2275,69 @@ class MemberComplex(ExplicitComponent):
         t_flange = make_float(inputs["ring_stiffener_flange_thickness"])
         h_web = make_float(inputs["ring_stiffener_web_height"])
         w_flange = make_float(inputs["ring_stiffener_flange_width"])
-        L_stiffener = make_float(inputs["ring_stiffener_spacing"])
+        spacing = make_float(inputs["ring_stiffener_spacing"])
 
-        n_stiff = 0 if np.real(L_stiffener) == 0.0 else int(np.floor(1 / L_stiffener))
-        if n_stiff == 0 or w_flange == 0.0:
+        # Not those of an earlier design
+        names = ["mass", "z_cg", "cost", "I_base", "radius_ratio"]
+        for name in ["stiffener_" + k for k in names] + ["flange_spacing_ratio", "constr_flange_compactness", "constr_web_compactness"]:
+            outputs[name] = np.zeros(np.shape(outputs[name])) if name in outputs else 0.0
+        if np.real(spacing) == 0.0 or np.real(w_flange) == 0.0 or np.real(h_web) == 0.0:
             return
+        self.L_bay = spacing * L
 
-        web_frac = t_web / w_flange
+        # Two points in each section outside of the ghost regions, with a number of rings at each of them.  Radii are linear
+        # along a section, so that these points give the exact integrals of mass and inertia
+        keys = [s for s in self.sections if np.real(s_ghost1) <= np.real(s) <= np.real(s_ghost2)]
+        lower, ds = np.array(keys[:-1]), np.diff(np.array(keys))
+        s_ring = np.concatenate([lower + 0.5 * (1.0 + sign / np.sqrt(3.0)) * ds for sign in (-1.0, 1.0)])
+        n_ring = 0.5 * np.concatenate([ds, ds]) / spacing
 
-        # Calculate stiffener spots along the member axis and deconflict with bulkheads
-        s_stiff = (np.arange(1, n_stiff + 0.1) - 0.5) * (L_stiffener)
-
-        # Make sure we are not working in ghost regions
-        s_stiff = s_stiff[s_stiff > s_ghost1]
-        s_stiff = s_stiff[s_stiff < s_ghost2]
-        n_stiff = s_stiff.size
-
-        tol = w_flange / L
-        for k, s in enumerate(s_stiff):
-            while np.any(np.abs(s_bulk - s) <= tol) and s > tol:
-                s -= tol
-            s_stiff[k] = s
-
-        s0 = s_stiff - 0.5 * w_flange / L
-        s1 = s_stiff + 0.5 * w_flange / L
-        if s0[0] < 0.0:
-            s0[0] = 0.0
-            s1[0] = w_flange / L
-        if s1[-1] > 1.0:
-            s0[-1] = 1 - w_flange / L
-            s1[-1] = 1.0
-
-        # Get z and R_id values of bulkhead locations
-        z_stiff = np.interp(s_stiff, s_full, z_full)
-        twall_stiff = util.sectionalInterp(s_stiff, s_full, twall)
-        rho_stiff = util.sectionalInterp(s_stiff, s_full, rho)
-        E_stiff = util.sectionalInterp(s_stiff, s_full, E)
-        G_stiff = util.sectionalInterp(s_stiff, s_full, G)
-        sigy_stiff = util.sectionalInterp(s_stiff, s_full, sigy)
-        coeff_stiff = util.sectionalInterp(s_stiff, s_full, coeff)
-        R_od_stiff = np.interp(s_stiff, s_full, R_od)
-        R_id_stiff = R_od_stiff - twall_stiff
+        z_ring = np.interp(s_ring, s_full, z_full)
+        twall_ring = util.sectionalInterp(s_ring, s_full, twall)
+        rho_ring = util.sectionalInterp(s_ring, s_full, rho)
+        coeff_ring = util.sectionalInterp(s_ring, s_full, coeff)
 
         # Create some constraints for reasonable stiffener designs for an optimizer
-        outputs["flange_spacing_ratio"] = w_flange / (0.5 * L_stiffener * L)
-        outputs["stiffener_radius_ratio"] = NULL * np.ones(MEMMAX)
-        outputs["stiffener_radius_ratio"][:n_stiff] = (h_web + t_flange + twall_stiff) / R_od_stiff
+        outputs["flange_spacing_ratio"] = w_flange / (0.5 * spacing * L)
+        outputs["stiffener_radius_ratio"] = (h_web + t_flange + twall) / np.minimum(R_od[:-1], R_od[1:])
         # "compactness" check on stiffener geometry (must be >= 1)
         fact = -util.largest(-np.sqrt(E / sigma_y))
         outputs["constr_flange_compactness"] = 0.375 * (t_flange / (0.5 * w_flange)) * fact
         outputs["constr_web_compactness"] = 1.0 * (t_web / h_web) * fact
 
         # Outer and inner radius of web by section
-        R_wo = R_id_stiff
+        R_wo = np.interp(s_ring, s_full, R_od) - twall_ring
         R_wi = R_wo - h_web
         # Outer and inner radius of flange by section
         R_fo = R_wi
         R_fi = R_fo - t_flange
 
-        # Make stiffener sections
-        ishell = cs.Tube(2 * R_od_stiff, twall_stiff)
-        iweb = cs.Tube(2 * R_wo, h_web)
-        iflange = cs.Tube(2 * R_fo, t_flange)
-        ring = {name: getattr(ishell, name) + getattr(iflange, name) + getattr(iweb, name) * web_frac for name in ("Area", "Ixx", "J0", "Asx")}
-        # Find effective thickness for OpenFAST
-        t_eff = R_od_stiff - np.sqrt(R_od_stiff**2 - ring["Area"] / np.pi)
-        for k in range(n_stiff):
-            iprop = CircCrossSection(
-                D=2 * R_od_stiff[k],
-                t=t_eff[k],
-                A=ring["Area"][k],
-                Ixx=ring["Ixx"][k],
-                Iyy=ring["Ixx"][k],
-                J0=ring["J0"][k],
-                Asx=ring["Asx"][k],
-                Asy=ring["Asx"][k],
-                rho=coeff_stiff[k] * rho_stiff[k],
-                E=E_stiff[k],
-                G=G_stiff[k],
-                sigy=sigy_stiff[k],
-            )
-            self.insert_section(s0[k], s1[k], iprop)
-
-        # Material volumes by section
+        # Material volumes of one ring
         V_web = np.pi * (R_wo**2 - R_wi**2) * t_web
         V_flange = np.pi * (R_fo**2 - R_fi**2) * w_flange
 
-        # Ring mass by volume by section
-        m_web = rho_stiff * V_web
-        m_flange = rho_stiff * V_flange
+        # Masses of one ring, and of the rings at each point
+        m_web = rho_ring * V_web
+        m_flange = rho_ring * V_flange
         m_ring = m_web + m_flange
-        outputs["stiffener_mass"] = m_ring.sum()
-        outputs["stiffener_z_cg"] = np.dot(z_stiff, m_ring) / m_ring.sum()
+        mass = n_ring * m_ring
+        outputs["stiffener_mass"] = mass.sum()
+        outputs["stiffener_z_cg"] = np.dot(z_ring, mass) / mass.sum()
+
+        # The density of the sections takes up the mass.  Sections can share their properties, so that they get their own
+        added = (coeff_ring * mass).reshape((2, -1)).sum(axis=0) / (ds * L)
+        for s, mass_per_length in zip(keys[:-1], added):
+            section = copy.copy(self.sections[s])
+            section.rho = section.rho + mass_per_length / section.A
+            self.sections[s] = section
 
         # Compute moments of inertia for stiffeners (lumped by section for simplicity) at keel
-        I_web = I_cyl(R_wi, R_wo, t_web, m_web)
-        I_flange = I_cyl(R_fi, R_fo, w_flange, m_flange)
-        I_keel = np.zeros((3, 3))
-        for k in range(n_stiff):
-            R = np.array([0.0, 0.0, (z_stiff[k] - z_full[0])])
-            I_ring = util.assembleI(I_web[k, :] + I_flange[k, :])
-            I_keel += I_ring + m_ring[k] * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
-        outputs["stiffener_I_base"] = util.unassembleI(I_keel)
+        I_ring = I_cyl(R_wi, R_wo, t_web, m_web) + I_cyl(R_fi, R_fo, w_flange, m_flange)
+        I_keel = np.sum(n_ring[:, np.newaxis] * I_ring, axis=0)
+        outputs["stiffener_I_base"] = I_keel + np.dot(mass, (z_ring - z_full[0]) ** 2) * np.r_[1.0, 1.0, np.zeros(4)]
 
         # Compute costs based on "Optimum Design of Steel Structures" by Farkas and Jarmai
-        k_m = util.sectionalInterp(s_stiff, s_full, inputs["unit_cost_full"])
+        k_m = util.sectionalInterp(s_ring, s_full, inputs["unit_cost_full"])
         k_f = inputs["labor_cost_rate"]  # 1.0 # USD / min labor
         k_p = inputs["painting_cost_rate"]  # USD / m^2 painting
         m_shell = outputs["shell_mass"]
@@ -2373,12 +2350,12 @@ class MemberComplex(ExplicitComponent):
         # Cost Step 3) Welding stiffeners to shell GMAW-C (gas metal arc welding with CO2) fillet welds
         # Will likely fillet weld twice (top & bottom), so factor of 2 on second welding terms
 
-        # Labor-based expenses
+        # Labor-based expenses.  The time to weld one ring has the square root of the number of pieces and of the mass
         K_f = k_f * (
-            manufacture.steel_cutting_plasma_time(cutLengths_w.sum(), t_web)
-            + manufacture.steel_cutting_plasma_time(cutLengths_f.sum(), t_flange)
-            + manufacture.steel_fillet_welding_time(theta_w, 1, m_ring, 2 * np.pi * R_fo, t_web)
-            + manufacture.steel_fillet_welding_time(theta_w, 1, m_ring + m_shell, 2 * np.pi * R_wo, t_web)
+            manufacture.steel_cutting_plasma_time(np.dot(n_ring, cutLengths_w), t_web)
+            + manufacture.steel_cutting_plasma_time(np.dot(n_ring, cutLengths_f), t_flange)
+            + manufacture.steel_fillet_welding_time(theta_w, n_ring**2, m_ring, n_ring * 2 * np.pi * R_fo, t_web)
+            + manufacture.steel_fillet_welding_time(theta_w, n_ring**2, m_ring + m_shell, n_ring * 2 * np.pi * R_wo, t_web)
         )
 
         # Cost Step 4) Painting
@@ -2388,11 +2365,11 @@ class MemberComplex(ExplicitComponent):
             * theta_p
             * 2
             * np.pi
-            * np.sum(R_wo**2.0 - R_wi**2.0 + 0.5 * (R_fo + R_fi) * (2 * w_flange + 2 * t_flange) - R_fo * t_web)
+            * np.dot(n_ring, R_wo**2.0 - R_wi**2.0 + 0.5 * (R_fo + R_fi) * (2 * w_flange + 2 * t_flange) - R_fo * t_web)
         )
 
         # Material cost, without outfitting
-        K_m = np.sum(k_m * m_ring)
+        K_m = np.dot(k_m, mass)
 
         # Total cost
         c_ring = K_m + K_f + K_p
@@ -2664,32 +2641,32 @@ class MemberComplex(ExplicitComponent):
         outputs["center_of_mass"] = (outputs["z_cg"] / z_full[-1]) * dxyz + xyz0
 
         # Store all nodes and sections
-        outputs["s_all"] = NULL * np.ones(MEMMAX)
+        outputs["s_all"] = NULL * np.ones(self.n_max)
         
-        outputs["nodes_xyz_all"] = NULL * np.ones((MEMMAX, 3))
-        outputs["section_t"] = NULL * np.ones(MEMMAX)
-        outputs["section_A"] = NULL * np.ones(MEMMAX)
-        outputs["section_Asx"] = NULL * np.ones(MEMMAX)
-        outputs["section_Asy"] = NULL * np.ones(MEMMAX)
-        outputs["section_rho"] = NULL * np.ones(MEMMAX)
-        outputs["section_Ixx"] = NULL * np.ones(MEMMAX)
-        outputs["section_Iyy"] = NULL * np.ones(MEMMAX)
-        outputs["section_J0"] = NULL * np.ones(MEMMAX)
-        outputs["section_E"] = NULL * np.ones(MEMMAX)
-        outputs["section_G"] = NULL * np.ones(MEMMAX)
-        outputs["section_TorsC"] = NULL * np.ones(MEMMAX)
-        outputs["section_sigma_y"] = NULL * np.ones(MEMMAX)
+        outputs["nodes_xyz_all"] = NULL * np.ones((self.n_max, 3))
+        outputs["section_t"] = NULL * np.ones(self.n_max)
+        outputs["section_A"] = NULL * np.ones(self.n_max)
+        outputs["section_Asx"] = NULL * np.ones(self.n_max)
+        outputs["section_Asy"] = NULL * np.ones(self.n_max)
+        outputs["section_rho"] = NULL * np.ones(self.n_max)
+        outputs["section_Ixx"] = NULL * np.ones(self.n_max)
+        outputs["section_Iyy"] = NULL * np.ones(self.n_max)
+        outputs["section_J0"] = NULL * np.ones(self.n_max)
+        outputs["section_E"] = NULL * np.ones(self.n_max)
+        outputs["section_G"] = NULL * np.ones(self.n_max)
+        outputs["section_TorsC"] = NULL * np.ones(self.n_max)
+        outputs["section_sigma_y"] = NULL * np.ones(self.n_max)
         outputs["s_all"][:n_nodes] = s_grid
         outputs["nodes_xyz_all"][:n_nodes, :] = nodes
 
         if self.shape == "circular":
-            outputs["nodes_r_all"] = NULL * np.ones(MEMMAX)
-            outputs["section_D"] = NULL * np.ones(MEMMAX)
+            outputs["nodes_r_all"] = NULL * np.ones(self.n_max)
+            outputs["section_D"] = NULL * np.ones(self.n_max)
             r_grid = 0.5 * np.interp(s_grid, s_full, outer_diameter_full)
             outputs["nodes_r_all"][:n_nodes] = r_grid # This nodes_r eventuallly passed to platformFrame
         elif self.shape == "rectangular":
-            outputs["section_a"] = NULL * np.ones(MEMMAX)
-            outputs["section_b"] = NULL * np.ones(MEMMAX)
+            outputs["section_a"] = NULL * np.ones(self.n_max)
+            outputs["section_b"] = NULL * np.ones(self.n_max)
             a_grid = np.interp(s_grid, s_full, side_length_a_full)
             b_grid = np.interp(s_grid, s_full, side_length_b_full)
             outputs["nodes_r_all"][:n_nodes] = 0.5 * np.maximum(a_grid, b_grid) # This theorectically is used as rigid radii in frame3DD, approx using max(a,b)
@@ -2702,6 +2679,8 @@ class MemberComplex(ExplicitComponent):
         names.update({"section_D": "D"} if self.shape == "circular" else {"section_a": "a", "section_b": "b"})
         for name, attribute in names.items():
             outputs[name][: n_nodes - 1] = np.array([getattr(section, attribute) for section in sections])
+        outputs["section_L_bay"] = NULL * np.ones(self.n_max)
+        outputs["section_L_bay"][: n_nodes - 1] = self.L_bay
 
 
 def declare_hydro_partials(comp, lengths):
@@ -3151,7 +3130,7 @@ class Global2MemberLoads(ExplicitComponent):
         Global dimensional coordinates (x-y-z) for top node of member
     s_full : numpy array[n_full], [m]
         non-dimensional coordinates of section nodes
-    s_all : numpy array[MEMMAX]
+    s_all : numpy array[npts]
         Final non-dimensional points of all internal member nodes
     Px_global : numpy array[npts], [N/m]
         x-Force density in global coordinates at member nodes
@@ -3163,11 +3142,11 @@ class Global2MemberLoads(ExplicitComponent):
 
     Returns
     -------
-    Px : numpy array[MEMMAX], [N/m]
+    Px : numpy array[npts], [N/m]
         x-Force density in element coordinates (x along axis) at member nodes
-    Py : numpy array[MEMMAX], [N/m]
+    Py : numpy array[npts], [N/m]
         y-Force density in element coordinates (x along axis) at member nodes
-    Pz : numpy array[MEMMAX], [N/m]
+    Pz : numpy array[npts], [N/m]
         z-Force density in element coordinates (x along axis) at member nodes
 
     """
@@ -3182,7 +3161,7 @@ class Global2MemberLoads(ExplicitComponent):
         # Variables local to the class and not OpenMDAO
         self.ibox = None
 
-        initval = NULL * np.ones(MEMMAX) if self.options["memmax"] else np.zeros(n_full)
+        initval = NULL * np.ones(self.options["memmax"]) if self.options["memmax"] else np.zeros(n_full)
 
         self.add_input("joint1", val=np.zeros(3), units="m")
         self.add_input("joint2", val=np.zeros(3), units="m")
@@ -3228,10 +3207,10 @@ class Global2MemberLoads(ExplicitComponent):
 
         # Store local loads
         if memmax:
-            Px = NULL * np.ones(MEMMAX)
-            Py = NULL * np.ones(MEMMAX)
-            Pz = NULL * np.ones(MEMMAX)
-            qdyn = NULL * np.ones(MEMMAX)
+            Px = NULL * np.ones(memmax)
+            Py = NULL * np.ones(memmax)
+            Pz = NULL * np.ones(memmax)
+            qdyn = NULL * np.ones(memmax)
         else:
             Px = np.zeros(nnode)
             Py = np.zeros(nnode)
@@ -3255,7 +3234,7 @@ class Global2MemberLoads(ExplicitComponent):
         if self.options["memmax"]:
             self.declare_partials(forces, loads + ["s_full"])
             self.declare_partials("qdyn", ["qdyn_global", "s_full"])
-            self.declare_partials(forces + ["qdyn"], "s_all", rows=np.arange(MEMMAX), cols=np.arange(MEMMAX))
+            self.declare_partials(forces + ["qdyn"], "s_all", rows=np.arange(self.options["memmax"]), cols=np.arange(self.options["memmax"]))
         else:
             self.declare_partials(forces, loads, rows=nodes, cols=nodes)
             self.declare_partials("qdyn", "qdyn_global", rows=nodes, cols=nodes, val=1.0)
@@ -3273,7 +3252,7 @@ class Global2MemberLoads(ExplicitComponent):
         if memmax:
             s_all, s_full = inputs["s_all"], inputs["s_full"]
             nnode = np.where(s_all == NULL)[0][0]
-            W, D = np.zeros((MEMMAX, s_full.size)), np.zeros((MEMMAX, s_full.size))
+            W, D = np.zeros((memmax, s_full.size)), np.zeros((memmax, s_full.size))
             W[:nnode], D[:nnode] = util.interp_weights(s_all[:nnode], s_full)
             P_nodes, slopes = W @ P, D @ np.c_[P @ R.T, inputs["qdyn_global"]]
             partials["qdyn", "qdyn_global"] = W
@@ -3296,21 +3275,21 @@ class LoadMux(ExplicitComponent):
 
     Parameters
     ----------
-    lc0:Px : numpy array[MEMMAX], [N/m]
+    lc0:Px : numpy array[npts], [N/m]
         x-Force density in element coordinates (x along axis) at member nodes
-    lc0:Py : numpy array[MEMMAX], [N/m]
+    lc0:Py : numpy array[npts], [N/m]
         y-Force density in element coordinates (x along axis) at member nodes
-    lc0:Pz : numpy array[MEMMAX], [N/m]
+    lc0:Pz : numpy array[npts], [N/m]
         z-Force density in element coordinates (x along axis) at member nodes
 
 
     Returns
     -------
-    Px : numpy array[MEMMAX], [N/m]
+    Px : numpy array[npts], [N/m]
         x-Force density in element coordinates (x along axis) at member nodes
-    Py : numpy array[MEMMAX], [N/m]
+    Py : numpy array[npts], [N/m]
         y-Force density in element coordinates (x along axis) at member nodes
-    Pz : numpy array[MEMMAX], [N/m]
+    Pz : numpy array[npts], [N/m]
         z-Force density in element coordinates (x along axis) at member nodes
 
     """
@@ -3323,7 +3302,7 @@ class LoadMux(ExplicitComponent):
     def setup(self):
         n_dlc = self.options["n_dlc"]
         n_full = self.options["n_full"]
-        initval = NULL * np.ones(MEMMAX) if self.options["memmax"] else np.zeros(n_full)
+        initval = NULL * np.ones(self.options["memmax"]) if self.options["memmax"] else np.zeros(n_full)
         outval = np.tile(initval, (n_dlc, 1)).T
 
         for k in range(n_dlc):
@@ -3357,7 +3336,7 @@ class LoadMux(ExplicitComponent):
 
     def setup_partials(self):
         n_dlc = self.options["n_dlc"]
-        nodes = np.arange(MEMMAX if self.options["memmax"] else self.options["n_full"])
+        nodes = np.arange(self.options["memmax"] or self.options["n_full"])
         for k in range(n_dlc):
             lc = "" if n_dlc == 1 else str(k + 1)
             for load in ("Px", "Py", "Pz", "qdyn"):

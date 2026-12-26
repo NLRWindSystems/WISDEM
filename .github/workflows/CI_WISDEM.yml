@@ -36,11 +36,17 @@ jobs:
           activate-environment: test
           auto-activate-base: false
 
-      # Install dependencies of WEIS specific to ubuntu
-      - name: Add dependencies ubuntu specific
+      # The C++ compiler comes with the environment file
+      - name: Add dependencies for Linux and macOS
         if: false == contains( matrix.os, 'windows')
         run: |
-          conda install -y petsc4py cxx-compiler
+          conda install -y -c conda-forge petsc4py
+
+      - name: Check that the C++ compiler is the one of the conda environment
+        if: false == contains( matrix.os, 'windows')
+        run: |
+          echo "CXX=$CXX"
+          case "$(command -v "$CXX")" in "$CONDA_PREFIX"/*) "$CXX" --version ;; *) echo "::error::no C++ compiler in the conda environment"; exit 1 ;; esac
 
       - name: Debug config
         run: |

@@ -5,7 +5,8 @@ import numpy.testing as npt
 
 import wisdem.commonse.utilities as util
 import wisdem.floatingse.constraints as cons
-from wisdem.commonse.cylinder_member import NULL, MEMMAX
+from wisdem.commonse.cylinder_member import NULL
+from wisdem.floatingse.floating_system import platform_sizes
 from wisdem.test.test_floatingse.partials import problem, assert_partials
 
 
@@ -20,14 +21,18 @@ class TestConstraints(unittest.TestCase):
         opt["WISDEM"]["FloatingSE"] = {}
         opt["floating"]["members"] = {}
         opt["floating"]["members"]["n_members"] = n_member = 6
+        opt["floating"]["members"]["n_height"] = [3] * n_member
+        opt["floating"]["members"]["n_bulkheads"] = [0] * n_member
+        opt["floating"]["members"]["n_axial_joints"] = [0] * n_member
         opt["floating"]["members"]["n_ballasts"] = [2] * 6
         opt["floating"]["members"]["name"] = [chr(ord('a') + i) for i in range(n_member)]  # a though f
         opt["mooring"] = {}
         opt["mooring"]["n_attach"] = 3
+        n_max = platform_sizes(opt)[0][0]
 
         for k in range(n_member):
             kname = opt["floating"]["members"]["name"][k]
-            inputs[f"member{k}_{kname}:nodes_xyz"] = NULL * np.ones((MEMMAX, 3))
+            inputs[f"member{k}_{kname}:nodes_xyz"] = NULL * np.ones((n_max, 3))
             inputs[f"member{k}_{kname}:constr_ballast_capacity"] = np.array([0.6])
             # semi-like members with 2m spacing
             x = 2 * np.cos(k*(2*np.pi)/n_member)
@@ -53,6 +58,7 @@ class TestConstraints(unittest.TestCase):
         inputs["survival_heel_restoring_force"] = 3e5 * np.ones(6)
 
         myobj = cons.FloatingConstraints(modeling_options=opt)
+        myobj.setup()
 
         myobj.compute(inputs, outputs)
         _, free2 = util.rotate(0.0, 0.0, 2.0, -4.0, -np.deg2rad(20))   # need to check when freeboard goes below surface, opposite direction
