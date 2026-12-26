@@ -1,5 +1,6 @@
 """ Unit tests for the NLOpt Driver."""
 
+import time
 import unittest
 
 import numpy as np
@@ -1559,12 +1560,17 @@ class TestNLoptDriver(unittest.TestCase):
             )
 
     def test_maxtime(self):
+        class SlowParaboloid(Paraboloid):
+            def compute(self, inputs, outputs):
+                time.sleep(0.05)  # longer than the steps of the clock on Windows
+                super().compute(inputs, outputs)
+
         prob = om.Problem(reports=False)
         model = prob.model
 
         model.add_subsystem("p1", om.IndepVarComp("x", 50.0), promotes=["*"])
         model.add_subsystem("p2", om.IndepVarComp("y", 50.0), promotes=["*"])
-        model.add_subsystem("comp", Paraboloid(), promotes=["*"])
+        model.add_subsystem("comp", SlowParaboloid(), promotes=["*"])
 
         prob.set_solver_print(level=0)
 

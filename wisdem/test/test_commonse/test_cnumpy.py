@@ -47,6 +47,14 @@ class TestCNumpy(unittest.TestCase):
         npt.assert_allclose(np.imag(cnp.maximum(x + 1j * H, 0.0)) / H, [0.5, 1.0])
         npt.assert_allclose(np.imag(cnp.minimum(x + 1j * H, 1.0)) / H, [1.0, 0.5])
 
+    def testLimitIsExact(self):
+        """Numbers above the limit by rounding errors, which depend on the computer, end exactly on it."""
+        for k in range(1, 8):
+            x = np.array([1.0, -1.0]) * (1 + k * np.finfo(float).eps) + 1j * H
+            y = cnp.minimum(cnp.maximum(x, -1.0), 1.0)
+            npt.assert_array_equal(y.real, [1.0, -1.0])
+            self.assertTrue(np.all(np.isfinite(cnp.arccos(y))))
+
     def testInterp(self):
         xp, fp = np.array([0.0, 1.0, 2.5, 4.0]), np.array([1.0, 3.0, -1.0, 2.0])
         q = np.array([-1.0, 0.3, 2.0, 3.9, 5.0])

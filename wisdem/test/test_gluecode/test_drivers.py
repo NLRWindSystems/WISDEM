@@ -69,9 +69,12 @@ class TestRegression(unittest.TestCase):
         new_fname_analysis_options = f"{fname_analysis_options.split('/')[-1].split('.')[0]}_{solver}.yaml"
         write_yaml(analysis_options, new_fname_analysis_options)
 
-        _, _, _ = run_wisdem(
+        wt_opt, _, _ = run_wisdem(
             fname_wt_input, fname_modeling_options, new_fname_analysis_options
         )
+        # An open file could not be replaced by the next run on Windows
+        self.assertFalse(wt_opt.driver._rec_mgr.has_recorders())
+        wt_opt.run_model()  # still works
 
 
 if __name__ == "__main__":

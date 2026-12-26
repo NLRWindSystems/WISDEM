@@ -99,7 +99,8 @@ def _tie(function):
             return z
         x, y = _np.asarray(x), _np.asarray(y)
         tie = _np.abs(x.real - y.real) <= 1e-14 * _np.minimum(_np.abs(x.real), _np.abs(y.real))  # equal except for rounding
-        return _np.where(tie, 0.5 * (x + y), z)[()]
+        # the real part stays exactly within the limit, so that arccos(minimum(x, 1)) is never outside of its domain
+        return _np.where(tie, z.real + 0.5j * (x.imag + y.imag), z)[()]
 
     return f
 
