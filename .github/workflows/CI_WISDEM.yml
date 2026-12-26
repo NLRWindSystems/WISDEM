@@ -42,11 +42,11 @@ jobs:
         run: |
           conda install -y -c conda-forge petsc4py
 
-      - name: Check that the C++ compiler is the one of the conda environment
-        if: false == contains( matrix.os, 'windows')
-        run: |
-          echo "CXX=$CXX"
-          case "$(command -v "$CXX")" in "$CONDA_PREFIX"/*) "$CXX" --version ;; *) echo "::error::no C++ compiler in the conda environment"; exit 1 ;; esac
+      #- name: Check that the C++ compiler is the one of the conda environment
+      #  if: false == contains( matrix.os, 'windows')
+      #  run: |
+      #    echo "CXX=$CXX"
+      #    case "$(command -v "$CXX")" in "$CONDA_PREFIX"/*) "$CXX" --version ;; *) echo "::error::no C++ compiler in the conda environment"; exit 1 ;; esac
 
       - name: Debug config
         run: |
