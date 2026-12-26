@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools", "nanobind>=2.4", "ninja", "meson>=1.3", "wheel"]
-build-backend = "setuptools.build_meta"
+build-backend = "mesonpy"
+requires = ["meson-python>=0.19", "nanobind>=2.4"]
 
 [project]
 name = "wisdem"
@@ -8,7 +8,8 @@ version = "4.3.0"
 description = "Wind-Plant Integrated System Design & Engineering Model"
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "wisdem/gradframe/src/eigen/COPYING.*"]
 keywords = ["wind", "turbine", "mdao", "design", "optimization"]
 authors = [
   {name = "NREL WISDEM Team", email = "systems.engineering@nrel.gov" }
@@ -26,8 +27,6 @@ classifiers = [  # Optional
   # Indicate who your project is intended for
   "Intended Audience :: Science/Research",
   "Topic :: Scientific/Engineering",
-
-  "License :: OSI Approved :: Apache Software License",
 
   # Specify the Python versions you support here. In particular, ensure
   # that you indicate you support Python 3. These classifiers are *not*
@@ -74,7 +73,7 @@ dependencies = [
 # Similar to `dependencies` above, these must be valid existing
 # projects.
 [project.optional-dependencies] # Optional
-dev = ["meson", "ninja", "nanobind", "black", "pre-commit", "isort"]
+dev = ["meson-python", "meson", "ninja", "nanobind", "black", "pre-commit", "isort"]
 test = ["coveralls", "pytest", "pytest-cov"]
 gui = ["dearpygui"]
 docs = [
@@ -107,24 +106,20 @@ opt = ["pyoptsparse","nlopt"]
 wisdem = "wisdem.main:wisdem_cmd"
 compare_designs = "wisdem.postprocessing.compare_designs:main"
 
-# This is configuration specific to the `setuptools` build backend.
-# If you are using a different build backend, you will need to change this.
-[tool.setuptools]
-zip-safe = false
-include-package-data = false  # package-data below decides; MANIFEST.in is for the source archive
+# on Windows use Visual C++, which Python itself is built with, even if gcc is on the path
+[tool.meson-python.args]
+setup = ["--vsenv"]
 
-#[tool.setuptools.packages]
-#find = {}
-
-[tool.setuptools.packages.find]
-#where = ["wisdem"]
-exclude = ["docs", "tests", "ext", "meson_build*", "wisdem.ccblade.src*", "wisdem.gradframe.src*"]
-namespaces = true
-
-[tool.setuptools.package-data]
-# If there are data files included in your packages that need to be
-# installed, specify them here.
-"*" = ["meson*", "*.yaml", "*.yml", "*.xlsx", "*.txt", "*.so", "*.lib", "*.pyd", "*.pdb", "*.dylib", "*.dll"]
+# meson.build installs the whole wisdem folder except for what matches these patterns
+[tool.meson-python.wheel]
+exclude = [
+  "**/__pycache__/**",
+  "**/.DS_Store",
+  "**/.ipynb_checkpoints/**",
+  "**/*pytest*_out/**",
+  "**/*outputs*/**",
+  "**/_precomp.*",
+]
 
 [tool.black]
 line-length = 120
@@ -176,8 +171,7 @@ omit = ["wisdem/test/*", "wisdem/floating/visualize.py"]
 
 [tool.cibuildwheel]
 skip = ["pp*", "cp36-*", "cp37-*", "cp38-*", "*-win32", "*-win_arm64"] #, "*-musllinux*"]
-build-frontend = { name = "build", args = ["-w","-n"] }
-before-build = "pip install nanobind ninja meson setuptools wheel"
+build-frontend = "build"
 build-verbosity = "3"
 
 # https://github.com/pdfo/pdfo

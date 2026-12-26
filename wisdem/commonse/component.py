@@ -45,6 +45,7 @@ class ExplicitComponent(om.ExplicitComponent):
 
     derivative_method = "cs"  # of directional_derivative; "fd" if compute only takes real numbers
     fd_step = 1e-4  # relative to the size of the inputs
+    fd_steps = {}  # other steps for single inputs, by name
     fd_form = "central"  # or "forward", for models with jumps or if one evaluation takes long
 
     def setup_partials(self):
@@ -102,7 +103,7 @@ class ExplicitComponent(om.ExplicitComponent):
             y = self._evaluate(inputs, {k: 1j * STEP * v for k, v in direction.items()})
             return {k: v.imag / STEP for k, v in y.items()}
         size = max(np.max(np.abs(v)) / (np.max(np.abs(inputs[k])) or 1.0) for k, v in direction.items())
-        h = self.fd_step / size
+        h = max(self.fd_steps.get(k, self.fd_step) for k in direction) / size
         above = self._evaluate(inputs, {k: h * v for k, v in direction.items()})
         if self.fd_form == "forward":
             now = self._evaluate(inputs, {})
@@ -119,7 +120,23 @@ class MatrixFreeComponent(ExplicitComponent):
 
     It is also for slow models that only work with real numbers (``derivative_method = "fd"``), such as those of the costs
     of a plant.  They are evaluated for the inputs that change with the design variables, and not for all of their inputs.
+
+    setup_partials calls declare_partials without a method, so that OpenMDAO does not find the derivatives by itself.
     """
+
+    def declare_partials(self, of, wrt, **kwargs):
+        """Declare the dependencies without entries, because OpenMDAO would reserve memory for dense matrices that are never
+        used: for the tables of airfoils of a 22 MW turbine they have 65 GB, more than Windows and small computers allow."""
+        if "method" not in kwargs and kwargs.get("rows") is None:
+            kwargs.update(rows=np.zeros(0, dtype=int), cols=np.zeros(0, dtype=int))
+        return super().declare_partials(of, wrt, **kwargs)
+
+    def _setup_partials(self):
+        """Describe the partials as dense again, which check_partials needs, with zeros that take no memory."""
+        super()._setup_partials()
+        for meta in self._subjacs_info.values():
+            if meta["rows"] is not None and len(meta["rows"]) == 0:
+                meta.update(rows=None, cols=None, val=np.broadcast_to(0.0, meta["shape"]))
 
     few = 12  # inputs up to which finite differences are kept for each input, because they serve all design variables
 

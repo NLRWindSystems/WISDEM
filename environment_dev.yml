@@ -15,7 +15,6 @@ dependencies:
   - ninja
   - nlopt
   - nanobind>=2.4
-  - wheel
   - numpy
   - openmdao>=3.45.1
   - openpyxl
@@ -29,7 +28,7 @@ dependencies:
   - sortedcontainers
   - statsmodels>=0.14.5
   - meson>=1.3
-  - setuptools
+  - meson-python>=0.19
   - sphinx
   - numpydoc
   - coveralls

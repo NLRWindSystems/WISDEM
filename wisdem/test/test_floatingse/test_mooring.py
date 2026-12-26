@@ -106,13 +106,20 @@ class TestMooring(unittest.TestCase):
         for opt in (custom, chain):
             p = problem(mm.Mooring(options=opt, gamma=1.35), self.inputs)
             assert_partials(p, rtol=0.02, atol=0.02, skip=["mooring_plot_matrix"])
+        # Against the finite differences of OpenMDAO with other steps, forward and reverse
         for L in (360.0, 150.0):
             p = problem(mm.Mooring(options=custom, gamma=1.35), {**self.inputs, "line_length": np.array([L])})
-            data = p.check_partials(out_stream=None, method="fd", form="central")["comp"]
-            for of in ("constr_mooring_length", "line_mass", "mooring_mass", "mooring_cost"):
-                for (o, wrt), v in data.items():
-                    if o == of:
-                        npt.assert_allclose(v["J_fwd"], v["J_fd"], rtol=1e-4, atol=1e-6, err_msg=f"{of} {wrt}")
+            data = p.check_partials(out_stream=None, method="fd", form="central", step=2e-3, step_calc="rel_avg")["comp"]
+            for (of, wrt), v in data.items():
+                if of == "mooring_plot_matrix":
+                    continue
+                simple = of in ("constr_mooring_length", "line_mass", "mooring_mass", "mooring_cost")
+                x, y = p.get_val(wrt), p.get_val(of)  # changes of y for a change of x by its size
+                scale = np.abs(x).max() / max(np.abs(y).max(), 1e-10)
+                for J in (v["J_fwd"], v["J_rev"]):
+                    fd = v["J_fd"] * scale
+                    tol = 1e-5 if simple else 0.02
+                    npt.assert_allclose(J * scale, fd, rtol=0, atol=tol * (1 + np.abs(fd).max()), err_msg=f"{of} {wrt}")
 
     def testAnchorLoads(self):
         opt = {"n_attach": 3, "n_anchors": 6, "line_anchor": ["drag_embedment"], "line_material": ["chain"]}

@@ -1053,6 +1053,7 @@ class TestPartials(unittest.TestCase):
                     self.assertEqual(np.sum(after[0]["s_all"] != NULL), nodes)
                     comp._dresiduals.set_val(0.0)
                     comp._dinputs.set_val(0.0)
+                    comp._doutputs.set_val(0.0)  # check_partials leaves a value there
                     comp._dinputs[wrt] = change
                     prob.run_model()
                     prob.model.run_linearize()

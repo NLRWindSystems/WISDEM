@@ -125,7 +125,11 @@ to ensure the development dependencies for building, testing, and documentation 
 
     .. code-block:: bash
 
-        pip install --no-deps -e . -v
+        pip install --no-build-isolation --no-deps -e . -v
+
+   The compiled parts are rebuilt automatically when their C++ code changes.  For this Python needs the build tools of
+   ``environment_dev.yml`` (``meson-python``, ``ninja``, ``nanobind``), hence ``--no-build-isolation``.  An older installation
+   in developer mode has to be installed once more with this command.
 
 6. Register the pre-commit hooks for automatic code linting and formatting.
 

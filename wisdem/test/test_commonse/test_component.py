@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 import numpy.testing as npt
 import openmdao.api as om
+from openmdao.utils.assert_utils import assert_check_partials
 
 import wisdem.commonse.cnumpy as cnp
 from wisdem.commonse.component import NULL, ExplicitComponent, MatrixFreeComponent
@@ -79,6 +80,19 @@ def truth(a=np.array([1.0, -2.0, 3.0]), b=2.0):
 
 
 class TestComponent(unittest.TestCase):
+    def testNoDenseStorage(self):
+        """The declared partials take no memory, and check_partials finds the derivatives."""
+        p = om.Problem(reports=False)
+        c = p.model.add_subsystem("c", Example(), promotes=["*"])
+        p.setup(force_alloc_complex=True)
+        p.run_model()
+        p.compute_totals(["y"], ["a"])
+        self.assertEqual(len(c._subjacs_info), 4)
+        self.assertTrue(all(meta["val"].strides == (0, 0) for meta in c._subjacs_info.values()))
+        data = p.check_partials(out_stream=None, method="cs")
+        self.assertGreater(np.abs(data["c"]["y", "a"]["J_fwd"]).max(), 1.0)
+        assert_check_partials(data, atol=1e-10, rtol=1e-10)
+
     def testDerivatives(self):
         for cls, tol in ((Example, 1e-14), (ExampleFD, 1e-6), (ExampleForward, 1e-5)):
             for mode in ("fwd", "rev"):

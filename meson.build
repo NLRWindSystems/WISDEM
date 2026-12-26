@@ -20,7 +20,7 @@ else
 endif
 py3_dep = py3.dependency()
 
-message(py3.path())
+message(py3.full_path())
 message(py3.get_install_dir())
 
 # large template instantiations exceed the default section limit of Visual C++
@@ -31,8 +31,21 @@ nb = run_command(py3, '-c', 'import nanobind as n; print(n.source_dir()); print(
   check: true).stdout().strip().split('\n')
 nb_src = nb[0].strip()
 nb_inc = include_directories(nb[1].strip(), nb_src / '../ext/robin_map/include', is_system: true)
+# hidden symbols: without this, two nanobind extensions in one process share part of nanobind's static data on Linux and crash
 nb_lib = static_library('nanobind', nb_src / 'nb_combined.cpp', include_directories: nb_inc, pic: true,
-  dependencies: py3_dep, override_options: ['warning_level=0'],
+  dependencies: py3_dep, override_options: ['warning_level=0'], gnu_symbol_visibility: 'inlineshidden',
   cpp_args: big + ['-DNB_COMPACT_ASSERTIONS'] + cpp.get_supported_arguments('-fno-strict-aliasing'))
 
 subdir('wisdem')
+
+# All Python and data files. New files need no change here. The patterns in pyproject.toml ([tool.meson-python]) leave out
+# caches and test outputs. A compiled file that an older build left in the source folder must not replace the new one.
+fs = import('fs')
+install_subdir('wisdem', install_dir: py3.get_install_dir(),
+  exclude_directories: ['ccblade/src', 'gradframe/src', 'precomp/src'],
+  exclude_files: ['meson.build', 'ccblade/meson.build', 'gradframe/meson.build', 'precomp/meson.build.precomp',
+    'ccblade' / fs.name(ccblade_ext.full_path()), 'gradframe' / fs.name(gradframe_ext.full_path())])
+
+# The source archive holds what is needed to build and test, not the documentation and examples
+meson.add_dist_script(py3, '-c',
+  'import os, shutil; [shutil.rmtree(os.path.join(os.environ["MESON_DIST_ROOT"], d)) for d in ("docs", "examples")]')

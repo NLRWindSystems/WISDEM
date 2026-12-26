@@ -22,8 +22,11 @@ def run_component(comp, inputs):
     return p
 
 
-def check_partials(comp):
-    """Compare compute_partials with the complex step of compute, for a random change of each input, at the current point."""
+def check_partials(comp, loose=()):
+    """Compare compute_partials with the complex step of compute, for a random change of each input, at the current point.
+
+    loose are outputs with larger rounding errors.
+    """
     comp.run_linearize()
     rng = np.random.default_rng(0)
     x = {k: comp._inputs[k].copy() for k in comp._inputs}
@@ -36,7 +39,7 @@ def check_partials(comp):
         comp.run_apply_linear("fwd")
         for of, r in ref.items():
             if r.size:
-                tol = 1e-6 * np.max(np.abs(r)) + 1e-11 * np.max(np.abs(comp._outputs[of])) + 1e-20  # the second for rounding errors
+                tol = (1e-5 if of in loose else 1e-6) * np.max(np.abs(r)) + 1e-11 * np.max(np.abs(comp._outputs[of])) + 1e-20  # the second for rounding errors
                 npt.assert_allclose(comp._dresiduals[of], r, atol=tol, rtol=0, err_msg=of + " " + k)
 
 

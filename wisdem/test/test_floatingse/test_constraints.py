@@ -18,6 +18,7 @@ class TestConstraints(unittest.TestCase):
         opt = {}
         opt["floating"] = {}
         opt["WISDEM"] = {}
+        opt["WISDEM"]["n_dlc"] = 1
         opt["WISDEM"]["FloatingSE"] = {}
         opt["floating"]["members"] = {}
         opt["floating"]["members"]["n_members"] = n_member = 6

@@ -100,7 +100,7 @@ class Test(unittest.TestCase):
             prob.run_model()
             for comp in prob.model.system_iter(recurse=True, typ=ExplicitComponent):
                 with self.subTest(comp=comp.name, m_user=m_user):
-                    check_partials(comp)
+                    check_partials(comp, loose=["f1", "f2", "structural_frequencies"])  # f1 and f2 are nearly the same
 
     def testBucklingPartials(self):
         """The critical stress for global buckling depends on all elements, or only on their yield stress if it is at its lower bound."""

@@ -14,7 +14,7 @@ import wisdem.commonse.utilization_constraints as util_con
 from wisdem.commonse import eps, gravity
 from wisdem.commonse.wind_wave_drag import CylinderEnvironment
 from wisdem.commonse.akima import Akima
-from wisdem.commonse.component import STEP, ExplicitComponent
+from wisdem.commonse.component import STEP, ExplicitComponent, MatrixFreeComponent
 
 NULL = -9999
 NREFINE_DEFAULT = 1
@@ -1456,7 +1456,7 @@ class ShellMassCost(ExplicitComponent):
         partials["shell_I_base", "shell_mass_user"] = 0.0 if user == 0.0 else np.r_[Ixx, Ixx, Izz] / total
 
 
-class MemberComplex(ExplicitComponent):
+class MemberComplex(MatrixFreeComponent):
     """
     Convert the YAML inputs into more native and easy to use variables.
 
@@ -1766,7 +1766,7 @@ class MemberComplex(ExplicitComponent):
         # The other inputs change the geometry or the mass.  The number and the order of the nodes depend on their values
         others = [k for k in outputs if k not in material.values()]
         for wrt in inputs:
-            self.declare_partials(special.get(wrt, others), wrt, method="cs")
+            self.declare_partials(special.get(wrt, others), wrt)  # by complex steps, see MatrixFreeComponent
 
     def node(self, s):
         """The key of the node at s if there is one.  The imaginary part of the complex step does not make another node."""

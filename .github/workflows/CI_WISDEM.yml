@@ -23,6 +23,13 @@ jobs:
       - name: checkout repository
         uses: actions/checkout@v7
 
+      # In one step with the other packages, because adding petsc4py later can fail with conflicts
+      - name: Add dependencies for Linux and macOS to the environment file
+        if: false == contains( matrix.os, 'windows')
+        run: |
+          sed -i.bak 's/^  # - petsc4py.*/  - petsc4py/' environment_dev.yml
+          grep petsc4py environment_dev.yml
+
       - name: Install conda/mamba
         uses: conda-incubator/setup-miniconda@v4
         # https://github.com/marketplace/actions/setup-miniconda
@@ -36,30 +43,17 @@ jobs:
           activate-environment: test
           auto-activate-base: false
 
-      # The C++ compiler comes with the environment file
-      - name: Add dependencies for Linux and macOS
-        if: false == contains( matrix.os, 'windows')
-        run: |
-          conda install -y -c conda-forge petsc4py
-
-      #- name: Check that the C++ compiler is the one of the conda environment
-      #  if: false == contains( matrix.os, 'windows')
-      #  run: |
-      #    echo "CXX=$CXX"
-      #    case "$(command -v "$CXX")" in "$CONDA_PREFIX"/*) "$CXX" --version ;; *) echo "::error::no C++ compiler in the conda environment"; exit 1 ;; esac
-
       - name: Debug config
         run: |
           conda list
           which pip
-          which -a g++
-          echo $CXX
           echo $CONDA_PREFIX
 
-      - name: Install WISDEM with setup
+      # Meson finds the compiler of the conda environment by itself
+      - name: Install WISDEM
         run: |
-          export CXX=${CONDA_PREFIX}/bin/g++
-          pip install --no-build-isolation --no-deps -e . -vv
+          pip install --no-build-isolation --no-deps -e . -v
+          python -X faulthandler -c "import wisdem.ccblade, wisdem.gradframe"
 
       # Debugging session
       #- name: Setup tmate session
@@ -122,14 +116,16 @@ jobs:
             echo "CC=${{ steps.install_cc.outputs.cc }}" >> $GITHUB_ENV
             echo "CXX=${{ steps.install_cc.outputs.cxx }}" >> $GITHUB_ENV
 
-      - name: Install WISDEM with setup
-        env:
-            MESON_ARGS: "-Dpython_target=${{ steps.cp.outputs.python-path }}"
+      - name: Install WISDEM
         run: |
           '${{ steps.cp.outputs.python-path }}' -m pip install --upgrade pip pytest numpy windIO
           '${{ steps.cp.outputs.python-path }}' -m pip install -v .
 
       - name: Limited test
         run: |
-          cd wisdem/test/test_gluecode
+          # outside of the source folder, which has no compiled files, to test the installed package
+          mkdir -p installed/a/b
+          cp -r examples installed/
+          cp -r wisdem/test/test_gluecode installed/a/b/
+          cd installed/a/b/test_gluecode
           pytest -p no:warnings --disable-warnings test_g* test_derivatives.py

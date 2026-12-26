@@ -14,7 +14,6 @@ build:
     #python: "mambaforge-latest"
   apt_packages:
       - snapd
-      - gfortran
   jobs:
     # Read the docs needs a couple packages not in the environment file
     pre_install:

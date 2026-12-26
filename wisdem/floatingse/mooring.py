@@ -1,5 +1,5 @@
 import wisdem.commonse.cnumpy as np
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import MatrixFreeComponent
 import openmdao.api as om
 
 import moorpy as mp
@@ -10,7 +10,7 @@ NLINES_MAX = 15
 NPTS_PLOT = 101
 
 
-class Mooring(ExplicitComponent):
+class Mooring(MatrixFreeComponent):
     """
     Sets mooring line properties then writes MAP input file and executes MAP.
 
@@ -92,11 +92,8 @@ class Mooring(ExplicitComponent):
     """
 
     derivative_method = "fd"  # MoorPy only works with real numbers
-    fd_step = 1e-3
-    # Central differences with steps relative to the inputs, or in their units for inputs of zero.  MoorPy finds the lines
-    # after a motion of the platform to 1 mm only, so that motions need larger steps than the properties of the system
-    fd_options = dict(method="fd", form="central", step=1e-4, step_calc="rel_avg", minimum_step=1e-5)
-    fd_motion = dict(fd_options, step=1e-3, minimum_step=1e-4)
+    # MoorPy finds the lines after a motion of the platform to 1 mm only, so that motions need larger steps
+    fd_steps = dict.fromkeys(["max_surge_fraction", "operational_heel", "survival_heel"], 1e-3)
 
     def initialize(self):
         self.options.declare("options")
@@ -372,7 +369,6 @@ class Mooring(ExplicitComponent):
     def setup_partials(self):
         custom_line = self.options["options"]["line_material"][0] == "custom"
         custom_anchor = self.options["options"]["line_anchor"][0] == "custom"
-        n_lines = self.options["options"]["n_anchors"]
 
         # Results of MoorPy
         surge = ["max_surge_restoring_force", "constr_axial_load"]
@@ -382,63 +378,25 @@ class Mooring(ExplicitComponent):
         system = ["water_depth", "fairlead_radius", "fairlead", "line_length", "line_diameter", "anchor_radius"]
         if custom_line:
             system += ["line_mass_density_coeff", "line_stiffness_coeff"]
-        self.declare_partials(lines, system, **self.fd_options)
-        self.declare_partials(surge, "max_surge_fraction", **self.fd_motion)
-        self.declare_partials("operational_heel_restoring_force", "operational_heel", **self.fd_motion)
-        self.declare_partials(["survival_heel_restoring_force"] + anchors, "survival_heel", **self.fd_motion)
+        self.declare_partials(lines, system)
+        self.declare_partials(surge, "max_surge_fraction")
+        self.declare_partials("operational_heel_restoring_force", "operational_heel")
+        self.declare_partials(["survival_heel_restoring_force"] + anchors, "survival_heel")
 
         # Simple formulas
         geometry = ["line_length", "water_depth", "fairlead", "anchor_radius", "fairlead_radius", "survival_heel"]
         self.declare_partials("constr_mooring_length", geometry)
-        self.declare_partials("constr_anchor_vertical", "anchor_max_vertical_load", val=1.0)
-        self.declare_partials("constr_anchor_lateral", "anchor_max_lateral_load", val=1.0)
+        self.declare_partials("constr_anchor_vertical", "anchor_max_vertical_load")
+        self.declare_partials("constr_anchor_lateral", "anchor_max_lateral_load")
         self.declare_partials(["line_mass", "mooring_mass"], "line_length")
         if custom_line:
             self.declare_partials(["line_mass", "mooring_mass"], ["line_diameter", "line_mass_density_coeff"])
             self.declare_partials("mooring_cost", "line_cost_rate_coeff")
-            self.declare_partials("constr_axial_load", "line_breaking_load_coeff", **self.fd_options)
+            self.declare_partials("constr_axial_load", "line_breaking_load_coeff")
         else:
-            self.declare_partials(["line_mass", "mooring_mass"], "line_diameter", **self.fd_options)
+            self.declare_partials(["line_mass", "mooring_mass"], "line_diameter")
         if custom_anchor:
-            self.declare_partials("mooring_mass", "anchor_mass", val=n_lines)
-            self.declare_partials("mooring_cost", "anchor_cost", val=n_lines)
+            self.declare_partials("mooring_mass", "anchor_mass")
+            self.declare_partials("mooring_cost", "anchor_cost")
             self.declare_partials("mooring_cost", "line_length")
-            self.declare_partials("mooring_cost", "line_diameter", **({} if custom_line else self.fd_options))
-
-    def compute_partials(self, inputs, partials):
-        """Only the simple formulas; OpenMDAO finds the others with finite differences."""
-        L, depth, fairlead, R_anchor, R_fairlead, heel, d = (
-            inputs[k][0]
-            for k in ("line_length", "water_depth", "fairlead", "anchor_radius", "fairlead_radius", "survival_heel", "line_diameter")
-        )
-        gamma, n_lines = self.options["gamma"], self.options["options"]["n_anchors"]
-        of = "constr_mooring_length"
-        if L > depth - fairlead:
-            limit = 0.95 * (R_anchor + depth - fairlead)
-            slopes = {"water_depth": 0.95, "fairlead": -0.95, "anchor_radius": 0.95}
-        else:
-            limit = depth - fairlead - gamma * R_fairlead * np.sin(heel)
-            slopes = {"water_depth": 1.0, "fairlead": -1.0, "fairlead_radius": -gamma * np.sin(heel)}
-            slopes["survival_heel"] = -gamma * R_fairlead * np.cos(heel)
-        partials[of, "line_length"] = 1.0 / limit
-        for k in ("water_depth", "fairlead", "anchor_radius", "fairlead_radius", "survival_heel"):
-            partials[of, k] = -L / limit**2 * slopes.get(k, 0.0)
-
-        custom_anchor = self.options["options"]["line_anchor"][0] == "custom"
-        line_mat = self.options["options"]["line_material"][0]
-        if line_mat == "custom":
-            mass_coeff, cost_coeff = inputs["line_mass_density_coeff"][0], inputs["line_cost_rate_coeff"][0]
-            mass_den, cost_rate = mass_coeff * d**2, cost_coeff * d**2
-            for of, n in (("line_mass", 1), ("mooring_mass", n_lines)):
-                partials[of, "line_diameter"] = 2.0 * n * mass_coeff * d * L
-                partials[of, "line_mass_density_coeff"] = n * d**2 * L
-            partials["mooring_cost", "line_cost_rate_coeff"] = n_lines * d**2 * L
-            if custom_anchor:
-                partials["mooring_cost", "line_diameter"] = 2.0 * n_lines * cost_coeff * d * L
-        else:
-            stud = line_mat == "chain_stud"
-            line_props = getLineProps(1e3 * d / (1.89 if stud else 1.8), material="chain_studlink" if stud else line_mat, source="default")
-            mass_den, cost_rate = line_props["m"], line_props["cost"]
-        partials["line_mass", "line_length"], partials["mooring_mass", "line_length"] = mass_den, n_lines * mass_den
-        if custom_anchor:
-            partials["mooring_cost", "line_length"] = n_lines * cost_rate
+            self.declare_partials("mooring_cost", "line_diameter")
