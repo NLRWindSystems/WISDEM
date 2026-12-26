@@ -52,6 +52,8 @@ jobs:
         run: |
           conda list
           which pip
+          which -a g++
+          echo $CXX
 
       - name: Install WISDEM with setup
         run: |
