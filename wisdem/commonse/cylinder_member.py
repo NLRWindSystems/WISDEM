@@ -3479,8 +3479,8 @@ class CylinderPostFrame(ExplicitComponent):
         for name, v in self.checks(inputs).items():
             outputs[name] = v
 
-    def checks(self, inputs, column=None):
-        """All outputs, as a dictionary.
+    def checks(self, inputs, column=None, shell=True):
+        """All outputs, as a dictionary, without the shell buckling of the Eurocode if shell is False.
 
         In the DNV method the sections depend on each other through a few values of the whole column: its length, the
         mean stresses and the buckling limit.  For derivatives compute_partials gives them in column, a list with a
@@ -3553,18 +3553,9 @@ class CylinderPostFrame(ExplicitComponent):
             hoop_euro = util_euro.hoopStressEurocode(d_sec, t, L_buckling, hoop_stress)
             outputs["hoop_stress_euro"] = hoop_euro
 
-            for k in range(n_dlc):
-                shell_buckling[:, k] = util_euro.shellBucklingEurocode(
-                    d[:, k],
-                    t[:, k],
-                    axial_stress[:, k],
-                    hoop_euro[:, k],
-                    shear_stress[:, k],
-                    L_buckling[:, k],
-                    E[:, k],
-                    sigma_y[:, k],
-                    gamma_f,
-                    gamma_b,
+            if shell:
+                shell_buckling = util_euro.shellBucklingEurocode(
+                    d, t, axial_stress, hoop_euro, shear_stress, L_buckling, E, sigma_y, gamma_f, gamma_b
                 )
 
             h_cyl = inputs["bending_height"]
@@ -3698,17 +3689,39 @@ class CylinderPostFrame(ExplicitComponent):
             )  # fmt: skip
         return column
 
+    def _shell_partials(self, inputs):
+        """Derivatives of the shell buckling of the Eurocode with respect to the stresses and properties of each section."""
+        opt = self.options["modeling_options"]
+        y = self.checks(inputs, shell=False)
+        d, t, E, sigma_y = (inputs[k][:, np.newaxis] for k in ("outer_diameter_full", "t_full", "E_full", "sigma_y_full"))
+        return util_euro.shellBucklingEurocode_partials(
+            d, t, y["axial_stress"], y["hoop_stress_euro"], y["shear_stress"], opt["buckling_length"], E, sigma_y,
+            opt["gamma_f"], opt["gamma_b"],
+        )  # fmt: skip
+
     def compute_partials(self, inputs, partials):
         """One complex step per input, or two for values at nodes, changes all sections at once, because each section only
-        depends on its own values.  The coupling of the sections by the DNV method is added as a product of vectors."""
+        depends on its own values.  The coupling of the sections by the DNV method is added as a product of vectors.  The shell
+        buckling of the Eurocode follows from the changes of the stresses and its derivatives, which are computed once."""
         n_dlc, n = self.options["n_dlc"], self.options["n_full"] - 1
         column = None if self.eurocode else self._column(inputs)
         x = {k: inputs[k].astype(complex) for k in inputs}
+        shell = self._shell_partials(inputs) if self.eurocode else None
+        direct = {"t_full": "t", "E_full": "E", "sigma_y_full": "sigma_y"}
 
         def change(wrt, direction):
             with np.complex_step():
-                y = self.checks({**x, wrt: inputs[wrt] + 1j * STEP * direction}, column)
-            return {k: np.imag(v) / STEP for k, v in y.items()}
+                y = self.checks({**x, wrt: inputs[wrt] + 1j * STEP * direction}, column, shell=False)
+            y = {k: np.imag(v) / STEP for k, v in y.items()}
+            if shell is not None:
+                stresses = (("sigma_z", "axial_stress"), ("sigma_t", "hoop_stress_euro"), ("tau_zt", "shear_stress"))
+                dy = sum(shell[k] * y[stress] for k, stress in stresses)
+                if wrt in direct:
+                    dy = dy + shell[direct[wrt]] * direction
+                elif wrt == "outer_diameter_full":
+                    dy = dy + shell["d_lower"] * direction[:-1, np.newaxis] + shell["d_upper"] * direction[1:, np.newaxis]
+                y["constr_shell_buckling"] = dy
+            return y
 
         def coupled(wrt, dy, dh):
             """Derivatives of the global utilization in all sections, load cases last, for changes in one section."""

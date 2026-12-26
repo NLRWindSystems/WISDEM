@@ -551,8 +551,10 @@ def sectional2nodal(x):
 
 
 def cubic_spline_eval(x1, x2, f1, f2, g1, g2, x):
-    spline = CubicSplineSegment(x1, x2, f1, f2, g1, g2)
-    return spline.eval(x)
+    """Cubic between x1 and x2 with the values f1 and f2 and the slopes g1 and g2 at the ends, for arrays of any shape."""
+    h = x2 - x1
+    s = (x - x1) / h
+    return (1.0 - s) ** 2 * (f1 * (1.0 + 2.0 * s) + g1 * h * s) + s**2 * (f2 * (3.0 - 2.0 * s) - g2 * h * (1.0 - s))
 
 
 class CubicSplineSegment(object):

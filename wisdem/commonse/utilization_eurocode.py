@@ -70,61 +70,50 @@ def bucklingGL(d, t, Fz, Myy, tower_height, E, sigma_y, gamma_f=1.2, gamma_b=1.1
     return GL_utilization
 
 
+def _piecewise(x, pieces, last):
+    """Values of the first piece, (upper end, value), that x is not above, or last.  All arguments may be arrays."""
+    for end, value in reversed(pieces):
+        last = np.where(np.real(x) <= np.real(end), value, last)
+    return last
+
+
 def shellBucklingEurocode(d, t, sigma_z, sigma_t, tau_zt, L_reinforced, E, sigma_y, gamma_f=1.2, gamma_b=1.1):
     """
-    Estimate shell buckling utilization along tower.
+    Estimate shell buckling utilization along tower, from EN 1993-1-6.
+
+    All sections, and load cases if there are more dimensions, are evaluated at once.
 
     Arguments:
-    npt - number of locations at each node at which stress is evaluated.
-    sigma_z - axial stress at npt*node locations.  must be in order
-                  [(node1_pts1-npt), (node2_pts1-npt), ...]
-    sigma_t - azimuthal stress given at npt*node locations
-    tau_zt - shear stress (z, theta) at npt*node locations
+    d - diameters at the nodes, one more than there are sections
+    t - thickness of each section
+    sigma_z - axial stress
+    sigma_t - azimuthal stress
+    tau_zt - shear stress (z, theta)
+    L_reinforced - reinforcement length
     E - modulus of elasticity
     sigma_y - yield stress
-    L_reinforced - reinforcement length - structure is re-discretized with this spacing
     gamma_f - safety factor for stresses
     gamma_b - safety factor for buckling
 
     Returns:
-    z
-    EU_utilization: - array of shell buckling utilizations evaluted at (z[0] at npt locations, \n
-                      z[0]+L_reinforced at npt locations, ...). \n
-                      Each utilization must be < 1 to avoid failure.
+    EU_utilization: - array of shell buckling utilizations.  Each utilization must be < 1 to avoid failure.
     """
+    return _shell_buckling(d[:-1], d[1:], t, sigma_z, sigma_t, tau_zt, E, sigma_y, L_reinforced, gamma_f, gamma_b)
 
-    n = len(t)
-    EU_utilization = np.zeros(n)
-    sigma_z_sh = np.zeros(n)
-    sigma_t_sh = np.zeros(n)
-    tau_zt_sh = np.zeros(n)
 
-    for i in range(n):
-        h = L_reinforced[i]
+def shellBucklingEurocode_partials(d, t, sigma_z, sigma_t, tau_zt, L_reinforced, E, sigma_y, gamma_f=1.2, gamma_b=1.1):
+    """
+    Derivatives of shellBucklingEurocode, whose sections do not depend on each other.
 
-        r1 = d[i] / 2.0 - t[i] / 2.0
-        r2 = d[i + 1] / 2.0 - t[i] / 2.0
-
-        sigma_z_shell = sigma_z[i]
-        sigma_t_shell = sigma_t[i]
-        tau_zt_shell = tau_zt[i]
-
-        # TODO: the following is non-smooth, although in general its probably OK
-        # change to magnitudes and add safety factor
-        sigma_z_shell = gamma_f * np.abs(sigma_z_shell)
-        sigma_t_shell = gamma_f * np.abs(sigma_t_shell)
-        tau_zt_shell = gamma_f * np.abs(tau_zt_shell)
-
-        EU_utilization[i] = _shellBucklingOneSection(
-            h, r1, r2, t[i], gamma_b, sigma_z_shell, sigma_t_shell, tau_zt_shell, E[i], sigma_y[i]
-        )
-
-        # make them into vectors
-        sigma_z_sh[i] = sigma_z_shell
-        sigma_t_sh[i] = sigma_t_shell
-        tau_zt_sh[i] = tau_zt_shell
-
-    return EU_utilization  # this is utilization must be <1
+    Returns a dictionary with arrays of the shape of the utilization, for d_lower and d_upper (the diameters at both ends of
+    each section), t, sigma_z, sigma_t, tau_zt, E and sigma_y.
+    """
+    names = ("d_lower", "d_upper", "t", "sigma_z", "sigma_t", "tau_zt", "E", "sigma_y")
+    x = np.broadcast_arrays(d[:-1], d[1:], t, sigma_z, sigma_t, tau_zt, E, sigma_y)
+    step = 1e-30
+    # One evaluation with a copy of all sections for each argument
+    moved = [v + 1j * step * (np.arange(len(x)) == i).reshape((-1,) + (1,) * v.ndim) for i, v in enumerate(x)]
+    return dict(zip(names, np.imag(_shell_buckling(*moved, L_reinforced, gamma_f, gamma_b)) / step))
 
 
 def _cxsmooth(omega, rovert):
@@ -140,40 +129,21 @@ def _cxsmooth(omega, rovert):
     ptL3 = (0.5 + Cxb) * rovert - 1.0
     ptR3 = (0.5 + Cxb) * rovert + 1.0
 
-    if omega < ptL1:
-        Cx = constant - 1.83 / omega + 2.07 / omega**2
-
-    elif omega >= ptL1 and omega <= ptR1:
-        fL = constant - 1.83 / ptL1 + 2.07 / ptL1**2
-        fR = 1.0
-        gL = 1.83 / ptL1**2 - 4.14 / ptL1**3
-        gR = 0.0
-        Cx = cubic_spline_eval(ptL1, ptR1, fL, fR, gL, gR, omega)
-
-    elif omega > ptR1 and omega < ptL2:
-        Cx = 1.0
-
-    elif omega >= ptL2 and omega <= ptR2:
-        fL = 1.0
-        fR = 1 + 0.2 / Cxb * (1 - 2.0 * ptR2 / rovert)
-        gL = 0.0
-        gR = -0.4 / Cxb / rovert
-        Cx = cubic_spline_eval(ptL2, ptR2, fL, fR, gL, gR, omega)
-
-    elif omega > ptR2 and omega < ptL3:
-        Cx = 1 + 0.2 / Cxb * (1 - 2.0 * omega / rovert)
-
-    elif omega >= ptL3 and omega <= ptR3:
-        fL = 1 + 0.2 / Cxb * (1 - 2.0 * ptL3 / rovert)
-        fR = 0.6
-        gL = -0.4 / Cxb / rovert
-        gR = 0.0
-        Cx = cubic_spline_eval(ptL3, ptR3, fL, fR, gL, gR, omega)
-
-    else:
-        Cx = 0.6
-
-    return Cx
+    short = lambda x: constant - 1.83 / x + 2.07 / x**2
+    long = lambda x: 1 + 0.2 / Cxb * (1 - 2.0 * x / rovert)
+    slope = -0.4 / Cxb / rovert
+    return _piecewise(
+        omega,
+        [
+            (ptL1, short(omega)),
+            (ptR1, cubic_spline_eval(ptL1, ptR1, short(ptL1), 1.0, 1.83 / ptL1**2 - 4.14 / ptL1**3, 0.0, omega)),
+            (ptL2, 1.0),
+            (ptR2, cubic_spline_eval(ptL2, ptR2, 1.0, long(ptR2), 0.0, slope, omega)),
+            (ptL3, long(omega)),
+            (ptR3, cubic_spline_eval(ptL3, ptR3, long(ptL3), 0.6, slope, 0.0, omega)),
+        ],
+        0.6,
+    )
 
 
 def _sigmasmooth(omega, E, rovert):
@@ -182,213 +152,140 @@ def _sigmasmooth(omega, E, rovert):
     ptL = 1.63 * rovert * Ctheta - 1
     ptR = 1.63 * rovert * Ctheta + 1
 
-    if omega < 20.0 * Ctheta:
-        offset = 10.0 / (20 * Ctheta) ** 2 - 5 / (20 * Ctheta) ** 3
-        Cthetas = 1.5 + 10.0 / omega**2 - 5 / omega**3 - offset
-        sigma = 0.92 * E * Cthetas / omega / rovert
+    offset = 10.0 / (20 * Ctheta) ** 2 - 5 / (20 * Ctheta) ** 3
+    Cthetas = 1.5 + 10.0 / omega**2 - 5 / omega**3 - offset
 
-    elif omega >= 20.0 * Ctheta and omega < ptL:
-        sigma = 0.92 * E * Ctheta / omega / rovert
-
-    elif omega >= ptL and omega <= ptR:
-        alpha1 = 0.92 / 1.63 - 2.03 / 1.63**4
-
-        fL = 0.92 * E * Ctheta / ptL / rovert
-        fR = E * (1.0 / rovert) ** 2 * (alpha1 + 2.03 * (Ctheta / ptR * rovert) ** 4)
-        gL = -0.92 * E * Ctheta / rovert / ptL**2
-        gR = -E * (1.0 / rovert) * 2.03 * 4 * (Ctheta / ptR * rovert) ** 3 * Ctheta / ptR**2
-
-        sigma = cubic_spline_eval(ptL, ptR, fL, fR, gL, gR, omega)
-
-    else:
-        alpha1 = 0.92 / 1.63 - 2.03 / 1.63**4
-        sigma = E * (1.0 / rovert) ** 2 * (alpha1 + 2.03 * (Ctheta / omega * rovert) ** 4)
-
-    return sigma
+    alpha1 = 0.92 / 1.63 - 2.03 / 1.63**4
+    medium = lambda x: 0.92 * E * Ctheta / x / rovert
+    long = lambda x: E * (1.0 / rovert) ** 2 * (alpha1 + 2.03 * (Ctheta / x * rovert) ** 4)
+    gL = -0.92 * E * Ctheta / rovert / ptL**2
+    gR = -E * (1.0 / rovert) * 2.03 * 4 * (Ctheta / ptR * rovert) ** 3 * Ctheta / ptR**2
+    return _piecewise(
+        omega,
+        [
+            (20.0 * Ctheta, 0.92 * E * Cthetas / omega / rovert),
+            (ptL, medium(omega)),
+            (ptR, cubic_spline_eval(ptL, ptR, medium(ptL), long(ptR), gL, gR, omega)),
+        ],
+        long(omega),
+    )
 
 
 def _tausmooth(omega, rovert):
-    ptL1 = 9
-    ptR1 = 11
+    ptL1 = 9.0
+    ptR1 = 11.0
 
     ptL2 = 8.7 * rovert - 1
     ptR2 = 8.7 * rovert + 1
 
-    if omega < ptL1:
-        C_tau = np.sqrt(1.0 + 42.0 / omega**3 - 42.0 / 10**3)
-
-    elif omega >= ptL1 and omega <= ptR1:
-        fL = np.sqrt(1.0 + 42.0 / ptL1**3 - 42.0 / 10**3)
-        fR = 1.0
-        gL = -63.0 / ptL1**4 / fL
-        gR = 0.0
-        C_tau = cubic_spline_eval(ptL1, ptR1, fL, fR, gL, gR, omega)
-
-    elif omega > ptR1 and omega < ptL2:
-        C_tau = 1.0
-
-    elif omega >= ptL2 and omega <= ptR2:
-        fL = 1.0
-        fR = 1.0 / 3.0 * np.sqrt(ptR2 / rovert) + 1 - np.sqrt(8.7) / 3
-        gL = 0.0
-        gR = 1.0 / 6 / np.sqrt(ptR2 * rovert)
-        C_tau = cubic_spline_eval(ptL2, ptR2, fL, fR, gL, gR, omega)
-
-    else:
-        C_tau = 1.0 / 3.0 * np.sqrt(omega / rovert) + 1 - np.sqrt(8.7) / 3
-
-    return C_tau
+    fL = np.sqrt(1.0 + 42.0 / ptL1**3 - 42.0 / 10**3)
+    long = lambda x: 1.0 / 3.0 * np.sqrt(x / rovert) + 1 - np.sqrt(8.7) / 3
+    # The value under the root is only negative for lengths of another piece
+    short = np.sqrt(np.maximum(1.0 + 42.0 / omega**3 - 42.0 / 10**3, 0.1))
+    return _piecewise(
+        omega,
+        [
+            (ptL1, short),
+            (ptR1, cubic_spline_eval(ptL1, ptR1, fL, 1.0, -63.0 / ptL1**4 / fL, 0.0, omega)),
+            (ptL2, 1.0),
+            (ptR2, cubic_spline_eval(ptL2, ptR2, 1.0, long(ptR2), 0.0, 1.0 / 6 / np.sqrt(ptR2 * rovert), omega)),
+        ],
+        long(omega),
+    )
 
 
-def _shellBucklingOneSection(h, r1, r2, t, gamma_b, sigma_z, sigma_t, tau_zt, E, sigma_y):
+def _power(x, k):
+    """x**k for x >= 0 and k > 1, also with complex k, for which NumPy has no value at zero."""
+    zero = x == 0.0
+    return np.where(zero, 0.0, np.where(zero, 1.0, x) ** k)
+
+
+def _shell_buckling(d_lower, d_upper, t, sigma_z, sigma_t, tau_zt, E, sigma_y, h, gamma_f, gamma_b):
     """
-    Estimate shell buckling for one tapered cylindrical shell section.
+    Shell buckling utilization of tapered cylindrical shell sections, for arrays of any shape.
 
     Arguments:
-    h - height of conical section
-    r1 - radius at bottom
-    r2 - radius at top
+    d_lower, d_upper - outer diameters at the bottom and top
     t - shell thickness
-    E - modulus of elasticity
-    sigma_y - yield stress
-    gamma_b - buckling reduction safety factor
     sigma_z - axial stress component
     sigma_t - azimuthal stress component
     tau_zt - shear stress component (z, theta)
-
-    Returns:
-    EU_utilization, shell buckling utilization which must be < 1 to avoid failure
-
+    E - modulus of elasticity
+    sigma_y - yield stress
+    h - height of conical section
+    gamma_f - safety factor for stresses
+    gamma_b - buckling reduction safety factor
     """
+    r1 = d_lower / 2.0 - t / 2.0
+    r2 = d_upper / 2.0 - t / 2.0
+
+    # TODO: the following is non-smooth, although in general its probably OK
+    # change to magnitudes and add safety factor
+    sigma_z = gamma_f * np.abs(sigma_z)
+    sigma_t = gamma_f * np.abs(sigma_t)
+    tau_zt = gamma_f * np.abs(tau_zt)
 
     # NOTE: definition of r1, r2 switched from Eurocode document to be consistent with FEM.
 
-    # ----- geometric parameters --------
+    # ----- geometric parameters, for axial and hoop stress --------
     beta = np.arctan2(r1 - r2, h)
-    L = h / np.cos(beta)
-
-    # ------------- axial stress -------------
-    # length parameter
-    le = L
+    le = h / np.cos(beta)
     re = 0.5 * (r1 + r2) / np.cos(beta)
     omega = le / np.sqrt(re * t)
     rovert = re / t
 
-    # compute Cx
-    Cx = _cxsmooth(omega, rovert)
-
-    # if omega <= 1.7:
-    #     Cx = 1.36 - 1.83/omega + 2.07/omega/omega
-    # elif omega > 0.5*rovert:
-    #     Cxb = 6.0  # clamped-clamped
-    #     Cx = max(0.6, 1 + 0.2/Cxb*(1-2.0*omega/rovert))
-    # else:
-    #     Cx = 1.0
-
+    # ------------- axial stress -------------
     # critical axial buckling stress
-    sigma_z_Rcr = 0.605 * E * Cx / rovert
+    sigma_z_Rcr = 0.605 * E * _cxsmooth(omega, rovert) / rovert
 
     # compute buckling reduction factors
-    lambda_z0 = 0.2
-    beta_z = 0.6
-    eta_z = 1.0
     Q = 25.0  # quality parameter - high
-    lambda_z = np.sqrt(sigma_y / sigma_z_Rcr)
     delta_wk = 1.0 / Q * np.sqrt(rovert) * t
     alpha_z = 0.62 / (1 + 1.91 * (delta_wk / t) ** 1.44)
-
-    chi_z = _buckling_reduction_factor(alpha_z, beta_z, eta_z, lambda_z0, lambda_z)
+    chi_z = _buckling_reduction_factor(alpha_z, 0.6, 0.2, np.sqrt(sigma_y / sigma_z_Rcr))
 
     # design buckling stress
-    sigma_z_Rk = chi_z * sigma_y
-    sigma_z_Rd = sigma_z_Rk / gamma_b
+    sigma_z_Rd = chi_z * sigma_y / gamma_b
 
     # ---------------- hoop stress ------------------
-
-    # length parameter
-    le = L
-    re = 0.5 * (r1 + r2) / (np.cos(beta))
-    omega = le / np.sqrt(re * t)
-    rovert = re / t
-
-    # Ctheta = 1.5  # clamped-clamped
-    # CthetaS = 1.5 + 10.0/omega**2 - 5.0/omega**3
-
-    # # critical hoop buckling stress
-    # if (omega/Ctheta < 20.0):
-    #     sigma_t_Rcr = 0.92*E*CthetaS/omega/rovert
-    # elif (omega/Ctheta > 1.63*rovert):
-    #     sigma_t_Rcr = E*(1.0/rovert)**2*(0.275 + 2.03*(Ctheta/omega*rovert)**4)
-    # else:
-    #     sigma_t_Rcr = 0.92*E*Ctheta/omega/rovert
-
+    # critical hoop buckling stress
     sigma_t_Rcr = np.maximum(eps, _sigmasmooth(omega, E, rovert))
 
-    # buckling reduction factor
-    alpha_t = 0.65  # high fabrication quality
-    lambda_t0 = 0.4
-    beta_t = 0.6
-    eta_t = 1.0
-    lambda_t = np.sqrt(sigma_y / sigma_t_Rcr)
-
-    chi_theta = _buckling_reduction_factor(alpha_t, beta_t, eta_t, lambda_t0, lambda_t)
-
-    sigma_t_Rk = chi_theta * sigma_y
-    sigma_t_Rd = sigma_t_Rk / gamma_b
+    # buckling reduction factor, high fabrication quality
+    chi_theta = _buckling_reduction_factor(0.65, 0.6, 0.4, np.sqrt(sigma_y / sigma_t_Rcr))
+    sigma_t_Rd = chi_theta * sigma_y / gamma_b
 
     # ----------------- shear stress ----------------------
-
     # length parameter
-    le = h
     rho = np.sqrt((r1 + r2) / (2.0 * r2))
     re = (1.0 + rho - 1.0 / rho) * r2 * np.cos(beta)
-    omega = le / np.sqrt(re * t)
+    omega = h / np.sqrt(re * t)
     rovert = re / t
 
-    # if (omega < 10):
-    #     C_tau = np.sqrt(1.0 + 42.0/omega**3)
-    # elif (omega > 8.7*rovert):
-    #     C_tau = 1.0/3.0*np.sqrt(omega/rovert)
-    # else:
-    #     C_tau = 1.0
-    C_tau = _tausmooth(omega, rovert)
+    tau_zt_Rcr = 0.75 * E * _tausmooth(omega, rovert) * np.sqrt(1.0 / omega) / rovert
 
-    tau_zt_Rcr = 0.75 * E * C_tau * np.sqrt(1.0 / omega) / rovert
-
-    # reduction factor
-    alpha_tau = 0.65  # high fabrifaction quality
-    beta_tau = 0.6
-    lambda_tau0 = 0.4
-    eta_tau = 1.0
-    lambda_tau = np.sqrt(sigma_y / np.sqrt(3) / tau_zt_Rcr)
-
-    chi_tau = _buckling_reduction_factor(alpha_tau, beta_tau, eta_tau, lambda_tau0, lambda_tau)
-
-    tau_zt_Rk = chi_tau * sigma_y / np.sqrt(3)
-    tau_zt_Rd = tau_zt_Rk / gamma_b
+    # reduction factor, high fabrication quality
+    chi_tau = _buckling_reduction_factor(0.65, 0.6, 0.4, np.sqrt(sigma_y / np.sqrt(3) / tau_zt_Rcr))
+    tau_zt_Rd = chi_tau * sigma_y / np.sqrt(3) / gamma_b
 
     # buckling interaction parameters
-
     k_z = 1.25 + 0.75 * chi_z
     k_theta = 1.25 + 0.75 * chi_theta
     k_tau = 1.75 + 0.25 * chi_tau
     k_i = (chi_z * chi_theta) ** 2
 
-    # shell buckling utilization
-
-    utilization = (
-        (sigma_z / sigma_z_Rd) ** k_z
-        + (sigma_t / sigma_t_Rd) ** k_theta
+    # shell buckling utilization, which must be < 1 to avoid failure
+    return (
+        _power(sigma_z / sigma_z_Rd, k_z)
+        + _power(sigma_t / sigma_t_Rd, k_theta)
         - k_i * (sigma_z * sigma_t / sigma_z_Rd / sigma_t_Rd)
-        + (tau_zt / tau_zt_Rd) ** k_tau
+        + _power(tau_zt / tau_zt_Rd, k_tau)
     )
 
-    return utilization  # this is utilization must be <1
 
-
-def _buckling_reduction_factor(alpha, beta, eta, lambda_0, lambda_bar):
+def _buckling_reduction_factor(alpha, beta, lambda_0, lambda_bar):
     """
-    Computes a buckling reduction factor used in Eurocode shell buckling formula.
+    Computes a buckling reduction factor used in Eurocode shell buckling formula, with an interaction exponent eta of 1.
     """
 
     lambda_p = np.sqrt(alpha / (1.0 - beta))
@@ -396,32 +293,17 @@ def _buckling_reduction_factor(alpha, beta, eta, lambda_0, lambda_bar):
     ptL = 0.9 * lambda_0
     ptR = 1.1 * lambda_0
 
-    if lambda_bar < ptL:
-        chi = 1.0
-
-    elif lambda_bar >= ptL and lambda_bar <= ptR:  # cubic spline section
-        fracR = (ptR - lambda_0) / (lambda_p - lambda_0)
-        fL = 1.0
-        fR = 1 - beta * fracR**eta
-        gL = 0.0
-        gR = -beta * eta * fracR ** (eta - 1) / (lambda_p - lambda_0)
-
-        chi = cubic_spline_eval(ptL, ptR, fL, fR, gL, gR, lambda_bar)
-
-    elif lambda_bar > ptR and lambda_bar < lambda_p:
-        chi = 1.0 - beta * ((lambda_bar - lambda_0) / (lambda_p - lambda_0)) ** eta
-
-    else:
-        chi = alpha / lambda_bar**2
-
-    # if (lambda_bar <= lambda_0):
-    #     chi = 1.0
-    # elif (lambda_bar >= lambda_p):
-    #     chi = alpha/lambda_bar**2
-    # else:
-    #     chi = 1.0 - beta*((lambda_bar-lambda_0)/(lambda_p-lambda_0))**eta
-
-    return chi
+    slope = -beta / (lambda_p - lambda_0)
+    plastic = lambda x: 1.0 + slope * (x - lambda_0)
+    return _piecewise(
+        lambda_bar,
+        [
+            (ptL, 1.0),
+            (ptR, cubic_spline_eval(ptL, ptR, 1.0, plastic(ptR), 0.0, slope, lambda_bar)),
+            (lambda_p, plastic(lambda_bar)),
+        ],
+        alpha / lambda_bar**2,
+    )
 
 
 class memberBuckling:
