@@ -2,6 +2,7 @@ import openmdao.api as om
 
 from wisdem.floatingse.mooring import Mooring
 from wisdem.floatingse.constraints import RigidModes, FloatingConstraints
+from wisdem.floatingse.equilibrium import PlatformEquilibrium
 from wisdem.commonse.cylinder_member import MemberDetailed
 from wisdem.floatingse.floating_frame import FloatingFrame
 from wisdem.floatingse.floating_system import FloatingSystem
@@ -47,7 +48,13 @@ class FloatingSEProp(om.Group):
             )
 
         self.add_subsystem(
-            "mm", Mooring(options=opt["mooring"], gamma=opt["WISDEM"]["FloatingSE"]["gamma_f"]), promotes=["*"]
+            "mm",
+            Mooring(
+                options=opt["mooring"],
+                gamma=opt["WISDEM"]["FloatingSE"]["gamma_f"],
+                soil=opt["WISDEM"]["FloatingSE"].get("soil_type", "medium clay"),
+            ),
+            promotes=["*"],
         )
 
                 
@@ -60,6 +67,9 @@ class FloatingSEPerf(om.Group):
 
         # Combine all members and tower into single system
         self.add_subsystem("sys", FloatingSystem(modeling_options=opt), promotes=["*"])
+
+        # Position of the platform under the loads of the turbine
+        self.add_subsystem("equilibrium", PlatformEquilibrium(options=opt), promotes=["*"])
 
         # Do the load analysis over one or more load cases
         self.add_subsystem("load", FloatingFrame(modeling_options=opt), promotes=["*"])
@@ -97,7 +107,6 @@ class FloatingSE(om.Group):
             "section_TorsC",
             "section_sigma_y",
             "section_L_bay",
-            "idx_cb",
             "variable_ballast_capacity",
             "variable_ballast_Vpts",
             "variable_ballast_spts",

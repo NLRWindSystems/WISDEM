@@ -1404,8 +1404,6 @@ def assign_mooring_values(wt_opt, modeling_options, mooring):
         wt_opt["mooring.unstretched_length_in"][i] = mooring["lines"][i]["unstretched_length"]
 
     for jj, jname in enumerate(wt_opt["mooring.line_id"]):
-        node1 = mooring["lines"][jj]["node1"]
-        node2 = mooring["lines"][jj]["node2"]
         for ii, iname in enumerate(line_names):
             if jname == iname:
                 d2 = mooring["line_types"][ii]["diameter"] ** 2
@@ -1424,31 +1422,14 @@ def assign_mooring_values(wt_opt, modeling_options, mooring):
                 )
                 wt_opt["mooring.line_transverse_drag_coeff"][jj] = mooring["line_types"][ii]["transverse_drag"] / d2
                 wt_opt["mooring.line_tangential_drag_coeff"][jj] = mooring["line_types"][ii]["tangential_drag"] / d2
-        for ii, iname in enumerate(wt_opt["mooring.node_names"]):
-            if node1 == iname or node2 == iname and mooring["nodes"][ii]["node_type"] == "fixed":
-                for kk, kname in enumerate(anchor_names):
-                    if kname == mooring["nodes"][ii]["anchor_type"]:
-                        if mooring_init_options["line_anchor"][jj] == "custom":
-                            wt_opt["mooring.anchor_mass"][jj] = mooring["anchor_types"][kk]["mass"]
-                            wt_opt["mooring.anchor_cost"][jj] = mooring["anchor_types"][kk]["cost"]
-                            wt_opt["mooring.anchor_max_vertical_load"][jj] = mooring["anchor_types"][kk][
-                                "max_vertical_load"
-                            ]
-                            wt_opt["mooring.anchor_max_lateral_load"][jj] = mooring["anchor_types"][kk][
-                                "max_lateral_load"
-                            ]
 
-    # Give warnings if we have different types or asymmetrical lines
-    if (
-        np.unique(wt_opt["mooring.unstretched_length"]).size > 1
-        or np.unique(wt_opt["mooring.line_diameter"]).size > 1
-        or np.unique(wt_opt["mooring.line_mass_density_coeff"]).size > 1
-        or np.unique(wt_opt["mooring.line_stiffness_coeff"]).size > 1
-        or np.unique(wt_opt["mooring.anchor_mass"]).size > 1
-    ):
-        logger.debug(
-            "WARNING: Multiple mooring line or anchor types entered, but can only process symmetrical arrangements for now"
-        )
+    # Anchors with values from the user
+    anchor_nodes = [node for node, kind in zip(mooring["nodes"], mooring_init_options["node_type"]) if kind in ("fixed", "fix")]
+    for i, node in enumerate(anchor_nodes):
+        anchor = mooring["anchor_types"][anchor_names.index(node["anchor_type"])]
+        if mooring_init_options["anchors"][i] == "custom":
+            for var in ("mass", "cost", "max_vertical_load", "max_lateral_load"):
+                wt_opt[f"mooring.anchor_{var}"][i] = anchor[var]
 
     return wt_opt
 

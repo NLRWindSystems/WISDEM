@@ -5,11 +5,13 @@ import numpy.testing as npt
 import openmdao.api as om
 
 import wisdem.floatingse.floating_frame as frame
+import wisdem.commonse.utilities as util
 from wisdem.commonse import gravity
 from wisdem.commonse.cross_sections import Rectangle, Tube
 import wisdem.floatingse.floating_system as sys
 from wisdem.test.test_floatingse.partials import problem, set_inputs, assert_partials
 from wisdem.commonse.cylinder_member import NULL
+from wisdem.floatingse.constraints import RigidModes
 
 
 class TestFrame(unittest.TestCase):
@@ -29,6 +31,7 @@ class TestFrame(unittest.TestCase):
         opt["floating"]["members"]["n_members"] = n_member = 6
         opt["floating"]["members"]["n_height"] = [3] * n_member
         opt["floating"]["members"]["n_bulkheads"] = [0] * n_member
+        opt["floating"]["members"]["n_ballasts"] = [1] * n_member
         opt["floating"]["members"]["n_axial_joints"] = [0] * n_member
         opt["floating"]["members"]["outer_shape"] = n_member * ["circular"]
         opt["floating"]["members"]["name"] = [chr(ord('a') + i) for i in range(n_member)]  # a though f
@@ -46,6 +49,7 @@ class TestFrame(unittest.TestCase):
         opt["WISDEM"]["FloatingSE"]["gamma_fatigue"] = 1.755  # Not used
         opt["mooring"] = {}
         opt["mooring"]["n_attach"] = 3
+        opt["mooring"]["node_type"] = ["vessel"] * 3 + ["fixed"] * 3
         n_max = sys.platform_sizes(opt)[0][0]
 
         for k in range(n_member):
@@ -93,6 +97,7 @@ class TestFrame(unittest.TestCase):
         opt["floating"]["members"]["n_members"] = n_member = 6
         opt["floating"]["members"]["n_height"] = [3] * n_member
         opt["floating"]["members"]["n_bulkheads"] = [0] * n_member
+        opt["floating"]["members"]["n_ballasts"] = [1] * n_member
         opt["floating"]["members"]["n_axial_joints"] = [0] * n_member
         opt["floating"]["members"]["outer_shape"] = n_member * ["circular"]
         opt["floating"]["members"]["name"] = [chr(ord('a') + i) for i in range(n_member)]  # a though f
@@ -110,6 +115,7 @@ class TestFrame(unittest.TestCase):
         opt["WISDEM"]["FloatingSE"]["gamma_fatigue"] = 1.755  # Not used
         opt["mooring"] = {}
         opt["mooring"]["n_attach"] = 3
+        opt["mooring"]["node_type"] = ["vessel"] * 3 + ["fixed"] * 3
         n_max = sys.platform_sizes(opt)[0][0]
 
         inputs["tower_nodes"] = NULL * np.ones((n_max, 3))
@@ -171,7 +177,6 @@ class TestFrame(unittest.TestCase):
             inputs[f"member{k}_{kname}:section_TorsC"][:1] = 4 * k * np.ones(1) + 1
             inputs[f"member{k}_{kname}:section_sigma_y"][:1] = 5 * k * np.ones(1) + 1
             inputs[f"member{k}_{kname}:section_L_bay"][:1] = L
-            inputs[f"member{k}_{kname}:idx_cb"] = np.array([ 0 ], dtype=np.int_)
             inputs[f"member{k}_{kname}:buoyancy_force"] = np.array([ 1e2 ])
             inputs[f"member{k}_{kname}:displacement"] = np.array([ 1e1 ])
             inputs[f"member{k}_{kname}:center_of_buoyancy"] = inputs[f"member{k}_{kname}:nodes_xyz"][:2, :].mean(axis=0)
@@ -182,7 +187,7 @@ class TestFrame(unittest.TestCase):
             inputs[f"member{k}_{kname}:Awater"] = np.array([ 5.0 ])
             inputs[f"member{k}_{kname}:Iwaterx"] = np.array([ 15.0 ])
             inputs[f"member{k}_{kname}:Iwatery"] = np.array([ 15.0 ])
-            inputs[f"member{k}_{kname}:added_mass"] = np.arange(6)
+            inputs[f"member{k}_{kname}:added_mass"] = np.arange(36).reshape((6, 6))
             inputs[f"member{k}_{kname}:ballast_mass"] = np.array([ 1e2 ])
             inputs[f"member{k}_{kname}:variable_ballast_capacity"] = np.array([ 10 + k ])
             inputs[f"member{k}_{kname}:variable_ballast_spts"] = np.linspace(0, 0.5, 10)
@@ -233,46 +238,73 @@ class TestFrame(unittest.TestCase):
             inputs[k] = outputs[k]
         for k in discrete_outputs:
             discrete_inputs[k] = discrete_outputs[k]
-        myobj = frame.FrameAnalysis(options=opt)
-        myobj.setup()
-        myobj.compute(inputs, outputs)
+        inputs["platform_offset"] = np.array([[3.0, -1.0, 0.2, 0.03, 0.06, 0.02]]).T
+        inputs["mooring_load"] = inputs["mooring_neutral_load"][:, :, np.newaxis]
+        p = problem(frame.PlatformBalance(options=opt), inputs)
+        for k in ("platform_node_force", "platform_gravity", "platform_acceleration"):
+            inputs[k] = p[k]
+        self.check_balance(inputs, opt)
+        opt["WISDEM"]["FloatingSE"]["frame3dd"]["geom"] = False  # this soft material would buckle
+        p = problem(frame.FrameAnalysis(options=opt), inputs)
         n = np.sum(inputs["platform_elem_A"] != NULL)
-        self.assertTrue(np.all(np.isfinite(outputs["platform_Fz"][:n])) and np.all(outputs["platform_Fz"][n:] == NULL))
+        self.assertTrue(np.all(np.isfinite(p["platform_Fz"][:n])) and np.all(p["platform_Fz"][n:] == NULL))
+
+        # The node that is held has no reaction, because all forces are in balance
+        comp = p.model.comp
+        scale = np.abs(inputs["platform_node_force"][:, :3]).max()
+        reactions = comp.model({k: comp._inputs[k] for k in comp._inputs}).static().reactions
+        npt.assert_allclose(reactions, 0.0, atol=1e-8 * scale)
 
         # Partials, with two load cases and with fairleads at one node or more, also after a change of the numbers
         opt["WISDEM"]["n_dlc"] = 2
-        opt["WISDEM"]["FloatingSE"]["frame3dd"]["geom"] = False
-        two = {k: np.c_[v, np.where(v == NULL, v, 1.3 * v + 0.1)] for k, v in inputs.items() if np.shape(v)[1:] == (1,)}
+        two = {k: np.concatenate((v, np.where(v == NULL, v, 1.3 * v + 0.1)), axis=-1) for k, v in inputs.items() if np.shape(v)[1:] and np.shape(v)[-1] == 1}
         inputs.update(two)
-        # Without loads along the elements, the weight and the forces at the nodes end up in the supports
-        zero = {k: np.where(v == NULL, v, 0.0) for k, v in inputs.items() if k.startswith("platform_elem_P")}
-        p = problem(frame.FrameAnalysis(options=opt), {**inputs, **zero})
-        weight = np.sum((inputs["platform_elem_rho"] * inputs["platform_elem_A"] * inputs["platform_elem_L"])[:n])
-        weight += inputs["transition_piece_mass"][0] + inputs["variable_ballast_mass"][0]
-        force = inputs["platform_Fnode"][:4].sum(axis=0) + inputs["mooring_neutral_load"].sum(axis=0)
-        force = force[:, np.newaxis] + inputs["turbine_F"] - np.array([[0.0], [0.0], [gravity * weight]])
-        npt.assert_allclose(p["platform_base_F"], force, rtol=1e-9)
-
-        loads = problem(frame.PlatformLoads(options=opt), inputs)
-        assert_partials(loads)
+        inputs["platform_offset"] = np.array([[3.0, -1.0, 0.2, 0.03, 0.06, 0.02], [5.0, 0.5, -0.1, -0.02, 0.1, 0.0]]).T
+        assert_partials(problem(frame.PlatformLoads(options=opt), inputs))
         for k in range(1, 3):
             inputs["mooring_fairlead_joints"] = np.array([[0.0, 0.0, 0.0], [0.5, 1.0, 0.0], [1.0, 0.0, 0.0]])[[0, 0, k]]
-            p = problem(frame.FrameAnalysis(options=opt), inputs)
+            p = problem(frame.PlatformBalance(options=opt), inputs)
             assert_partials(p)
+            for name in ("platform_node_force", "platform_gravity", "platform_acceleration"):
+                inputs[name] = p[name]
+            self.check_balance(inputs, opt)
+            p = problem(frame.FrameAnalysis(options=opt), inputs)
+            assert_partials(p, rtol=1e-6, atol=1e-6)
         nodes, first = inputs["platform_nodes"].copy(), inputs["platform_elem_n1"].copy()
         order = [2, 0, 3, 1]
         nodes[:4] = nodes[order]
         renumber = lambda e: np.r_[np.argsort(order)[e[:n].astype(int)], e[n:]]
         change = {"platform_nodes": nodes, "platform_elem_n1": renumber(first), "platform_elem_n2": renumber(inputs["platform_elem_n2"])}
         forces = p["platform_Fz"].copy()
-        change["platform_Fnode"] = np.r_[inputs["platform_Fnode"][order], inputs["platform_Fnode"][4:]]
+        change["platform_node_force"] = np.r_[inputs["platform_node_force"][order], inputs["platform_node_force"][4:]]
         set_inputs(p, change)
-        assert_partials(p)
-        npt.assert_allclose(p["platform_Fz"], forces, rtol=1e-7)
+        assert_partials(p, rtol=1e-6, atol=1e-6)
+        npt.assert_allclose(p["platform_Fz"], forces, rtol=1e-6)
+
+    def check_balance(self, inputs, opt):
+        """Forces and moments about the origin of everything that acts on the frame."""
+        nodes = inputs["platform_nodes"][:4]
+        n = np.sum(inputs["platform_elem_A"] != NULL)
+        ends = nodes[np.c_[inputs["platform_elem_n1"], inputs["platform_elem_n2"]][:n].astype(int)]
+        for k in range(inputs["platform_offset"].shape[1]):
+            f, g = inputs["platform_node_force"][:4, :, k], inputs["platform_gravity"][:, k]
+            force, moment = f[:, :3].sum(axis=0), f[:, 3:].sum(axis=0) + np.cross(nodes, f[:, :3]).sum(axis=0)
+            size = np.abs(f[:, :3]).sum()
+            for e, (a, b) in enumerate(ends):
+                L = np.linalg.norm(b - a)
+                w = inputs["platform_elem_rho"][e] * inputs["platform_elem_A"][e] * L * g
+                w = w + L * util.member_axes(b - a).T @ [inputs[f"platform_elem_P{c}1"][e, k] for c in "xyz"]  # the loads are uniform
+                force, moment = force + w, moment + np.cross(0.5 * (a + b), w)
+            masses = frame.PlatformMasses(opt)
+            for name, cg, _ in masses.names:
+                w = np.sum(inputs[name]) * g
+                force, moment = force + w, moment + np.cross(inputs[cg], w)
+            npt.assert_allclose(force, 0.0, atol=1e-9 * size)
+            npt.assert_allclose(moment, 0.0, atol=1e-9 * size * 50.0)
 
 
 class TestTowerModal(unittest.TestCase):
-    def modes(self, platform, geom=False):
+    def modes(self, platform, geom=False, springs=1.0):
         """Uniform tower without RNA on a platform with a mass relative to that of the tower."""
         n, L = 41, 100.0
         A, I, E, rho = 0.5, 0.4, 2e11, 8000.0
@@ -287,6 +319,9 @@ class TestTowerModal(unittest.TestCase):
         prob["platform_mass"] = m
         prob["platform_total_center_of_mass"] = np.array([0.0, 0.0, 10.0])
         prob["platform_I_total"] = np.r_[m * np.ones(3) * L**2, np.zeros(3)]
+        # Springs that balance the weights, which would tip it over
+        tilt = gravity * (rho * A * L * (10.0 + 0.5 * L) + m * 10.0)
+        prob["mooring_stiffness"] = np.diag([1e-4 * m, 1e-4 * m, 1e-4 * m, springs * tilt, springs * tilt, m])
         prob.run_model()
         return prob, np.sqrt(E * I / (rho * A * L**4)) / (2 * np.pi)
 
@@ -310,20 +345,52 @@ class TestTowerModal(unittest.TestCase):
 
     def testWeight(self):
         """The weight of the tower lowers the frequencies a little and does not make it unstable."""
-        plain, heavy = self.modes(10.0)[0]["fore_aft_freqs"], self.modes(10.0, geom=True)[0]["fore_aft_freqs"]
+        plain, heavy = self.modes(10.0, springs=1.2)[0]["fore_aft_freqs"], self.modes(10.0, geom=True, springs=1.2)[0]["fore_aft_freqs"]
         npt.assert_array_less(heavy[:2], plain[:2])
         npt.assert_allclose(heavy[:2], plain[:2], rtol=0.05)
 
+    def testRigid(self):
+        """The lowest six modes of a stiff tower with its platform are the rigid ones of RigidModes."""
+        inputs = dict(rho_water=1025.0, platform_displacement=8e3, platform_center_of_buoyancy=[0.0, 0.0, -65.0])
+        inputs.update(platform_waterplane=[80.0, 0.0, 0.0, 500.0, 500.0, 0.0])
+        inputs["mooring_stiffness"] = np.diag([4e4, 5e4, 1e4, 1e8, 1e8, 1e8])
+        inputs["platform_added_mass"] = A = np.diag([8e6, 8e6, 2e5, 4e10, 4e10, 0.0])
+        A[0, 4] = A[4, 0] = -5.2e8
+        A[1, 3] = A[3, 1] = 5.2e8
+        L, rhoA, E = 80.0, 4000.0, 2e13
+        for geom in (False, True):
+            prob, _ = self.modes(10.0, geom=geom, springs=1.2)
+            prob["tower_xyz"][:, 2] = np.linspace(10.0, 10.0 + L, 41)
+            prob["tower_rho"], prob["tower_A"], prob["tower_E"], prob["tower_G"] = rhoA, 1.0, E, E
+            m, z, I = 7e6, -85.0, 6e9
+            prob["platform_mass"], prob["platform_total_center_of_mass"], prob["platform_I_total"] = m, [0.0, 0.0, z], [I, I, 1e8, 0.0, 0.0, 0.0]
+            for k, v in inputs.items():
+                prob[k] = v
+            prob.run_model()
+            comp = prob.model.tower
+            freq = comp.model({k: comp._inputs[k] for k in comp._inputs}).modes(8).freq[:6]
+
+            tower = rhoA * L
+            total = m + tower
+            cg = (m * z + tower * 50.0) / total
+            J = I + m * (z - cg) ** 2 + tower * (L**2 / 12.0 + (50.0 - cg) ** 2)
+            more = dict(system_mass=total, system_center_of_mass=[0.0, 0.0, cg], system_I=[J, J, 1e8, 0.0, 0.0, 0.0])
+            rigid = problem(RigidModes(), {**inputs, **more})
+            npt.assert_allclose(np.sort(freq), np.sort(1.0 / rigid["rigid_body_periods"]), rtol=2e-3)
+
     def testPartials(self):
         for geom in (False, True):
-            prob, _ = self.modes(10.0, geom=geom)
+            prob, _ = self.modes(10.0, geom=geom, springs=1.2)
             m = prob["platform_mass"][0]
             prob["tower_Iyy"] *= 1.1  # no repeated frequencies
             prob["rna_mass"], prob["rna_cg"] = 0.05 * m, [-3.0, 0.4, 2.0]
             prob["rna_I"] = m * np.array([5.0, 5.0, 5.0, 0.1, 0.2, 0.1])
-            prob["platform_added_mass"] = m * np.array([0.5, 0.4, 0.8, 2e3, 3e3, 1e3])
+            prob["platform_added_mass"] = added = m * np.diag([0.5, 0.4, 0.8, 2e3, 3e3, 1e3])
+            added[0, 4] = added[4, 0] = -10.0 * m
             prob["platform_total_center_of_mass"] = [0.5, -0.3, -5.0]
-            prob["mooring_stiffness"] = np.eye(6)
+            prob["mooring_stiffness"] = prob["mooring_stiffness"] + m * np.diag([1e-2, 1e-2, 0.1, 100.0, 100.0, 10.0])
+            prob["rho_water"], prob["platform_displacement"] = 1025.0, 1.1 * m / 1025.0
+            prob["platform_center_of_buoyancy"], prob["platform_waterplane"] = [0.5, 0.2, -3.0], [50.0, 10.0, -20.0, 900.0, 800.0, 30.0]
             prob.model.comp = prob.model.tower
             assert_partials(prob, rtol=1e-5, atol=1e-5)
 

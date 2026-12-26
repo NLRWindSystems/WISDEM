@@ -4,143 +4,190 @@ import numpy as np
 import numpy.testing as npt
 
 import wisdem.floatingse.mooring as mm
-from wisdem.test.test_floatingse.partials import problem, assert_partials
+from wisdem.commonse import gravity
+from wisdem.test.test_floatingse.partials import problem
+
+
+def chain(options, nodes, length, diameter=0.12, depth=200.0):
+    """Inputs for equal chains."""
+    n_lines, n_nodes, n_anchors = len(options["line_ends"]), len(options["node_type"]), len(options["anchors"])
+    inputs = dict(water_depth=depth, rho_water=1025.0, mooring_nodes=nodes, nodes_mass=np.zeros(n_nodes), nodes_volume=np.zeros(n_nodes))
+    lines = dict(unstretched_length=length, line_diameter=1.8 * diameter, line_mass_density=2e4 * diameter**2)
+    lines.update(line_stiffness=8.5e10 * diameter**2, line_breaking_load=1e9 * diameter**2, line_cost_rate=500.0)
+    inputs.update({k: v * np.ones(n_lines) for k, v in lines.items()})
+    anchors = dict(anchor_mass=100.0, anchor_cost=10.0, anchor_max_vertical_load=1e10, anchor_max_lateral_load=1e10)
+    inputs.update({k: v * np.ones(n_anchors) for k, v in anchors.items()})
+    inputs.update(max_surge_fraction=0.1, survival_heel=np.deg2rad(10.0))
+    return inputs
+
+
+def catenary(H, w, h, EA):
+    """Horizontal length, unstretched length off the seabed and top tension of a line that touches the seabed."""
+    V = np.sqrt((w * h + H) ** 2 - H**2)
+    for _ in range(50):  # height for this V, with stretch
+        z = (np.hypot(H, V) - H) / w + V**2 / (2.0 * w * EA)
+        V -= (z - h) / (V / (w * np.hypot(H, V)) + V / (w * EA))
+    return H / w * np.arcsinh(V / H) + H * V / (w * EA), V / w, np.hypot(H, V)
 
 
 class TestMooring(unittest.TestCase):
     def setUp(self):
-        self.inputs = {}
-        self.outputs = {}
+        self.options, self.nodes = mm.symmetric_mooring(3, 6, 11.0, 10.0, 600.0, 200.0)
+        self.inputs = chain(self.options, self.nodes, 640.0)
 
-        myones = np.ones(1)
-        self.inputs["fairlead"] = 10.0 * myones
-        self.inputs["fairlead_radius"] = 11.0 * myones
-        self.inputs["anchor_radius"] = 250.0 * myones
-        self.inputs["anchor_mass"] = 100.0 * myones
-        self.inputs["anchor_cost"] = 10.0 * myones
-        self.inputs["anchor_max_vertical_load"] = np.array([ 1e10 ])
-        self.inputs["anchor_max_lateral_load"] = np.array([ 1e10 ])
+    def run_mooring(self, options=None, soil="medium clay", **change):
+        return problem(mm.Mooring(options=options or self.options, gamma=1.35, soil=soil), {**self.inputs, **change})
 
-        self.inputs["rho_water"] = np.array([ 1e3 ])
-        self.inputs["water_depth"] = np.array([ 200.0 ])  # 100.0
+    def testCatenary(self):
+        """The forces of a line are those of the equations of a catenary on the seabed."""
+        p = self.run_mooring()
+        d, m, EA = p["line_diameter"][0], p["line_mass_density"][0], p["line_stiffness"][0]
+        w = gravity * m - 1025.0 * 9.81 * np.pi / 4.0 * d**2
+        load = p["mooring_neutral_load"]
+        a = self.nodes[self.options["n_attach"], :2]
+        npt.assert_allclose(load.sum(axis=0)[:2], 0.0, atol=1.0)
+        # Find the horizontal force, and compare the vertical one of the two lines at a fairlead
+        distance = np.linalg.norm(a - self.nodes[0, :2])
+        low, high = 1e3, 1e7
+        for _ in range(100):
+            H = np.sqrt(low * high)
+            x, s, T = catenary(H, w, 190.0, EA)
+            short = x + (640.0 - s) * (1.0 + H / EA) < distance
+            low, high = (H, high) if short else (low, H)
+        npt.assert_allclose(-load[0, 2], 2.0 * w * s, rtol=1e-3)
 
-        self.inputs["line_length"] = 0.6 * (self.inputs["water_depth"] + self.inputs["anchor_radius"]) * myones
-        self.inputs["line_diameter"] = 0.1 * myones
-        self.inputs["line_mass_density_coeff"] = 10.0 * myones
-        self.inputs["line_stiffness_coeff"] = 2e6 * myones
-        self.inputs["line_breaking_load_coeff"] = 30.0 * myones
-        self.inputs["line_cost_rate_coeff"] = 40.0 * myones
-        self.inputs["max_surge_fraction"] = np.array([ 0.2 ])
-        self.inputs["survival_heel"] = np.array([ np.deg2rad(10.0) ])
-        self.inputs["operational_heel"] = np.array([ np.deg2rad(5.0) ])
+    def testMotion(self):
+        """The largest loads are those of the most loaded line, and the stiffness is the slope of the forces."""
+        p = self.run_mooring()
+        system = mm.MooringSystem({k: np.atleast_1d(p[k]) for k in mm.MooringSystem.names}, self.options)
+        K = np.zeros((6, 6))
+        for i, h in enumerate([1e-2] * 3 + [1e-4] * 3):
+            e = h * np.eye(6)[i]
+            K[:, i] = -(system.move(e) - system.move(-e)) / (2.0 * h)
+        npt.assert_allclose(p["mooring_stiffness"], K, atol=1e-3 * np.abs(K).max())
+        npt.assert_allclose(K[:2, :2], K[0, 0] * np.eye(2), atol=1e-3 * K[0, 0])  # symmetric lines
+        self.assertGreater(p["max_surge_restoring_force"][0], 0.0)
+        system.move(np.r_[20.0 * np.cos(np.pi), 0.0, np.zeros(4)])
+        self.assertTrue(np.all(p["mooring_max_tension"].max() >= system.tensions() * (1.0 - 1e-9)))
+        npt.assert_allclose(p["constr_axial_load"], 1.35 * p["mooring_max_tension"].max() / p["line_breaking_load"][0])
+        # A larger offset has more tension
+        self.assertLess(p["mooring_max_tension"].max(), self.run_mooring(max_surge_fraction=0.15)["mooring_max_tension"].max())
 
-        opt = {}
-        opt["n_attach"] = 3
-        opt["n_anchors"] = 6
-        opt["line_anchor"] = ["custom"]  # ["drag_embedment"]
-        opt["line_material"] = ["custom"]  # ["chain"]
+    def testMassCostLength(self):
+        p = self.run_mooring()
+        line = 640.0 * p["line_mass_density"][0]
+        npt.assert_allclose(p["line_mass"], line)
+        npt.assert_allclose(p["mooring_mass"], 6 * line + 6 * 100.0)
+        npt.assert_allclose(p["mooring_cost"], 6 * 640.0 * 500.0 + 6 * 10.0)
+        between = np.linalg.norm(self.nodes[3, :2] - self.nodes[0, :2])
+        npt.assert_allclose(p["constr_mooring_length"], 640.0 / (0.95 * (between + 190.0)))
+        self.assertEqual(p["mooring_plot_matrix"].shape, (6, mm.NPTS_PLOT, 3))
+        npt.assert_allclose(p["mooring_plot_matrix"][0, [0, -1]], self.nodes[[0, 3]], atol=1e-3)
 
-        self.mymap = mm.Mooring(options=opt, gamma=1.35)
+    def testTaut(self):
+        """Tendons: they pull the platform down in surge, and must not become slack with heel."""
+        options, nodes = mm.symmetric_mooring(3, 3, 30.0, 40.0, 30.0, 200.0)
+        inputs = chain(options, nodes, 158.0)
+        p = problem(mm.Mooring(options=options, gamma=1.35), inputs)
+        npt.assert_allclose(p["constr_mooring_length"], 158.0 / (160.0 - 1.35 * 30.0 * np.sin(np.deg2rad(10.0))))
+        T = -p["mooring_neutral_load"][:, 2].sum()
+        # Without vertical force from outside, the restoring force is the pull times the angle of the tendons
+        x = 20.0 / 160.0
+        npt.assert_allclose(p["max_surge_restoring_force"], T * x / np.sqrt(1.0 - x**2), rtol=0.03)
+        self.compare_totals(p)
 
-    def testGeometry(self):
-        self.mymap.compute(self.inputs, self.outputs)
-        npt.assert_equal(self.outputs["constr_mooring_length"], 0.6 * 450 / (0.95 * 440))
+    def testSegments(self):
+        """A chain in two pieces is the same as one, and a clump weight at the joint changes it."""
+        options, nodes = mm.symmetric_mooring(3, 3, 11.0, 10.0, 600.0, 200.0)
+        one = problem(mm.Mooring(options=options, gamma=1.35), chain(options, nodes, 640.0))
+        pieces = dict(options, node_type=options["node_type"] + ["free"] * 3, line_ends=[(0, 6), (1, 7), (2, 8), (6, 3), (7, 4), (8, 5)])
+        joints = 0.5 * (nodes[:3] + nodes[3:])
+        inputs = chain(pieces, np.r_[nodes, joints], 320.0)
+        two = problem(mm.Mooring(options=pieces, gamma=1.35), inputs)
+        npt.assert_allclose(two["mooring_neutral_load"], one["mooring_neutral_load"], rtol=1e-3, atol=10.0)
+        npt.assert_allclose(two["constr_mooring_length"], one["constr_mooring_length"])
+        npt.assert_allclose(two["mooring_stiffness"][0, 0], one["mooring_stiffness"][0, 0], rtol=1e-2)
+        npt.assert_allclose(two["mooring_max_tension"].max(), one["mooring_max_tension"].max(), rtol=1e-2)
+        inputs["nodes_mass"] = np.r_[np.zeros(6), 3e4 * np.ones(3)]
+        heavy = problem(mm.Mooring(options=pieces, gamma=1.35), inputs)
+        self.assertGreater(heavy["mooring_stiffness"][0, 0], 1.02 * two["mooring_stiffness"][0, 0])
 
-        self.inputs["line_length"] = np.array([ 150.0 ])
-        self.mymap.compute(self.inputs, self.outputs)
-        npt.assert_equal(self.outputs["constr_mooring_length"], 150 / (200 - 10 - 1.35 * 11 * np.sin(np.deg2rad(10))))
+    def testUnequalLines(self):
+        """Lines do not need to be symmetric: the platform feels the difference."""
+        length = 640.0 * np.ones(6)
+        length[:2] = 620.0
+        p = self.run_mooring(unstretched_length=length)
+        pull = p["mooring_neutral_load"].sum(axis=0)
+        first = self.nodes[0, :2] / 11.0
+        self.assertGreater(pull[:2] @ first, 1e3)
+        self.assertGreater(p["mooring_max_tension"][0], 1.05 * p["mooring_max_tension"][2:].max())
 
-    def testRunMap(self):
-        self.mymap.compute(self.inputs, self.outputs)
-
-        npt.assert_almost_equal(self.outputs["mooring_neutral_load"].sum(axis=0)[:2], 0.0, decimal=2)
-        npt.assert_equal(self.outputs["mooring_neutral_load"].shape[0], 3)
-        npt.assert_array_less(1.0, self.outputs["constr_axial_load"])
-        npt.assert_array_less(1e3, self.outputs["max_surge_restoring_force"])
-
-        npt.assert_almost_equal(self.outputs["operational_heel_restoring_force"][[1, 3, 5]], 0.0, 2)
-        npt.assert_array_less(0.0, self.outputs["operational_heel_restoring_force"][0])
-        npt.assert_array_less(1e3, np.abs(self.outputs["operational_heel_restoring_force"][2]))
-        npt.assert_array_less(1e3, np.abs(self.outputs["operational_heel_restoring_force"][4]))
-
-        npt.assert_almost_equal(self.outputs["survival_heel_restoring_force"][[1, 3, 5]], 0.0, 2)
-        npt.assert_array_less(
-            self.outputs["operational_heel_restoring_force"][0], self.outputs["survival_heel_restoring_force"][0]
-        )
-        npt.assert_array_less(1e3, np.abs(self.outputs["survival_heel_restoring_force"][2]))
-        npt.assert_array_less(
-            np.abs(self.outputs["operational_heel_restoring_force"][4]),
-            np.abs(self.outputs["survival_heel_restoring_force"][4]),
-        )
-
-        npt.assert_almost_equal(self.outputs["mooring_mass"], 6 * 270 * 0.1 + 6 * 100)
-        npt.assert_almost_equal(self.outputs["mooring_cost"], 6 * 270 * 0.4 + 6 * 10)
-
-    def testRunMap_MoorProps(self):
-        opt = {}
-        opt["n_attach"] = 3
-        opt["n_anchors"] = 6
-        opt["line_anchor"] = ["drag_embedment"]
-        opt["line_material"] = ["chain"]
-
-        mymap = mm.Mooring(options=opt, gamma=1.35)
-
-        mymap.compute(self.inputs, self.outputs)
-                                                          # Number of lines, length, mass density
-        npt.assert_almost_equal(self.outputs["mooring_mass"], 6 * 270 * 61.72839506 + 6 * 0, 3)
-        chain = 6 * 270 * 159.5679012345679
-        anchors = self.outputs["mooring_cost"] - chain
-        npt.assert_allclose(anchors, 2518946.46, rtol=1e-4)
-
-        # The default limits of 1e30 N are far larger than the loads, and must not hide them
-        self.inputs["anchor_max_vertical_load"] = self.inputs["anchor_max_lateral_load"] = np.array([1e30])
-        mymap.compute(self.inputs, self.outputs)
-        npt.assert_allclose(self.outputs["mooring_cost"] - chain, anchors)
-
-    def testPartials(self):
-        """Simple formulas and finite differences, for lines with a catenary and for taut ones."""
-        custom = {"n_attach": 3, "n_anchors": 3, "line_anchor": ["custom"], "line_material": ["custom"]}
-        chain = {"n_attach": 3, "n_anchors": 3, "line_anchor": ["drag_embedment"], "line_material": ["chain"]}
-        change = {"line_mass_density_coeff": 2e4, "line_stiffness_coeff": 9e10, "line_breaking_load_coeff": 1e9}
-        self.inputs.update({k: np.array([v]) for k, v in change.items()}, line_length=np.array([360.0]))
-        for opt in (custom, chain):
-            p = problem(mm.Mooring(options=opt, gamma=1.35), self.inputs)
-            assert_partials(p, rtol=0.02, atol=0.02, skip=["mooring_plot_matrix"])
-        # Against the finite differences of OpenMDAO with other steps, forward and reverse
-        for L in (360.0, 150.0):
-            p = problem(mm.Mooring(options=custom, gamma=1.35), {**self.inputs, "line_length": np.array([L])})
-            data = p.check_partials(out_stream=None, method="fd", form="central", step=2e-3, step_calc="rel_avg")["comp"]
-            for (of, wrt), v in data.items():
-                if of == "mooring_plot_matrix":
-                    continue
-                simple = of in ("constr_mooring_length", "line_mass", "mooring_mass", "mooring_cost")
-                x, y = p.get_val(wrt), p.get_val(of)  # changes of y for a change of x by its size
-                scale = np.abs(x).max() / max(np.abs(y).max(), 1e-10)
-                for J in (v["J_fwd"], v["J_rev"]):
-                    fd = v["J_fd"] * scale
-                    tol = 1e-5 if simple else 0.02
-                    npt.assert_allclose(J * scale, fd, rtol=0, atol=tol * (1 + np.abs(fd).max()), err_msg=f"{of} {wrt}")
+    def testAnchorSizing(self):
+        """All types with the soils that MoorPy knows, sized for the largest loads."""
+        for kind, soils in mm.SOILS.items():
+            options = dict(self.options, anchors=[kind] * 6)
+            masses = []
+            for soil in soils:
+                p = self.run_mooring(options, soil)
+                self.assertTrue(np.all(p["mooring_anchor_mass"] > 0.0) and np.all(p["mooring_anchor_cost"] > 0.0), (kind, soil))
+                npt.assert_allclose(p["mooring_mass"], p["line_mass"].sum() + p["mooring_anchor_mass"].sum())
+                for i in range(6):
+                    expect = mm.size_anchor(kind, *p["mooring_anchor_design_load"][i], soil)
+                    npt.assert_allclose((p["mooring_anchor_mass"][i], p["mooring_anchor_cost"][i]), expect)
+                masses.append(p["mooring_anchor_mass"][0])
+            if len(soils) > 1:
+                self.assertGreater(np.ptp(masses), 0.0)
+            self.assertLess(*(mm.size_anchor(kind, f * 1e6, 0.0, soils[0])[0] for f in (1.0, 2.0)))
+        with self.assertRaisesRegex(ValueError, "sand"):
+            self.run_mooring(dict(self.options, anchors=["suction"] * 6), "sand")
+        with self.assertRaisesRegex(ValueError, "custom"):
+            self.run_mooring(dict(self.options, anchors=["magic"] * 6))
 
     def testAnchorLoads(self):
-        opt = {"n_attach": 3, "n_anchors": 6, "line_anchor": ["drag_embedment"], "line_material": ["chain"]}
-        mymap = mm.Mooring(options=opt, gamma=1.35)
-        self.inputs["survival_heel"] = np.zeros(1)
-        mymap.compute(self.inputs, self.outputs)
-        lateral = (1e10 - self.outputs["constr_anchor_lateral"]) / 1.35
-        vertical = (1e10 - self.outputs["constr_anchor_vertical"]) / 1.35
+        # A long chain lies on the seabed and does not lift the anchor
+        p = self.run_mooring(dict(self.options, anchors=["drag_embedment"] * 6), max_surge_fraction=0.02, survival_heel=0.0)
+        npt.assert_allclose(p["mooring_anchor_design_load"][:, 1], 0.0, atol=1e-6)
+        npt.assert_allclose(p["constr_anchor_vertical"], 0.0, atol=1e-6)
+        npt.assert_allclose(p["constr_anchor_lateral"], 1e10 - 1.35 * p["mooring_anchor_design_load"][:, 0])
+        # A short one does, which a drag embedment anchor cannot take
+        p = self.run_mooring(dict(self.options, anchors=["drag_embedment"] * 6), unstretched_length=622.0 * np.ones(6))
+        self.assertTrue(np.all(p["constr_anchor_vertical"] < -1e3))
+        p = self.run_mooring(unstretched_length=622.0 * np.ones(6))
+        self.assertTrue(np.all(p["constr_anchor_vertical"] > 0.0))
 
-        # Without heel all anchors carry the same load.  With the weight of the lines in water, their upward pull
-        # balances the pull on the platform
-        npt.assert_allclose(lateral, lateral[0], rtol=1e-4)
-        npt.assert_allclose(vertical, vertical[0], rtol=1e-4)
-        line = 270 * 9.81 * (61.72839506 - 1025.0 * np.pi / 4 * (0.1) ** 2)
-        npt.assert_allclose(-self.outputs["mooring_neutral_load"][:, 2].sum(), vertical.sum() + 6 * line, rtol=1e-4)
+    def testPartials(self):
+        """The derivatives along changes of all inputs, against finite differences of the outputs with another step."""
+        different = 640.0 + np.array([0.0, 1.0, 2.5, 2.0, 4.0, 5.0])
+        for kind in ("custom", "suction"):
+            for length in (640.0 * np.ones(6), different):
+                p = self.run_mooring(dict(self.options, anchors=[kind] * 6), unstretched_length=length)
+                self.compare_totals(p)
 
-        # A slack chain lies on the seabed and does not lift the anchor
-        self.inputs["line_length"] = np.array([420.0])
-        mymap.compute(self.inputs, self.outputs)
-        npt.assert_allclose(self.outputs["constr_anchor_vertical"], 1e10)
-        npt.assert_array_less(self.outputs["constr_anchor_lateral"], 1e10)
+    def compare_totals(self, p):
+        """For the same relative change of all lines, which keeps equal lines equal."""
+        comp = p.model.comp
+        of = [k for k in comp._var_rel_names["output"] if k != "mooring_plot_matrix"]
+        wrt = [k for k in comp._var_rel_names["input"] if np.any(p[k]) and k != "mooring_nodes"]
+        J = p.compute_totals(of, wrt)
+        for name in wrt:
+            x = p[name].copy()
+            sides = []
+            for sign in (1.0, -1.0):
+                p[name] = x * (1.0 + sign * 3e-4)
+                p.run_model()
+                sides.append({k: p[k].copy() for k in of})
+            p[name] = x
+            for k in of:
+                fd, size = (sides[0][k] - sides[1][k]).ravel() / 6e-4, np.abs(p[k]).max()
+                npt.assert_allclose(J[k, name] @ x.ravel(), fd, rtol=0, atol=0.01 * np.abs(fd).max() + 1e-3 * size, err_msg=f"{k} {name}")
+
+    def testPaths(self):
+        """The lines between an anchor and the platform, also with a bridle."""
+        options = dict(node_type=["vessel", "vessel", "free", "fixed"], line_ends=[(0, 2), (2, 1), (3, 2)])
+        self.assertEqual(mm.line_paths(options, np.array([5.0, 4.0, 100.0])), [(1, [2, 1])])
+        options["line_ends"] = [(0, 2), (2, 1), (3, 3)]
+        with self.assertRaisesRegex(ValueError, "no line to the platform"):
+            mm.line_paths(options, np.ones(3))
 
 
 if __name__ == "__main__":

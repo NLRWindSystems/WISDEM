@@ -73,10 +73,12 @@ class TurbineMass(ExplicitComponent):
 
     Parameters
     ----------
-    hub_height : float, [m]
-        Hub-height
+    joint1 : numpy array[3], [m]
+        Global position of the tower base
+    joint2 : numpy array[3], [m]
+        Global position of the tower top
     rna_mass : float, [kg]
-        Total tower mass
+        Total RNA mass
     rna_I : numpy array[6], [kg*m**2]
         Mass moment of inertia of RNA about tower top [xx yy zz xy xz yz]
     rna_cg : numpy array[3], [m]
@@ -84,22 +86,25 @@ class TurbineMass(ExplicitComponent):
     tower_mass : float, [kg]
         Total tower mass
     tower_center_of_mass : float, [m]
-        z-position of center of mass of tower
+        Height of the center of mass of the tower above its base
     tower_I_base : numpy array[6], [kg*m**2]
-        Mass moment of inertia of tower about base [xx yy zz xy xz yz]
+        Mass moment of inertia of tower about its base [xx yy zz xy xz yz]
 
     Returns
     -------
     turbine_mass : float, [kg]
         Total mass of tower+rna
     turbine_center_of_mass : numpy array[3], [m]
-        xyz-position of tower+rna center of mass
+        Global position of the tower+rna center of mass
+    turbine_cg_base : numpy array[3], [m]
+        Position of the tower+rna center of mass relative to the tower base
     turbine_I_base : numpy array[6], [kg*m**2]
-        mass moment of inertia of tower about base [xx yy zz xy xz yz]
+        Mass moment of inertia of tower+rna about the tower base [xx yy zz xy xz yz]
 
     """
 
     def setup(self):
+        self.add_input("joint1", val=np.zeros(3), units="m")
         self.add_input("joint2", val=np.zeros(3), units="m")
         self.add_input("rna_mass", val=0.0, units="kg")
         self.add_input("rna_I", np.zeros(6), units="kg*m**2")
@@ -110,6 +115,7 @@ class TurbineMass(ExplicitComponent):
 
         self.add_output("turbine_mass", val=0.0, units="kg")
         self.add_output("turbine_center_of_mass", val=np.zeros(3), units="m")
+        self.add_output("turbine_cg_base", val=np.zeros(3), units="m")
         self.add_output("turbine_I_base", np.zeros(6), units="kg*m**2")
 
     def compute(self, inputs, outputs):
@@ -119,40 +125,54 @@ class TurbineMass(ExplicitComponent):
 
         outputs["turbine_mass"] = m_turb = m_rna + m_tow
 
-        cg_rna = inputs["rna_cg"] + inputs["joint2"]
+        # All positions relative to the tower base
+        R = inputs["joint2"] - inputs["joint1"]  # rna_I is already at tower top, so R goes to tower top, not rna_cg
         cg_tower = np.r_[0.0, 0.0, inputs["tower_center_of_mass"]]
-        outputs["turbine_center_of_mass"] = (m_rna * cg_rna + m_tow * cg_tower) / m_turb
+        outputs["turbine_cg_base"] = cg = (m_rna * (inputs["rna_cg"] + R) + m_tow * cg_tower) / m_turb
+        outputs["turbine_center_of_mass"] = inputs["joint1"] + cg
 
-        R = inputs["joint2"]  # rna_I is already at tower top, so R goes to tower top, not rna_cg
-        I_tower = util.assembleI(inputs["tower_I_base"])
-        I_rna = util.assembleI(inputs["rna_I"]) + m_rna * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
-        outputs["turbine_I_base"] = util.unassembleI(I_tower + I_rna)
+        # The parallel axis theorem only holds from the center of mass: move the RNA there first, then to the tower base
+        def offset(x):
+            return np.dot(x, x) * np.eye(3) - np.outer(x, x)
+
+        I_rna = util.assembleI(inputs["rna_I"]) + m_rna * (offset(inputs["rna_cg"] + R) - offset(inputs["rna_cg"]))
+        outputs["turbine_I_base"] = util.unassembleI(util.assembleI(inputs["tower_I_base"]) + I_rna)
 
     def setup_partials(self):
         self.declare_partials("turbine_mass", ["rna_mass", "tower_mass"], val=1.0)
-        self.declare_partials("turbine_center_of_mass", ["rna_mass", "tower_mass"])
-        self.declare_partials("turbine_center_of_mass", ["rna_cg", "joint2"], rows=np.arange(3), cols=np.arange(3))
-        self.declare_partials("turbine_center_of_mass", "tower_center_of_mass", rows=[2], cols=[0])
+        c3 = np.arange(3)
+        for of in ("turbine_center_of_mass", "turbine_cg_base"):
+            self.declare_partials(of, ["rna_mass", "tower_mass"])
+            self.declare_partials(of, ["rna_cg", "joint1", "joint2"], rows=c3, cols=c3)
+            self.declare_partials(of, "tower_center_of_mass", rows=[2], cols=[0])
         self.declare_partials("turbine_I_base", ["tower_I_base", "rna_I"], rows=np.arange(6), cols=np.arange(6), val=1.0)
-        self.declare_partials("turbine_I_base", ["rna_mass", "joint2"])
+        self.declare_partials("turbine_I_base", ["rna_mass", "rna_cg", "joint1", "joint2"])
 
     def compute_partials(self, inputs, partials):
         m_rna, m_tow = inputs["rna_mass"][0], inputs["tower_mass"][0]
         m_turb = m_rna + m_tow
-        cg_rna = inputs["rna_cg"] + inputs["joint2"]
-        cg_tower = np.r_[0.0, 0.0, inputs["tower_center_of_mass"]]
-        cg = (m_rna * cg_rna + m_tow * cg_tower) / m_turb
-        partials["turbine_center_of_mass", "rna_mass"] = (cg_rna - cg) / m_turb
-        partials["turbine_center_of_mass", "tower_mass"] = (cg_tower - cg) / m_turb
-        partials["turbine_center_of_mass", "rna_cg"] = partials["turbine_center_of_mass", "joint2"] = m_rna / m_turb
-        partials["turbine_center_of_mass", "tower_center_of_mass"] = m_tow / m_turb
+        R = inputs["joint2"] - inputs["joint1"]
+        x_rna, x_tower = inputs["rna_cg"], np.r_[0.0, 0.0, inputs["tower_center_of_mass"]]
+        cg = (m_rna * (x_rna + R) + m_tow * x_tower) / m_turb
+        for of, moved in (("turbine_center_of_mass", 1.0), ("turbine_cg_base", 0.0)):
+            partials[of, "rna_mass"] = (x_rna + R - cg) / m_turb
+            partials[of, "tower_mass"] = (x_tower - cg) / m_turb
+            partials[of, "rna_cg"] = partials[of, "joint2"] = m_rna / m_turb
+            partials[of, "joint1"] = moved - m_rna / m_turb
+            partials[of, "tower_center_of_mass"] = m_tow / m_turb
 
-        R = inputs["joint2"]
-        partials["turbine_I_base", "rna_mass"] = util.unassembleI(np.dot(R, R) * np.eye(3) - np.outer(R, R))
-        for k, e in enumerate(np.eye(3)):
-            dI = 2.0 * R[k] * np.eye(3) - np.outer(R, e) - np.outer(e, R)
-            partials["turbine_I_base", "joint2"][:, k] = m_rna * util.unassembleI(dI)
-        
+        def offset(x):
+            return np.dot(x, x) * np.eye(3) - np.outer(x, x)
+
+        def slopes(x):
+            d = [2.0 * x[k] * np.eye(3) - np.outer(x, e) - np.outer(e, x) for k, e in enumerate(np.eye(3))]
+            return np.stack([util.unassembleI(v) for v in d], axis=1)
+
+        partials["turbine_I_base", "rna_mass"] = util.unassembleI(offset(x_rna + R) - offset(x_rna))
+        partials["turbine_I_base", "joint2"] = J = m_rna * slopes(x_rna + R)
+        partials["turbine_I_base", "joint1"] = -J
+        partials["turbine_I_base", "rna_cg"] = J - m_rna * slopes(x_rna)
+
 
 class TowerFrame(FrameComponent):
     """

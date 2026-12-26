@@ -1,6 +1,7 @@
 import numpy as np
 
 import wisdem.inputs as sch
+from wisdem.floatingse.mooring import kinds
 from wisdem.commonse.utilities import sectional2nodal
 
 
@@ -559,9 +560,6 @@ class WindTurbineOntologyPython(object):
             ]
             self.modeling_options["mooring"]["n_nodes"] = n_nodes
             self.modeling_options["mooring"]["n_lines"] = n_lines
-            self.modeling_options["mooring"]["n_anchors"] = np.sum(
-                np.array([n["node_type"] == "fixed" for n in self.wt_init["components"]["mooring"]["nodes"]])
-            )
             self.modeling_options["mooring"]["n_line_types"] = n_line_types
             self.modeling_options["mooring"]["n_anchor_types"] = n_anchor_types
             self.modeling_options["mooring"]["node_type"] = [""] * n_nodes
@@ -571,7 +569,7 @@ class WindTurbineOntologyPython(object):
             for i in range(n_nodes):
                 self.modeling_options["mooring"]["node_type"][i] = self.wt_init["components"]["mooring"]["nodes"][i][
                     "node_type"
-                ]
+                ].lower()
                 self.modeling_options["mooring"]["node_names"][i] = self.wt_init["components"]["mooring"]["nodes"][i][
                     "name"
                 ]
@@ -586,7 +584,6 @@ class WindTurbineOntologyPython(object):
             self.modeling_options["mooring"]["line_type"] = [""] * n_lines
             self.modeling_options["mooring"]["line_material"] = [""] * n_lines
             self.modeling_options["mooring"]["line_anchor"] = [""] * n_lines
-            fairlead_nodes = []
             for i in range(n_lines):
                 self.modeling_options["mooring"]["node1"][i] = self.wt_init["components"]["mooring"]["lines"][i][
                     "node1"
@@ -597,17 +594,12 @@ class WindTurbineOntologyPython(object):
                 self.modeling_options["mooring"]["line_type"][i] = self.wt_init["components"]["mooring"]["lines"][i][
                     "line_type"
                 ]
-                # For the vessel attachments, find the list of fairlead nodes on the structure
                 node1id = self.modeling_options["mooring"]["node_names"].index(
                     self.modeling_options["mooring"]["node1"][i]
                 )
                 node2id = self.modeling_options["mooring"]["node_names"].index(
                     self.modeling_options["mooring"]["node2"][i]
                 )
-                if self.modeling_options["mooring"]["node_type"][node1id] == "vessel":
-                    fairlead_nodes.append(self.wt_init["components"]["mooring"]["nodes"][node1id]["joint"])
-                if self.modeling_options["mooring"]["node_type"][node2id] == "vessel":
-                    fairlead_nodes.append(self.wt_init["components"]["mooring"]["nodes"][node2id]["joint"])
                 # Store the anchor type names to start
                 if "fix" in self.modeling_options["mooring"]["node_type"][node1id]:
                     self.modeling_options["mooring"]["line_anchor"][i] = self.modeling_options["mooring"][
@@ -652,7 +644,28 @@ class WindTurbineOntologyPython(object):
                         self.modeling_options["mooring"]["line_anchor"][j] = self.modeling_options["mooring"][
                             "anchor_type_type"
                         ][i]
-            self.modeling_options["mooring"]["n_attach"] = len(set(fairlead_nodes))
+            # With symmetric_moorings one length and one diameter stand for all lines
+            lengths = {line["unstretched_length"] for line in self.wt_init["components"]["mooring"]["lines"]}
+            diameters = {
+                line_type["diameter"]
+                for line_type in self.wt_init["components"]["mooring"]["line_types"]
+                if line_type["name"] in self.modeling_options["mooring"]["line_type"]
+            }
+            if self.modeling_options["mooring"]["symmetric"] and (len(lengths) > 1 or len(diameters) > 1):
+                logger.warning(
+                    "The mooring lines have different lengths or diameters, so that symmetric_moorings: True is ignored and every "
+                    "line has design variables of its own."
+                )
+                self.modeling_options["mooring"]["symmetric"] = False
+
+            # Topology for MoorPy: the nodes at the ends of each line, and the type of each anchor
+            mooropt = self.modeling_options["mooring"]
+            index = {name: i for i, name in enumerate(mooropt["node_names"])}
+            mooropt["line_ends"] = [(index[a], index[b]) for a, b in zip(mooropt["node1"], mooropt["node2"])]
+            fairleads, anchors, _ = kinds(mooropt)
+            mooropt["n_attach"], mooropt["n_anchors"] = len(fairleads), len(anchors)
+            anchor_types = dict(zip(mooropt["anchor_type_name"], mooropt["anchor_type_type"]))
+            mooropt["anchors"] = [anchor_types[mooropt["anchor_type"][i]] for i in anchors]
 
         # Assembly
         self.modeling_options["assembly"] = {}
@@ -1356,7 +1369,7 @@ class WindTurbineOntologyPython(object):
                 wt_opt["fixedse.member.s"].tolist()
             )
             self.wt_init["components"]["monopile"]["structure"]["elastic_properties"]["inertia_matrix"]["mass"] = (
-                sectional2nodal(wt_opt["fixedse.member.added_mass"]).tolist()
+                sectional2nodal(wt_opt["fixedse.member.mass_den"]).tolist()
             )
 
         # Update jacket

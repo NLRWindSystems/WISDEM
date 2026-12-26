@@ -1,11 +1,13 @@
-import wisdem.commonse.cnumpy as np
-import openmdao.api as om
+from scipy.linalg import eigh
+from scipy.optimize import linear_sum_assignment
 
+import wisdem.commonse.cnumpy as np
 import wisdem.commonse.utilities as util
-from wisdem.commonse import eps, gravity
+from wisdem.commonse.component import STEP, ExplicitComponent
 from wisdem.commonse.cylinder_member import NULL
+from wisdem.floatingse.equilibrium import hydrostatic_stiffness, weight_stiffness
 from wisdem.floatingse.floating_system import platform_sizes
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.floatingse.mooring import kinds
 
 
 class FloatingConstraints(ExplicitComponent):
@@ -20,9 +22,13 @@ class FloatingConstraints(ExplicitComponent):
 
         self.add_input("Hsig_wave", 0.0, units="m")
         self.add_input("variable_ballast_mass", 0.0, units="kg")
-        self.add_input("fairlead_radius", 0.0, units="m")
-        self.add_input("fairlead", 0.0, units="m")
+        n_attach = len(kinds(opt["mooring"])[0])
+        self.add_input("mooring_fairlead_joints", np.zeros((n_attach, 3)), units="m")
         self.add_input("survival_heel", 0.0, units="rad")
+        self.add_input("operational_heel", 0.0, units="rad")
+        self.add_input("max_surge_fraction", 0.1)
+        self.add_input("water_depth", 0.0, units="m")
+        self.add_input("platform_offset", np.zeros((6, n_dlc)))
         tot_ball = 0
         for k in range(n_member):
             kname = opt["floating"]["members"]["name"][k]
@@ -35,20 +41,13 @@ class FloatingConstraints(ExplicitComponent):
         self.add_input("platform_displacement", 0.0, units="m**3")
         self.add_input("platform_center_of_buoyancy", np.zeros(3), units="m")
         self.add_input("system_center_of_mass", np.zeros(3), units="m")
-        self.add_input("transition_node", np.zeros(3), units="m")
-
-        self.add_input("turbine_F", np.zeros((3, n_dlc)), units="N")
-        self.add_input("turbine_M", np.zeros((3, n_dlc)), units="N*m")
-        self.add_input("max_surge_restoring_force", 0.0, units="N")
-        self.add_input("operational_heel_restoring_force", np.zeros(6), units="N")
-        self.add_input("survival_heel_restoring_force", np.zeros(6), units="N")
 
         self.add_output("constr_freeboard_heel_margin", np.zeros(n_member))
         self.add_output("constr_draft_heel_margin", np.zeros(n_member))
         self.add_output("constr_fixed_margin", np.zeros(tot_ball))
         self.add_output("constr_fairlead_wave", 0.0)
-        self.add_output("constr_mooring_surge", 0.0)
-        self.add_output("constr_mooring_heel", 0.0)
+        self.add_output("constr_mooring_surge", 0.0, desc="largest offset relative to the allowed one")
+        self.add_output("constr_mooring_heel", 0.0, desc="largest heel relative to the one allowed in operation")
         self.add_output("metacentric_height_roll", 0.0, units="m")
         self.add_output("metacentric_height_pitch", 0.0, units="m")
 
@@ -58,8 +57,7 @@ class FloatingConstraints(ExplicitComponent):
 
         # Unpack inputs
         Hsig = np.scalar(inputs["Hsig_wave"][0])
-        fairlead = np.abs(np.scalar(inputs["fairlead"][0]))
-        R_fairlead = np.scalar(inputs["fairlead_radius"][0])
+        fairlead = np.abs(np.max(inputs["mooring_fairlead_joints"][:, 2]))  # the one closest to the surface
         max_heel = np.scalar(inputs["survival_heel"][0])
         cg = inputs["system_center_of_mass"]
         gamma = 1.1
@@ -133,16 +131,18 @@ class FloatingConstraints(ExplicitComponent):
         outputs["metacentric_height_roll"] = buoyancy2metacentre_BM_roll - (cg[2] - z_cb)
         outputs["metacentric_height_pitch"] = buoyancy2metacentre_BM_pitch - (cg[2] - z_cb)
 
-        # Mooring strength checks
-        F_turb = inputs["turbine_F"].max(axis=1)
-        M_turb = inputs["turbine_M"].max(axis=1)
-        surge_restore = inputs["max_surge_restoring_force"]
-        outputs["constr_mooring_surge"] = surge_restore - F_turb[0]
-        heel_restore = inputs["operational_heel_restoring_force"]
-        # (fairlead is assumed negative, made positive above, would otherwise be cg-fairlead)
-        M_heel_restore = R_fairlead * heel_restore[2] + (cg[2] + fairlead) * heel_restore[:2].sum() + heel_restore[4]
-        trans2cg = inputs["transition_node"][2] - cg[2]
-        outputs["constr_mooring_heel"] = M_heel_restore - F_turb[0] * trans2cg - M_turb[1]
+        # Position under the loads of the turbine.  Both should be <1
+        outputs["constr_mooring_surge"] = self.largest(inputs, 0)[0] / (inputs["max_surge_fraction"] * inputs["water_depth"])
+        outputs["constr_mooring_heel"] = self.largest(inputs, 3)[0] / inputs["operational_heel"]
+
+    def largest(self, inputs, i):
+        """Largest offset (i = 0) or heel (i = 3) of all load cases, in any direction, and its derivatives."""
+        x = inputs["platform_offset"][i : i + 2, :]
+        size = np.sqrt(np.sum(x**2, axis=0) + 1e-20)  # for a derivative at zero
+        k = int(np.argmax(size))
+        d = np.zeros(inputs["platform_offset"].shape)
+        d[i : i + 2, k] = x[:, k] / size[k]
+        return size[k], d
 
     def setup_partials(self):
         members = self.options["modeling_options"]["floating"]["members"]
@@ -159,17 +159,13 @@ class FloatingConstraints(ExplicitComponent):
                 self.declare_partials("constr_fixed_margin", wrt, rows=n_ball + i, cols=i, val=1.0)
             n_ball += i.size
 
-        self.declare_partials("constr_fairlead_wave", ["Hsig_wave", "fairlead"])
+        self.declare_partials("constr_fairlead_wave", ["Hsig_wave", "mooring_fairlead_joints"])
         for of, wrt in (("metacentric_height_roll", "platform_Iwaterx"), ("metacentric_height_pitch", "platform_Iwatery")):
             self.declare_partials(of, [wrt, "platform_displacement"])
             self.declare_partials(of, "platform_center_of_buoyancy", rows=[0], cols=[2], val=1.0)
             self.declare_partials(of, "system_center_of_mass", rows=[0], cols=[2], val=-1.0)
-        self.declare_partials("constr_mooring_surge", "max_surge_restoring_force", val=1.0)
-        self.declare_partials(["constr_mooring_surge", "constr_mooring_heel"], "turbine_F")
-        self.declare_partials(
-            "constr_mooring_heel",
-            ["turbine_M", "fairlead", "fairlead_radius", "operational_heel_restoring_force", "system_center_of_mass", "transition_node"],
-        )
+        self.declare_partials("constr_mooring_surge", ["platform_offset", "max_surge_fraction", "water_depth"])
+        self.declare_partials("constr_mooring_heel", ["platform_offset", "operational_heel"])
 
     def compute_partials(self, inputs, partials):
         cg, heel = inputs["system_center_of_mass"], inputs["survival_heel"][0]
@@ -195,150 +191,128 @@ class FloatingConstraints(ExplicitComponent):
         for j, of in enumerate(margins):
             partials[of, "survival_heel"], partials[of, "system_center_of_mass"] = slope[j], dcg[j]
 
-        fairlead, sign = np.abs(inputs["fairlead"][0]), np.sign(inputs["fairlead"][0])
+        z = inputs["mooring_fairlead_joints"][:, 2]
+        fairlead, i = np.abs(np.max(z)), np.argmax(z)
+        d = np.zeros((len(z), 3))
+        d[i, 2] = -1.1 * inputs["Hsig_wave"][0] / fairlead**2 * np.sign(z[i])
         partials["constr_fairlead_wave", "Hsig_wave"] = 1.1 / fairlead
-        partials["constr_fairlead_wave", "fairlead"] = -1.1 * inputs["Hsig_wave"] / fairlead**2 * sign
+        partials["constr_fairlead_wave", "mooring_fairlead_joints"] = d.ravel()
 
         V = inputs["platform_displacement"]
         for of, wrt in (("metacentric_height_roll", "platform_Iwaterx"), ("metacentric_height_pitch", "platform_Iwatery")):
             partials[of, wrt] = 1.0 / V
             partials[of, "platform_displacement"] = -inputs[wrt] / V**2
 
-        # Largest loads of all load cases
-        F, M = inputs["turbine_F"], inputs["turbine_M"]
-        dF, dM = np.zeros(F.shape), np.zeros(M.shape)
-        dF[0, np.argmax(F[0])] = dM[1, np.argmax(M[1])] = -1.0
-        restore = inputs["operational_heel_restoring_force"]
-        trans2cg, radius, side = inputs["transition_node"][2] - cg[2], inputs["fairlead_radius"][0], restore[:2].sum()
-        partials["constr_mooring_surge", "turbine_F"] = dF.ravel()
-        partials["constr_mooring_heel", "turbine_F"] = trans2cg * dF.ravel()
-        partials["constr_mooring_heel", "turbine_M"] = dM.ravel()
-        partials["constr_mooring_heel", "fairlead"] = sign * side
-        partials["constr_mooring_heel", "fairlead_radius"] = restore[2]
-        arm = cg[2] + fairlead
-        partials["constr_mooring_heel", "operational_heel_restoring_force"] = np.r_[arm, arm, radius, 0.0, 1.0, 0.0]
-        partials["constr_mooring_heel", "system_center_of_mass"] = np.r_[0.0, 0.0, side + F[0].max()]
-        partials["constr_mooring_heel", "transition_node"] = np.r_[0.0, 0.0, -F[0].max()]
+        limit = {"max_surge_fraction": inputs["max_surge_fraction"][0], "water_depth": inputs["water_depth"][0]}
+        for of, i, limits in (
+            ("constr_mooring_surge", 0, limit),
+            ("constr_mooring_heel", 3, {"operational_heel": inputs["operational_heel"][0]}),
+        ):
+            size, d = self.largest(inputs, i)
+            allowed = np.prod(list(limits.values()))
+            partials[of, "platform_offset"] = d.ravel() / allowed
+            for k, v in limits.items():
+                partials[of, k] = -size / allowed / v
 
 
 class RigidModes(ExplicitComponent):
+    """
+    Natural periods of the rigid motions of the platform with the turbine, without offset.
+
+    All matrices are for motions of the origin on the water surface, with the coupling of the six motions.  A period has the name
+    of the motion with the largest share of its kinetic energy, when the motions are those of the center of all masses,
+    including the added mass.  The added mass is the one of strip theory and does not depend on the frequency, and the turbine
+    is a rigid mass.
+    """
+
+    motions = ("surge", "sway", "heave", "roll", "pitch", "yaw")
+    lowest = 1e-8  # of the squared frequencies: motions that are not stable get the period of 17 hours
+
     def setup(self):
-        self.add_input("platform_Awater", 0.0, units="m**2")
-        self.add_input("platform_added_mass", np.zeros(6), units="kg")
+        self.add_input("platform_added_mass", np.zeros((6, 6)), units="kg")
         self.add_input("system_mass", 0.0, units="kg")
         self.add_input("system_center_of_mass", np.zeros(3), units="m")
         self.add_input("system_I", np.zeros(6), units="kg*m**2")
         self.add_input("rho_water", 0.0, units="kg/m**3")
         self.add_input("platform_displacement", 0.0, units="m**3")
-        self.add_input("metacentric_height_roll", 0.0, units="m")
-        self.add_input("metacentric_height_pitch", 0.0, units="m")
+        self.add_input("platform_center_of_buoyancy", np.zeros(3), units="m")
+        self.add_input("platform_waterplane", np.zeros(6))
         self.add_input("mooring_stiffness", np.zeros((6, 6)), units="N/m")
 
-        self.add_output(
-            "hydrostatic_stiffness", np.zeros(6), units="N/m", desc="Summary hydrostatic stiffness of structure"
-        )
+        self.add_output("hydrostatic_stiffness", np.zeros((6, 6)), units="N/m", desc="Stiffness of buoyancy, without the weight")
         self.add_output("rigid_body_periods", np.zeros(6), units="s", desc="Natural periods of oscillation in 6 DOF")
-        self.add_output("surge_period", 0.0, units="s", desc="Surge period of oscillation")
-        self.add_output("sway_period", 0.0, units="s", desc="Sway period of oscillation")
-        self.add_output("heave_period", 0.0, units="s", desc="Heave period of oscillation")
-        self.add_output("roll_period", 0.0, units="s", desc="Roll period of oscillation")
-        self.add_output("pitch_period", 0.0, units="s", desc="Pitch period of oscillation")
-        self.add_output("yaw_period", 0.0, units="s", desc="Yaw period of oscillation")
+        for name in self.motions:
+            self.add_output(name + "_period", 0.0, units="s", desc=name.capitalize() + " period of oscillation")
+
+    def matrices(self, inputs):
+        """Mass, stiffness of buoyancy, and total stiffness."""
+        mass, cg = inputs["system_mass"][0], inputs["system_center_of_mass"]
+        M = util.mass_matrix(mass, cg, inputs["system_I"]) + inputs["platform_added_mass"]
+        cb, waterplane = inputs["platform_center_of_buoyancy"], inputs["platform_waterplane"]
+        buoyancy = hydrostatic_stiffness(inputs["rho_water"][0], inputs["platform_displacement"][0], cb, waterplane)
+        # The loads that are not in the stiffness would make it symmetric
+        K = buoyancy + weight_stiffness(mass, cg) + inputs["mooring_stiffness"]
+        return 0.5 * (M + M.T), buoyancy, 0.5 * (K + K.T)
+
+    def modes(self, inputs):
+        """Squared frequencies in the order of the motions, and the modes as columns with a modal mass of one."""
+        M, _, K = self.matrices(inputs)
+        size = np.sqrt(np.diag(M))  # the masses and inertias have very different sizes
+        lam, v = eigh(K / np.outer(size, size), M / np.outer(size, size))
+        v = v / size[:, np.newaxis]
+
+        # Kinetic energy of each motion about the center of mass
+        S = M[:3, 3:] / np.diag(M)[:3, np.newaxis]
+        center = 0.5 * np.array([S[1, 2] - S[2, 1], S[2, 0] - S[0, 2], S[0, 1] - S[1, 0]])
+        T = np.eye(6)
+        T[:3, 3:] = util.moved_with(center)
+        moved = T @ v
+        back = np.linalg.inv(T)
+        energy = moved * (back.T @ M @ back @ moved)
+        # Modes with the same frequency, such as surge and sway, can have any direction: align them with the motions
+        for i in range(6):
+            group = np.flatnonzero(np.abs(lam - lam[i]) <= 1e-5 * np.abs(lam[i]))
+            if len(group) > 1 and group[0] == i:
+                main = np.sort(np.argsort(-energy[:, group].sum(axis=1))[: len(group)])
+                q, r = np.linalg.qr(moved[main][:, group].T)
+                v[:, group] = v[:, group] @ (q * np.sign(np.diag(r)))
+                moved = T @ v
+                energy = moved * (back.T @ M @ back @ moved)
+        order = linear_sum_assignment(-energy)[1]
+        return lam[order], v[:, order]
 
     def compute(self, inputs, outputs):
-        # Number of degrees of freedom
-        nDOF = 6
-
-        # Unpack variables
-        rhoWater = np.scalar(inputs["rho_water"][0])
-        m_system = np.scalar(inputs["system_mass"][0])
-        I_system = inputs["system_I"]
-        z_cg = np.scalar(inputs["system_center_of_mass"][-1])
-        A_mat = inputs["platform_added_mass"]
-        V_system = np.scalar(inputs["platform_displacement"][0])
-        h_metacentric_roll = np.scalar(inputs["metacentric_height_roll"][0])
-        h_metacentric_pitch = np.scalar(inputs["metacentric_height_pitch"][0])
-        Awater = np.scalar(inputs["platform_Awater"][0])
-        K_moor = np.diag(inputs["mooring_stiffness"])
-
-        # Compute elements on mass matrix diagonal
-        # Surge, sway, heave just use normal inertia (without mooring according to Senu)
-        # Roll, pitch, yaw use system moment of inertia
-        M_mat = np.r_[m_system * np.ones(3), I_system[:3]]
-
-        # Structural stiffness
-        K_struct = np.zeros(nDOF)
-        K_struct[3:5] = np.abs(m_system * gravity * z_cg)
-
-        # Hydrostatic stiffness has contributions in heave (K33) and roll/pitch (K44/55)
-        # See DNV-RP-H103: Modeling and Analyis of Marine Operations
-        K_hydro = np.zeros(nDOF)
-        K_hydro[2] = rhoWater * gravity * Awater
-        # Roll
-        K_hydro[3] = rhoWater * gravity * V_system * h_metacentric_roll
-        # Pitch
-        K_hydro[4] = rhoWater * gravity * V_system * h_metacentric_pitch
-        outputs["hydrostatic_stiffness"] = K_hydro
-
-        # Now compute all six natural periods at once
-        K_total = np.maximum(K_struct + K_hydro + K_moor, 0.0)
-        outputs["rigid_body_periods"] = 2 * np.pi * np.sqrt((M_mat + A_mat) / (K_total + eps))
-        outputs["surge_period"] = outputs["rigid_body_periods"][0]
-        outputs["sway_period"] = outputs["rigid_body_periods"][1]
-        outputs["heave_period"] = outputs["rigid_body_periods"][2]
-        outputs["roll_period"] = outputs["rigid_body_periods"][3]
-        outputs["pitch_period"] = outputs["rigid_body_periods"][4]
-        outputs["yaw_period"] = outputs["rigid_body_periods"][5]
-
-    motions = ("surge", "sway", "heave", "roll", "pitch", "yaw")
+        outputs["hydrostatic_stiffness"] = self.matrices(inputs)[1]
+        lam, _ = self.modes(inputs)
+        outputs["rigid_body_periods"] = T = 2.0 * np.pi / np.sqrt(np.maximum(lam, self.lowest))
+        for name, period in zip(self.motions, T):
+            outputs[name + "_period"] = period
 
     def setup_partials(self):
-        # Rows with a dependency, in rigid_body_periods and as the single periods
-        stiff = {"rho_water": [2, 3, 4], "platform_Awater": [2], "platform_displacement": [3, 4],
-                 "metacentric_height_roll": [3], "metacentric_height_pitch": [4]}  # fmt: skip
-        self._places = {k: (np.array(v), np.zeros(len(v), dtype=int)) for k, v in stiff.items()}
-        for k, v in self._places.items():
-            self.declare_partials("hydrostatic_stiffness", k, rows=v[0], cols=v[1])
-        self._places.update(
-            platform_added_mass=(np.arange(6), np.arange(6)),
-            system_mass=(np.arange(5), np.zeros(5, dtype=int)),
-            system_center_of_mass=(np.array([3, 4]), np.array([2, 2])),
-            system_I=(np.array([3, 4, 5]), np.arange(3)),
-            mooring_stiffness=(np.arange(6), 7 * np.arange(6)),
-        )
-        for k, (rows, cols) in self._places.items():
-            self.declare_partials("rigid_body_periods", k, rows=rows, cols=cols)
-            for i, j in zip(rows, cols):
-                self.declare_partials(self.motions[i] + "_period", k, rows=[0], cols=[j])
+        self.declare_partials("rigid_body_periods", "*")
+        for name in self.motions:
+            self.declare_partials(name + "_period", "*")
+        water = ["rho_water", "platform_displacement", "platform_center_of_buoyancy", "platform_waterplane"]
+        self.declare_partials("hydrostatic_stiffness", water)
 
     def compute_partials(self, inputs, partials):
-        rho, V, area, m = (inputs[k][0] for k in ("rho_water", "platform_displacement", "platform_Awater", "system_mass"))
-        roll, pitch = inputs["metacentric_height_roll"][0], inputs["metacentric_height_pitch"][0]
-        z = inputs["system_center_of_mass"][2]
-        dK = {
-            "rho_water": gravity * np.array([area, V * roll, V * pitch]),
-            "platform_Awater": np.array([rho * gravity]),
-            "platform_displacement": rho * gravity * np.array([roll, pitch]),
-            "metacentric_height_roll": np.array([rho * gravity * V]),
-            "metacentric_height_pitch": np.array([rho * gravity * V]),
-        }
-        for k, v in dK.items():
-            partials["hydrostatic_stiffness", k] = v
-
-        K = rho * gravity * np.array([0.0, 0.0, area, V * roll, V * pitch, 0.0]) + np.diag(inputs["mooring_stiffness"])
-        K[3:5] += np.abs(m * gravity * z)
-        M = np.r_[m * np.ones(3), inputs["system_I"][:3]] + inputs["platform_added_mass"]
-        total = np.maximum(K, 0.0) + eps
-        dT_dM = np.pi / np.sqrt(M * total)
-        dT_dK = -np.pi * np.sqrt(M / total) / total * np.where(K > 0.0, 1.0, np.where(K == 0.0, 0.5, 0.0))
-
-        lift = gravity * np.sign(m * z)  # stiffness from the height of the mass center
-        dK["system_mass"] = np.r_[np.zeros(3), lift * z, lift * z]
-        dK["system_center_of_mass"] = lift * m * np.ones(2)
-        dK["mooring_stiffness"] = np.ones(6)
-        dM = {"platform_added_mass": np.ones(6), "system_mass": np.r_[np.ones(3), 0.0, 0.0], "system_I": np.ones(3)}
-        for k, (rows, cols) in self._places.items():
-            d = dK.get(k, 0.0) * dT_dK[rows] + dM.get(k, 0.0) * dT_dM[rows]
-            partials["rigid_body_periods", k] = d
-            for i, v in zip(rows, d):
-                partials[self.motions[i] + "_period", k] = v
+        lam, v = self.modes(inputs)
+        slope = np.where(lam > self.lowest, -np.pi / np.maximum(lam, self.lowest) ** 1.5, 0.0)
+        # A change of the matrices changes the squared frequencies by v @ (dK - lam dM) @ v
+        pairs = np.einsum("im,jm->mij", v, v).reshape(6, 36)
+        J = {"mooring_stiffness": pairs, "platform_added_mass": -lam[:, np.newaxis] * pairs}
+        for wrt in inputs:
+            if wrt not in J:
+                J[wrt] = np.zeros((6, inputs[wrt].size))
+                for i in range(inputs[wrt].size):
+                    x = {k: inputs[k].astype(complex) for k in inputs}
+                    x[wrt].flat[i] += 1j * STEP
+                    with np.complex_step():
+                        dM, dB, dK = (m.imag / STEP for m in self.matrices(x))
+                    J[wrt][:, i] = pairs @ dK.ravel() - lam * (pairs @ dM.ravel())
+                    if ("hydrostatic_stiffness", wrt) in partials:
+                        partials["hydrostatic_stiffness", wrt][:, i] = dB.ravel()
+            J[wrt] = slope[:, np.newaxis] * J[wrt]
+            partials["rigid_body_periods", wrt] = J[wrt]
+            for name, row in zip(self.motions, J[wrt]):
+                partials[name + "_period", wrt] = row

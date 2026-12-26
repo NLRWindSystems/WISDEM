@@ -5,6 +5,7 @@ import openmdao.api as om
 
 from wisdem.commonse import fileIO
 from wisdem.floatingse import FloatingSE
+from wisdem.floatingse.mooring import symmetric_mooring
 
 plot_flag = False  # True
 opt_flag = False
@@ -45,11 +46,11 @@ opt["WISDEM"]["FloatingSE"]["gamma_n"] = 1.0  # Safety factor on consequence of 
 opt["WISDEM"]["FloatingSE"]["gamma_b"] = 1.1  # Safety factor on buckling
 opt["WISDEM"]["FloatingSE"]["gamma_fatigue"] = 1.755  # Not used
 opt["WISDEM"]["FloatingSE"]["rank_and_file"] = True
-opt["mooring"] = {}
-opt["mooring"]["n_attach"] = 3
-opt["mooring"]["n_anchors"] = 3
-opt["mooring"]["line_anchor"] = ["custom"] * 3
-opt["mooring"]["line_material"] = ["custom"] * 3
+# Three vertical tendons, from the ends of the legs to the seabed
+water_depth = 320.0
+opt["mooring"], mooring_nodes = symmetric_mooring(
+    n_attach=3, n_anchors=3, fairlead_radius=30.0, fairlead=40.0, anchor_radius=30.0, water_depth=water_depth
+)
 opt["materials"] = {}
 opt["materials"]["n_mat"] = 2
 
@@ -116,29 +117,28 @@ for k in range(1, 4):
     prob["member" + str(k) + f"_{kname}" + ".ring_stiffener_flange_thickness"] = 0.02
     prob["member" + str(k) + f"_{kname}" + ".ring_stiffener_spacing"] = 0.06666667  # non-dimensional ring stiffener spacing
 
-# Mooring parameters: Nylon
-prob["line_diameter"] = 0.5  # Diameter of mooring line/chain [m]
-prob["line_length"] = 250.0  # Unstretched mooring line length
-prob["line_mass_density_coeff"] = 0.6476e3
-prob["line_stiffness_coeff"] = 1.18e8
-prob["line_breaking_load_coeff"] = 139357e3
-prob["line_cost_rate_coeff"] = 3.415e4
-prob["fairlead_radius"] = 30.0
-prob["fairlead"] = 40.0
-prob["anchor_radius"] = 50.0
+# Mooring parameters: Nylon.  The tendons are shorter than the distance to the seabed, so that they are always in tension
+prob["mooring_nodes"] = mooring_nodes
+prob["mooring_fairlead_joints"] = mooring_nodes[: opt["mooring"]["n_attach"]]
+prob["line_diameter"] = 0.5  # Volume-equivalent diameter of the tendons [m]
+prob["unstretched_length"] = 250.0  # Unstretched length [m]
+prob["line_mass_density"] = 162.0  # [kg/m]
+prob["line_stiffness"] = 29.5e6  # Axial stiffness EA [N]
+prob["line_breaking_load"] = 34.8e6  # [N]
+prob["line_cost_rate"] = 8540.0  # [USD/m]
 prob["anchor_cost"] = 1e5
 
 # Mooring constraints
 prob["max_surge_fraction"] = 0.1  # Max surge/sway offset [m]
-prob["survival_heel"] = 10.0  # Max heel (pitching) angle [deg]
-prob["operational_heel"] = 5.0  # Max heel (pitching) angle [deg]
+prob["survival_heel"] = np.deg2rad(10.0)  # Max heel (pitching) angle [rad]
+prob["operational_heel"] = np.deg2rad(5.0)  # Max heel (pitching) angle [rad]
 
 # Set environment to that used in OC3 testing campaign
 prob["rho_air"] = 1.226  # Density of air [kg/m^3]
 prob["mu_air"] = 1.78e-5  # Viscosity of air [kg/m/s]
 prob["rho_water"] = 1025.0  # Density of water [kg/m^3]
 prob["mu_water"] = 1.08e-3  # Viscosity of water [kg/m/s]
-prob["water_depth"] = 320.0  # Distance to sea floor [m]
+prob["water_depth"] = water_depth  # Distance to sea floor [m]
 prob["Hsig_wave"] = 10.8  # Significant wave height [m]
 prob["Tsig_wave"] = 9.8  # Wave period [s]
 prob["shearExp"] = 0.11  # Shear exponent in wind power law
@@ -151,12 +151,18 @@ prob["transition_node"] = prob["member0_spar:joint2"]
 
 # Properties of rotor-nacelle-assembly (RNA)
 prob["turbine_mass"] = 350e3
-prob["turbine_F"] = np.array([1284744.196, 0, -112400.5527])
+prob["turbine_cg"] = np.array([0.0, 0.0, 75.0])
+prob["turbine_F"] = np.array([1284744.196, 0, -112400.5527 - 9.80633 * 350e3])  # with the weight
 prob["turbine_M"] = np.array([3963732.762, 896380.8464, -346781.682])
 
 # Use FD and run optimization
 prob.run_model()
-#prob.model.list_outputs(units=True)
+
+# Position, natural periods and tendons
+surge, _, heave, _, pitch, _ = prob["platform_offset"][:, 0]
+print("Surge {:.1f} m, heave {:.2f} m, pitch {:.2f} deg".format(surge, heave, np.rad2deg(pitch)))
+print("Rigid-body periods [s]:", np.round(prob["rigid_body_periods"], 1))
+print("Largest tension [MN]:", np.round(prob["mooring_max_tension"] / 1e6, 2))
 
 # Visualize with mayavi, which can be difficult to install
 if plot_flag:

@@ -1,402 +1,467 @@
-import wisdem.commonse.cnumpy as np
+"""Mooring system of a floating platform, modeled with MoorPy.
+
+The nodes and lines of the windIO file become the points and lines of one MoorPy system, without any simplification: lines can
+have several segments, joined at free nodes that can carry clump weights or floats, and they do not need to be symmetric.
+"""
+
+import contextlib
+import io
+import logging
+
+import numpy as np
+from moorpy import System
+from moorpy.helpers import loadPointProps
+from moorpy.MoorProps import getAnchorCost, getAnchorMass
+
 from wisdem.commonse.component import MatrixFreeComponent
-import openmdao.api as om
 
-import moorpy as mp
-import moorpy.MoorProps as props
-from moorpy.helpers import getLineProps
-
-NLINES_MAX = 15
 NPTS_PLOT = 101
+TOL = 1e-7  # of positions in MoorPy (m), far smaller than its default because finite differences need it
+
+logger = logging.getLogger("wisdem/weis")
+
+# Anchor types in windIO, with their names for sizing and for costs in MoorPy.  Plate anchors carry vertical loads.
+ANCHORS = {
+    "drag_embedment": ("drag-embedment", "dea"),
+    "plate": ("VLA", "vla"),
+    "suction": ("suction", "suction"),
+    "sepla": ("SEPLA", "sepla"),
+    "gravity": ("gravity", "gravity"),
+}
+SOILS = {"drag_embedment": ("soft clay", "medium clay", "hard clay", "sand"), "plate": ("soft clay", "medium clay"),
+         "suction": ("soft clay", "medium clay"), "sepla": ("soft clay",)}  # fmt: skip
+
+
+def check_anchor(kind, soil):
+    """Raise an error for an anchor that MoorPy cannot size."""
+    if kind == "custom":
+        return
+    if kind not in ANCHORS:
+        raise ValueError(
+            f"There is no sizing method for anchors of type '{kind}'. Use one of {sorted(ANCHORS)}, or 'custom' with "
+            "the mass, cost and maximum loads of the anchor."
+        )
+    if soil not in SOILS.get(kind, (soil,)):
+        raise ValueError(f"Anchors of type '{kind}' can only be sized for {' or '.join(SOILS[kind])}, not for {soil}.")
+
+
+def size_anchor(kind, lateral, vertical, soil="medium clay"):
+    """Mass (kg) and cost (USD, material) of an anchor for its loads (N).  MoorPy adds the safety factors of the standards."""
+    check_anchor(kind, soil)
+    sizing, price = ANCHORS[kind]
+    with contextlib.redirect_stdout(io.StringIO()):  # MoorPy prints every size
+        _, mass, info = getAnchorMass(uhc_mode=False, fx=lateral, fz=max(vertical, 0.0), anchor=sizing, soil_type=soil)
+        cost = getAnchorCost(type=price, mass=mass, area=info.get("Area", 0.0), aprops=_anchor_props())[0]
+    return mass, cost
+
+
+def _anchor_props():
+    global _ANCHOR_PROPS
+    try:
+        return _ANCHOR_PROPS
+    except NameError:
+        _ANCHOR_PROPS = loadPointProps(None)["AnchorProps"]
+        return _ANCHOR_PROPS
+
+
+def symmetric_mooring(n_attach, n_anchors, fairlead_radius, fairlead, anchor_radius, water_depth):
+    """Options and nodes for equal lines at equal angles, for scripts without a windIO file.
+
+    Returns
+    -------
+    options : dict, for options["mooring"], with custom lines and anchors
+    nodes : array[n_attach + n_anchors, 3], the fairleads and then the anchors, for the input mooring_nodes
+    """
+
+    def ring(n, radius, z):
+        angles = 2.0 * np.pi * np.arange(n) / n
+        angles = angles - angles.mean()
+        return np.c_[radius * np.cos(angles), radius * np.sin(angles), np.full(n, float(z))]
+
+    if n_anchors % n_attach:
+        raise ValueError("the number of anchors has to be a multiple of the number of fairleads")
+    share = n_anchors // n_attach
+    options = dict(
+        n_attach=n_attach,
+        n_anchors=n_anchors,
+        n_nodes=n_attach + n_anchors,
+        n_lines=n_anchors,
+        node_type=["vessel"] * n_attach + ["fixed"] * n_anchors,
+        line_ends=[(k // share, n_attach + k) for k in range(n_anchors)],
+        line_material=["custom"] * n_anchors,
+        anchors=["custom"] * n_anchors,
+    )
+    return options, np.concatenate((ring(n_attach, fairlead_radius, -fairlead), ring(n_anchors, anchor_radius, -water_depth)))
+
+
+def kinds(options):
+    """Indices of the nodes on the platform, of the anchors and of the free nodes."""
+    node_type = np.array(options["node_type"])
+    vessel, fixed = node_type == "vessel", (node_type == "fixed") | (node_type == "fix")
+    return tuple(np.flatnonzero(k) for k in (vessel, fixed, ~vessel & ~fixed))
+
+
+class MooringSystem:
+    """The lines and nodes in MoorPy, with the platform as a rigid body whose motions are given.
+
+    options has the topology: node_type, and line_ends with the indices of the two nodes of each line.
+    """
+
+    names = ["water_depth", "rho_water", "mooring_nodes", "nodes_mass", "nodes_volume", "unstretched_length", "line_diameter",
+             "line_mass_density", "line_stiffness"]  # fmt: skip
+
+    def __init__(self, inputs, options):
+        depth, rho = float(inputs["water_depth"][0]), float(inputs["rho_water"][0])
+        nodes = np.array(inputs["mooring_nodes"], dtype=float)
+        self.fairleads, self.anchors, self.free = kinds(options)
+        self.ends = options["line_ends"]
+        nodes[self.anchors, 2] = -depth
+        self.ms = ms = System(depth=depth, rho=rho)
+        self.body = ms.addBody(-1, np.zeros(6))
+        types = {**dict.fromkeys(self.fairleads, 1), **dict.fromkeys(self.anchors, 1), **dict.fromkeys(self.free, 0)}
+        for i, r in enumerate(nodes):
+            ms.addPoint(types[i], r, m=float(inputs["nodes_mass"][i]), v=float(inputs["nodes_volume"][i]))
+        for i in self.fairleads:
+            self.body.attachPoint(int(i) + 1, nodes[i])
+        for i, (a, b) in enumerate(self.ends):
+            d, m = float(inputs["line_diameter"][i]), float(inputs["line_mass_density"][i])
+            kind = dict(name=f"line{i}", d_vol=d, m=m, w=(m - 0.25 * np.pi * d**2 * rho) * ms.g, EA=float(inputs["line_stiffness"][i]))
+            for k in ("MBL", "cost", "Ca", "CaAx", "Cd", "CdAx"):
+                kind[k] = 0.0  # not used in statics
+            ms.addLine(float(inputs["unstretched_length"][i]), kind, nSegs=NPTS_PLOT - 1, pointA=int(a) + 1, pointB=int(b) + 1)
+        ms.initialize()
+        self.rest = nodes[self.free].ravel()
+        self.move(np.zeros(6))
+
+    def move(self, x):
+        """Move the platform to x (translations in m, rotations in rad) and return the force and moment on it at its origin."""
+        ms = self.ms
+        self.body.setPosition(np.asarray(x, dtype=float))
+        for line in ms.lineList:
+            line.staticSolve(tol=TOL)
+        if len(self.free) and not ms.solveEquilibrium(DOFtype="free", tol=1e-5, rmsTol=1e-3, no_fail=True):
+            logger.warning("MoorPy did not find the equilibrium of the free nodes of the mooring lines")
+        return self.body.getForces()
+
+    def stiffness(self):
+        """Stiffness (6, 6) of the lines for motions of the platform from its present position."""
+        return self.ms.getCoupledStiffnessA()
+
+    def fairlead_loads(self):
+        """Forces (n, 3) on the platform."""
+        return np.array([self.ms.pointList[i].getForces() for i in self.fairleads])
+
+    def anchor_loads(self):
+        """Forces (n, 3) on the anchors, positive upwards."""
+        return np.array([self.ms.pointList[i].getForces() for i in self.anchors])
+
+    def tensions(self):
+        """Largest tension of each line."""
+        return np.array([max(np.linalg.norm(line.fA), np.linalg.norm(line.fB)) for line in self.ms.lineList])
+
+    def shapes(self):
+        return np.array([np.stack(line.getLineCoords(0.0)[:3], axis=1) for line in self.ms.lineList])
+
+
+def add_mooring_inputs(comp, options):
+    """Inputs of MooringSystem for a component."""
+    n_nodes, n_lines = len(options["node_type"]), len(options["line_ends"])
+    comp.add_input("water_depth", 0.0, units="m")
+    comp.add_input("rho_water", 1025.0, units="kg/m**3")
+    comp.add_input("mooring_nodes", np.zeros((n_nodes, 3)), units="m")
+    comp.add_input("nodes_mass", np.zeros(n_nodes), units="kg")
+    comp.add_input("nodes_volume", np.zeros(n_nodes), units="m**3")
+    comp.add_input("unstretched_length", np.zeros(n_lines), units="m")
+    comp.add_input("line_diameter", np.zeros(n_lines), units="m")
+    comp.add_input("line_mass_density", np.zeros(n_lines), units="kg/m")
+    comp.add_input("line_stiffness", np.zeros(n_lines), units="N")
+
+
+def line_paths(options, lengths):
+    """The lines from each anchor to the closest fairlead along them, as [(node on the platform, list of lines)]."""
+    fairleads, anchors, _ = kinds(options)
+    paths = []
+    for anchor in anchors:
+        best = {anchor: (0.0, [])}
+        todo = [anchor]
+        while todo:
+            node = min(todo, key=lambda i: best[i][0])
+            todo.remove(node)
+            length, lines = best[node]
+            if node in fairleads:
+                paths.append((node, lines))
+                break
+            for i, ends in enumerate(options["line_ends"]):
+                if node in ends and i not in lines:
+                    other = ends[1] if ends[0] == node else ends[0]
+                    if other not in best or length + lengths[i] < best[other][0]:
+                        best[other] = length + lengths[i], lines + [i]
+                        todo.append(other)
+        else:
+            raise ValueError(f"The anchor at node {anchor} of the mooring system has no line to the platform")
+    return paths
+
+
+def largest(x):
+    """Weights of the largest values along the first axis, with equal shares for values that are the same."""
+    top = x.max(axis=0)
+    ties = x >= top - 1e-5 * np.abs(top)
+    return ties / ties.sum(axis=0)
 
 
 class Mooring(MatrixFreeComponent):
     """
-    Sets mooring line properties then writes MAP input file and executes MAP.
+    Properties, costs and largest loads of the mooring lines and anchors, with MoorPy.
 
-    Component for mooring system attached to sub-structure of floating offshore wind turbines.
-    Should be tightly coupled with Spar class for full system representation.
+    The loads are the largest ones of two kinds of prescribed motions of the platform: the survival heel, and the largest
+    allowed offset in all directions.  The motions that follow from the loads are in PlatformEquilibrium, and limits on them make
+    sure that the prescribed ones are larger.
 
     Parameters
     ----------
-    water_density : float, [kg/m**3]
-        density of water
     water_depth : float, [m]
         water depth
-    fairlead_radius : float, [m]
-        Mooring attachment distance from vessel centerline
-    fairlead : float, [m]
-        Depth below water for mooring line attachment
-    line_length : float, [m]
-        Unstretched total mooring line length
-    line_diameter : float, [m]
-        diameter of mooring line
-    line_type : string
-        Type of mooring line: chain, chain_stud, nylon, polyester, polypropylene, fiber, wire, iwrc, or custom
-    line_mass_density_coeff: float, [kg/m/m^2]
-        Line mass density per unit length per diameter^2, if line type is custom
-    line_stiffness_coeff: float, [N/m^2]
-        Line stiffness (E*A) per diameter^2, if line type is custom
-    line_breaking_load_coeff: float, [N/m^2]
-        Line minimumum breaking load (MBL) per diameter^2, if line type is custom
-    line_cost_rate_coeff: float, [USD/m/m^2]
-        Line cost per unit length per diameter^2, if line type is custom
-    anchor_radius : float, [m]
-        radius from center of spar to mooring anchor point
-    anchor_type : string
-        Type of anchor for sizing: drag_embedment, suction, plate, micropile, sepla, or custom
-    anchor_mass : float, [USD]
-        mass for one anchor, if anchor type is custom
-    anchor_cost : float, [USD]
-        cost for one anchor, if anchor type is custom
-    anchor_max_vertical_load : float, [N]
-        Maximum tolerable vertical force on anchor, if anchor type is custom
-    anchor_max_lateral_load : float, [N]
-        Maximum tolerable lateral force on anchor, if anchor type is custom
+    rho_water : float, [kg/m**3]
+        density of water
+    mooring_nodes : numpy array[n_nodes, 3], [m]
+        positions of the fairleads, anchors and free nodes (where only the first guess matters).  Anchors are on the seabed
+    nodes_mass : numpy array[n_nodes], [kg]
+        clump weights
+    nodes_volume : numpy array[n_nodes], [m**3]
+        volumes of floats
+    unstretched_length : numpy array[n_lines], [m]
+        unstretched lengths of the lines
+    line_diameter : numpy array[n_lines], [m]
+        diameters of cylinders with the same displaced water as the lines
+    line_mass_density, line_stiffness, line_breaking_load, line_cost_rate : numpy array[n_lines]
+        mass per length (kg/m), stiffness E*A (N), minimum breaking load (N) and cost per length (USD/m)
+    anchor_mass, anchor_cost : numpy array[n_anchors], [kg], [USD]
+        mass and cost of each anchor, if its type is custom.  Others are sized for their loads
+    anchor_max_vertical_load, anchor_max_lateral_load : numpy array[n_anchors], [N]
+        largest loads that the anchors can take.  Drag embedment anchors that are not custom take no vertical load
     max_surge_fraction : float
-        Maximum allowable surge offset as a fraction of water depth (0-1)
-    operational_heel : float, [deg]
-        Maximum angle of heel allowable during operation
-    survival_heel : float, [deg]
-        max heel angle for turbine survival
+        largest allowed offset as a fraction of the water depth
+    survival_heel : float, [rad]
+        heel in survival conditions
 
     Returns
     -------
-    line_mass : float, [kg]
-        mass of single mooring line
-    mooring_mass : float, [kg]
-        total mass of mooring
-    mooring_cost : float, [USD]
-        total cost for anchor + legs + miscellaneous costs
+    line_mass : numpy array[n_lines], [kg]
+        mass of the lines
+    mooring_anchor_mass, mooring_anchor_cost : numpy array[n_anchors], [kg], [USD]
+        mass and cost of the anchors
+    mooring_mass, mooring_cost : float, [kg], [USD]
+        total of lines and anchors
     mooring_stiffness : numpy array[6, 6], [N/m]
-        Linearized stiffness matrix of mooring system at neutral (no offset) conditions.
-    mooring_neutral_load : numpy array[NLINES_MAX, 3], [N]
-        mooring vertical load in all mooring lines
-    max_offset_restoring_force : float, [N]
-        sum of forces in x direction after max offset
-    operational_heel_restoring_force : numpy array[NLINES_MAX, 3], [N]
-        forces for all mooring lines after operational heel
-    survival_heel_restoring_force : numpy array[NLINES_MAX, 3], [N]
-        forces for all mooring lines after max survival heel
-    mooring_plot_matrix : numpy array[NLINES_MAX, NPTS_PLOT, 3], [m]
-        data matrix for plotting
+        stiffness of the mooring system for motions of the platform about the origin, without offset
+    mooring_neutral_load : numpy array[n_attach, 3], [N]
+        forces on the platform at the fairleads without offset
+    max_surge_restoring_force : float, [N]
+        smallest restoring force at the largest allowed offset
+    mooring_max_tension : numpy array[n_lines], [N]
+        largest tension of each line
+    mooring_anchor_design_load : numpy array[n_anchors, 2], [N]
+        largest lateral and vertical load of each anchor
+    mooring_plot_matrix : numpy array[n_lines, NPTS_PLOT, 3], [m]
+        shapes of the lines without offset, for plots
     constr_axial_load : float
-        range of damaged mooring
+        largest tension times safety factor relative to the breaking load (must be <= 1)
     constr_mooring_length : float
-        mooring line length ratio to nodal distance
-    constr_anchor_vertical : numpy array[n_lines]
-        Maximum allowable vertical anchor force minus vertical line tension times safety factor (must be >= 0)
-    constr_anchor_lateral : numpy array[n_lines]
-        Maximum allowable lateral anchor force minus lateral line tension times safety factor (must be >= 0)
-
+        largest length of the lines relative to a limit (must be <= 1).  Longer catenary lines would hang down vertically, and
+        longer tendons would become slack at the survival heel
+    constr_anchor_vertical, constr_anchor_lateral : numpy array[n_anchors], [N]
+        largest allowed load minus load times safety factor (must be >= 0)
     """
 
     derivative_method = "fd"  # MoorPy only works with real numbers
-    # MoorPy finds the lines after a motion of the platform to 1 mm only, so that motions need larger steps
-    fd_steps = dict.fromkeys(["max_surge_fraction", "operational_heel", "survival_heel"], 1e-3)
+    angles = np.deg2rad(np.arange(0.0, 360.0, 5.0))  # of the offsets
 
     def initialize(self):
         self.options.declare("options")
         self.options.declare("gamma")
+        self.options.declare("soil", default="medium clay")
 
     def setup(self):
-        n_lines = self.options["options"]["n_anchors"]
-        n_attach = self.options["options"]["n_attach"]
+        opt = self.options["options"]
+        fairleads, anchors, _ = kinds(opt)
+        n_lines, n_anchors = len(opt["line_ends"]), len(anchors)
+        for kind in opt["anchors"]:
+            check_anchor(kind, self.options["soil"])
 
-        # Variables local to the class and not OpenMDAO
-        self.finput = None
-        self.tlpFlag = False
-
-        self.add_input("water_depth", 0.0, units="m")
-
-        # Design variables
-        self.add_input("fairlead_radius", 0.0, units="m")
-        self.add_input("fairlead", 0.0, units="m")
-        self.add_input("line_length", 0.0, units="m")
-        self.add_input("line_diameter", 0.0, units="m")
-
-        self.add_input("anchor_radius", 0.0, units="m")
-        self.add_input("anchor_mass", 0.0, units="kg")
-        self.add_input("anchor_cost", 0.0, units="USD")
-        self.add_input("anchor_max_vertical_load", 1e30, units="N")
-        self.add_input("anchor_max_lateral_load", 1e30, units="N")
-
-        self.add_input("line_mass_density_coeff", 0.0, units="kg/m**3")
-        self.add_input("line_stiffness_coeff", 0.0, units="N/m**2")
-        self.add_input("line_breaking_load_coeff", 0.0, units="N/m**2")
-        self.add_input("line_cost_rate_coeff", 0.0, units="USD/m**3")
-
-        # User inputs (could be design variables)
+        add_mooring_inputs(self, opt)
+        self.add_input("line_breaking_load", np.zeros(n_lines), units="N")
+        self.add_input("line_cost_rate", np.zeros(n_lines), units="USD/m")
+        self.add_input("anchor_mass", np.zeros(n_anchors), units="kg")
+        self.add_input("anchor_cost", np.zeros(n_anchors), units="USD")
+        self.add_input("anchor_max_vertical_load", 1e30 * np.ones(n_anchors), units="N")
+        self.add_input("anchor_max_lateral_load", 1e30 * np.ones(n_anchors), units="N")
         self.add_input("max_surge_fraction", 0.1)
-        self.add_input("operational_heel", 0.0, units="rad")
         self.add_input("survival_heel", 0.0, units="rad")
 
-        self.add_output("line_mass", 0.0, units="kg")
+        self.add_output("line_mass", np.zeros(n_lines), units="kg")
+        self.add_output("mooring_anchor_mass", np.zeros(n_anchors), units="kg")
+        self.add_output("mooring_anchor_cost", np.zeros(n_anchors), units="USD")
         self.add_output("mooring_mass", 0.0, units="kg")
         self.add_output("mooring_cost", 0.0, units="USD")
         self.add_output("mooring_stiffness", np.zeros((6, 6)), units="N/m")
-        self.add_output("mooring_neutral_load", np.zeros((n_attach, 3)), units="N")
+        self.add_output("mooring_neutral_load", np.zeros((len(fairleads), 3)), units="N")
         self.add_output("max_surge_restoring_force", 0.0, units="N")
-        self.add_output("operational_heel_restoring_force", np.zeros(6), units="N")
-        self.add_output("survival_heel_restoring_force", np.zeros(6), units="N")
+        self.add_output("mooring_max_tension", np.zeros(n_lines), units="N")
+        self.add_output("mooring_anchor_design_load", np.zeros((n_anchors, 2)), units="N")
         self.add_output("mooring_plot_matrix", np.zeros((n_lines, NPTS_PLOT, 3)), units="m")
 
-        # Constraints
         self.add_output("constr_axial_load", 0.0)
         self.add_output("constr_mooring_length", 0.0)
-        self.add_output("constr_anchor_vertical", np.zeros(n_lines))
-        self.add_output("constr_anchor_lateral", np.zeros(n_lines))
+        self.add_output("constr_anchor_vertical", np.zeros(n_anchors), units="N")
+        self.add_output("constr_anchor_lateral", np.zeros(n_anchors), units="N")
+
+    def cases(self, inputs):
+        """Results for each line, path between anchor and platform, and position of the platform, which are smooth functions."""
+        opt, gamma = self.options["options"], self.options["gamma"]
+        depth, heel = float(inputs["water_depth"][0]), float(inputs["survival_heel"][0])
+        length = inputs["unstretched_length"]
+
+        # Without offset
+        system = MooringSystem(inputs, opt)
+        neutral = system.move(np.zeros(6))
+        y = dict(stiffness=system.stiffness(), neutral=system.fairlead_loads(), shapes=system.shapes())
+
+        # Limits on the length of the lines
+        ratios, taut = [], False
+        nodes = inputs["mooring_nodes"]
+        for anchor, (fairlead, lines) in zip(system.anchors, line_paths(opt, length)):
+            L, rise = length[lines].sum(), depth + nodes[fairlead, 2]
+            if L > rise:
+                ratios.append(L / (0.95 * (np.linalg.norm(nodes[anchor, :2] - nodes[fairlead, :2]) + rise)))
+            else:
+                taut = True
+                ratios.append(L / (rise - gamma * np.linalg.norm(nodes[fairlead, :2]) * np.sin(heel)))
+        y["ratios"] = np.array(ratios)
+
+        # Loads at the survival heel, and at the largest allowed offset in all directions
+        tensions, anchors = [], []
+
+        def record():
+            f = system.anchor_loads()
+            tensions.append(system.tensions())
+            anchors.append(np.stack((np.hypot(f[:, 0], f[:, 1]), f[:, 2]), axis=1))
+
+        offset = float(inputs["max_surge_fraction"][0]) * depth
+        system.move([0.0, 0.0, 0.0, 0.0, heel, 0.0])
+        record()
+        restore, heave = [], 0.0
+        for a in self.angles:
+            x = np.array([offset * np.cos(a), offset * np.sin(a), heave, 0.0, 0.0, 0.0])
+            f = system.move(x)
+            for _ in range(20 if taut else 0):  # tendons pull the platform down until the vertical force is the same again
+                slope = system.stiffness()[2, 2]
+                x[2] = heave = heave + np.clip((f[2] - neutral[2]) / slope, -5.0, 5.0)
+                f = system.move(x)
+                if abs(f[2] - neutral[2]) < 1e-8 * abs(neutral[2]):
+                    break
+            record()
+            restore.append(-f[0] * np.cos(a) - f[1] * np.sin(a))
+        y.update(tensions=np.array(tensions), anchors=np.array(anchors), restore=np.array(restore))
+        return y
+
+    def anchor_sizes(self, inputs, load):
+        """Mass and cost of the anchors for their loads."""
+        mass, cost = inputs["anchor_mass"].copy(), inputs["anchor_cost"].copy()
+        for i, kind in enumerate(self.options["options"]["anchors"]):
+            if kind != "custom":
+                mass[i], cost[i] = size_anchor(kind, *load[i], self.options["soil"])
+        return mass, cost
+
+    def drag_anchors(self):
+        return np.array([kind == "drag_embedment" for kind in self.options["options"]["anchors"]])
 
     def compute(self, inputs, outputs):
-        # Write MAP input file and analyze the system at every angle
-        self.evaluate_mooring(inputs, outputs)
+        gamma, length = self.options["gamma"], inputs["unstretched_length"]
+        y = self.cases(inputs)
+        outputs["mooring_stiffness"] = y["stiffness"]
+        outputs["mooring_neutral_load"] = y["neutral"]
+        outputs["mooring_plot_matrix"] = y["shapes"]
+        outputs["constr_mooring_length"] = y["ratios"].max()
+        outputs["max_surge_restoring_force"] = y["restore"].min()
+        outputs["mooring_max_tension"] = T = y["tensions"].max(axis=0)
+        outputs["mooring_anchor_design_load"] = load = y["anchors"].max(axis=0)
+        outputs["constr_axial_load"] = gamma * np.max(T / inputs["line_breaking_load"])
 
-        # Compute costs for the system
-        self.compute_cost(inputs, outputs)
+        # Anchors
+        vertical = np.where(self.drag_anchors(), 0.0, inputs["anchor_max_vertical_load"])
+        outputs["constr_anchor_lateral"] = inputs["anchor_max_lateral_load"] - gamma * load[:, 0]
+        outputs["constr_anchor_vertical"] = vertical - gamma * load[:, 1]
+        mass, cost = self.anchor_sizes(inputs, load)
+        outputs["mooring_anchor_mass"], outputs["mooring_anchor_cost"] = mass, cost
 
-    def evaluate_mooring(self, inputs, outputs):
-        # Unpack variables
-        water_depth = np.scalar(inputs["water_depth"][0])
-        fairlead_depth = np.scalar(inputs["fairlead"][0])
-        R_fairlead = np.scalar(inputs["fairlead_radius"][0])
-        R_anchor = np.scalar(inputs["anchor_radius"][0])
-        heel = np.scalar(inputs["operational_heel"][0])
-        max_heel = np.scalar(inputs["survival_heel"][0])
-        d = np.scalar(inputs["line_diameter"][0])
-        L_mooring = np.scalar(inputs["line_length"][0])
-        gamma = self.options["gamma"]
-        n_attach = self.options["options"]["n_attach"]
-        n_lines = self.options["options"]["n_anchors"]
-        offset = np.scalar(inputs["max_surge_fraction"][0]) * water_depth
-        n_anchors = self.options["options"]["n_anchors"]
-        ratio = int(n_anchors / n_attach)
+        # Totals
+        outputs["line_mass"] = lines = inputs["line_mass_density"] * length
+        outputs["mooring_mass"] = lines.sum() + mass.sum()
+        outputs["mooring_cost"] = inputs["line_cost_rate"] @ length + cost.sum()
 
-        line_props = None
-        line_mat = self.options["options"]["line_material"][0]
-        if line_mat == "custom":
-            min_break_load = np.scalar(inputs["line_breaking_load_coeff"][0]) * d**2
-            mass_den = np.scalar(inputs["line_mass_density_coeff"][0]) * d**2
-            ea_stiff = np.scalar(inputs["line_stiffness_coeff"][0]) * d**2
-            cost_rate = np.scalar(inputs["line_cost_rate_coeff"][0]) * d**2
-        elif line_mat == "chain_stud":
-            line_props = getLineProps(1e3 * d/1.89, material='chain_studlink', source='default')
+    def directional_derivative(self, inputs, direction):
+        """Finite differences of the results for each line and position, and exact derivatives of all that follows from them.
+
+        Lines of a symmetric mooring system have the same largest load.  Finite differences of the maximum would have a kink
+        there: with one line changed at a time, the sum over the lines would not be the change for all lines together.
+        """
+        now = self._point(inputs)
+        if getattr(self, "_state", None) is None or self._state[0] != now:
+            self._state = now, self.cases(inputs)
+        y = self._state[1]
+        change = lambda k: direction.get(k, 0.0 * inputs[k])
+        size = max(np.max(np.abs(v)) / (np.max(np.abs(inputs[k])) or 1.0) for k, v in direction.items())
+        h = self.fd_step / size
+        if any(k in direction for k in MooringSystem.names + ["max_surge_fraction", "survival_heel"]):
+            above, below = (self.cases({k: inputs[k] + sign * h * change(k) for k in inputs}) for sign in (1.0, -1.0))
+            dy = {k: (above[k] - below[k]) / (2.0 * h) for k in y}
         else:
-            line_props = getLineProps(1e3 * d/1.8, material='chain', source='default')
+            dy = {k: 0.0 * v for k, v in y.items()}
 
-        if not line_props is None:
-            min_break_load = line_props['MBL']
-            mass_den = line_props['m']
-            ea_stiff = line_props['EA']
-            cost_rate = line_props['cost']
+        gamma, length, strength = self.options["gamma"], inputs["unstretched_length"], inputs["line_breaking_load"]
+        d = dict(mooring_stiffness=dy["stiffness"], mooring_neutral_load=dy["neutral"], mooring_plot_matrix=dy["shapes"])
+        d["constr_mooring_length"] = np.sum(largest(y["ratios"]) * dy["ratios"])
+        d["max_surge_restoring_force"] = np.sum(largest(-y["restore"]) * dy["restore"])
+        T, dT = y["tensions"].max(axis=0), np.sum(largest(y["tensions"]) * dy["tensions"], axis=0)
+        d["mooring_max_tension"] = dT
+        d["constr_axial_load"] = gamma * np.sum(largest(T / strength) * (dT - T / strength * change("line_breaking_load")) / strength)
 
-        # Geometric constraints on line length
-        if L_mooring > (water_depth - fairlead_depth):
-            self.tlpFlag = False
+        load, dload = y["anchors"].max(axis=0), np.sum(largest(y["anchors"]) * dy["anchors"], axis=0)
+        d["mooring_anchor_design_load"] = dload
+        vertical = np.where(self.drag_anchors(), 0.0, change("anchor_max_vertical_load"))
+        d["constr_anchor_lateral"] = change("anchor_max_lateral_load") - gamma * dload[:, 0]
+        d["constr_anchor_vertical"] = vertical - gamma * dload[:, 1]
+        sides = []
+        step = 1e-4 * np.max(np.abs(load)) / (np.max(np.abs(dload)) or 1.0)
+        for sign in (1.0, -1.0):
+            moved = {k: inputs[k] + sign * step * change(k) for k in ("anchor_mass", "anchor_cost")}
+            sides.append(self.anchor_sizes(moved, load + sign * step * dload))
+        dmass, dcost = ((a - b) / (2.0 * step) for a, b in zip(*sides))
+        d["mooring_anchor_mass"], d["mooring_anchor_cost"] = dmass, dcost
 
-            # Create constraint that line isn't too long that there is no catenary hang
-            outputs["constr_mooring_length"] = L_mooring / (0.95 * (R_anchor + water_depth - fairlead_depth))
-        else:
-            self.tlpFlag = True
-            # Create constraint that we don't lose line tension
-            outputs["constr_mooring_length"] = L_mooring / (
-                (water_depth - fairlead_depth - gamma * R_fairlead * np.sin(max_heel))
-            )
-
-        # Create MoorPy input dictionary
-        config = {}
-        config["water_depth"] = water_depth
-
-        config["points"] = [dict() for k in range(n_attach + n_anchors)]
-        angles = np.linspace(0, 2 * np.pi, n_attach + 1)[:n_attach]
-        angles -= np.mean(angles)
-        fair_x = R_fairlead * np.cos(angles)
-        fair_y = R_fairlead * np.sin(angles)
-        angles = np.linspace(0, 2 * np.pi, n_anchors + 1)[:n_anchors]
-        angles -= np.mean(angles)
-        anchor_x = R_anchor * np.cos(angles)
-        anchor_y = R_anchor * np.sin(angles)
-        for k in range(n_attach):
-            config["points"][k]["name"] = f"fairlead{k}"
-            config["points"][k]["type"] = "vessel"
-            config["points"][k]["location"] = [fair_x[k], fair_y[k], -fairlead_depth]
-        for k in range(n_anchors):
-            config["points"][k + n_attach]["name"] = f"anchor{k}"
-            config["points"][k + n_attach]["type"] = "fixed"
-            config["points"][k + n_attach]["location"] = [anchor_x[k], anchor_y[k], -water_depth]
-
-        config["lines"] = [dict() for i in range(n_lines)]
-        for k in range(n_lines):
-            ifair = np.int_(k / ratio)
-            config["lines"][k]["name"] = f"line{k}"
-            config["lines"][k]["endA"] = f"fairlead{ifair}"
-            config["lines"][k]["endB"] = f"anchor{k}"
-            config["lines"][k]["type"] = "myline"
-            config["lines"][k]["length"] = L_mooring
-
-        config["line_types"] = [{}]
-        config["line_types"][0]["name"] = "myline"
-        config["line_types"][0]["diameter"] = d
-        config["line_types"][0]["mass_density"] = mass_den
-        config["line_types"][0]["stiffness"] = ea_stiff
-        config["line_types"][0]["breaking_load"] = min_break_load
-        config["line_types"][0]["cost"] = cost_rate
-        config["line_types"][0]["transverse_added_mass"] = 0.0
-        config["line_types"][0]["tangential_added_mass"] = 0.0
-        config["line_types"][0]["transverse_drag"] = 0.0
-        config["line_types"][0]["tangential_drag"] = 0.0
-
-        # Create a MoorPy system
-        ms = mp.System()
-        ms.parseYAML(config)
-        ms.bodyList[0].type = -1  # need to make sure it's set to a coupled type
-        ms.initialize()
-
-        # Get the stiffness matrix at neutral position
-        ms.bodyList[0].setPosition(np.zeros(6))
-        ms.solveEquilibrium3()
-        outputs["mooring_stiffness"] = ms.getCoupledStiffness(lines_only=True)
-
-        # Get the vertical load in the neutral position
-        F_neut = np.zeros((n_attach, 3))
-        for k in range(n_attach):
-            if np.abs(ms.pointList[k].r[-1] + fairlead_depth) < 0.1:
-                F_neut[k, :] = ms.pointList[k].getForces(lines_only=True)
-        outputs["mooring_neutral_load"] = F_neut
-
-        # Plotting data
-        plotMat = np.zeros((n_lines, NPTS_PLOT, 3))
-        for k in range(n_lines):
-            Xs, Ys, Zs, _ = ms.lineList[k].getLineCoords(0.0)
-            plotMat[k, :, 0] = Xs
-            plotMat[k, :, 1] = Ys
-            plotMat[k, :, 2] = Zs
-        outputs["mooring_plot_matrix"] = plotMat
-
-        # Get the restoring moment at maximum angle of heel
-        # Since we don't know the substucture CG, have to just get the forces of the lines now and do the cross product later
-        # We also want to allow for arbitraty wind direction and yaw of rotor relative to mooring lines, so we will compare
-        # pitch and roll forces as extremes
-        F_heel = ms.mooringEq([0, 0, 0, 0, heel, 0], DOFtype="coupled")
-        outputs["operational_heel_restoring_force"] = F_heel
-
-        F_maxheel = ms.mooringEq([0, 0, 0, 0, max_heel, 0], DOFtype="coupled")
-        outputs["survival_heel_restoring_force"] = F_maxheel
-
-        # Anchor load limits, at the survival heel
-        F_anch = np.zeros((n_anchors, 3))
-        for k in range(n_anchors):
-            F_anch[k, :] = ms.pointList[k + n_attach].getForces()
-        F_lateral = np.sqrt(np.sum(F_anch[:, :-1] ** 2, axis=1))
-        F_vertical = F_anch[:, -1]  # positive upwards
-        outputs["constr_anchor_lateral"] = inputs["anchor_max_lateral_load"] - F_lateral * gamma
-        outputs["constr_anchor_vertical"] = inputs["anchor_max_vertical_load"] - F_vertical * gamma
-        # For the cost.  They cannot be recovered from the constraints, because the default limits of 1e30 N absorb them
-        self.anchor_load = F_lateral.max(), F_vertical.max()
-
-        # Get angles by which to find the weakest line
-        dangle = 5.0
-        angles = np.deg2rad(np.arange(0.0, 360.0, dangle))
-        nangles = angles.size
-
-        # Get restoring force at weakest line at maximum allowable offset
-        # Will global minimum always be along mooring angle?
-        Frestore = np.zeros(nangles)
-        Tmax = np.zeros(nangles)
-        Fa = np.zeros(n_lines)
-        # Loop around all angles to find weakest point
-        for ia, a in enumerate(angles):
-            # Unit vector and offset in x-y components
-            idir = np.array([np.cos(a), np.sin(a)])
-            surge = offset * idir[0]
-            sway = offset * idir[1]
-
-            # Get restoring force of offset at this angle
-            fbody = ms.mooringEq([surge, sway, 0, 0, 0, 0], DOFtype="coupled")
-            Frestore[ia] = np.dot(fbody[:2], idir)
-            for k in range(n_lines):
-                f = ms.lineList[k].TB
-                Fa[k] = np.sqrt(np.sum(f**2))
-
-            Tmax[ia] = np.abs(Fa).max()
-
-        # Store the weakest restoring force when the vessel is offset the maximum amount
-        outputs["max_surge_restoring_force"] = np.abs(Frestore).min()
-
-        # Check the highest line tension in those offsets
-        outputs["constr_axial_load"] = gamma * Tmax.max() / min_break_load
-
-    def compute_cost(self, inputs, outputs):
-        # Unpack variables
-        L_mooring = np.scalar(inputs["line_length"][0])
-        d = np.scalar(inputs["line_diameter"][0])
-
-        anchor_type = self.options["options"]["line_anchor"][0]
-        if anchor_type == "custom":
-            anchor_rate = np.scalar(inputs["anchor_cost"][0])
-            anchor_mass = np.scalar(inputs["anchor_mass"][0])
-        else:
-            # Do empirical sizing with MoorPy
-            fx, fz = self.anchor_load
-            anchor_rate, _, _, _ = props.getAnchorCost(fx, fz, type=anchor_type.replace("_", "-"))
-            anchor_mass = 0.0  # TODO
-        n_anchors = n_lines = self.options["options"]["n_anchors"]
-
-        line_props = None
-        line_mat = self.options["options"]["line_material"][0]
-        if line_mat == "custom":
-            mass_den = np.scalar(inputs["line_mass_density_coeff"][0]) * d**2
-            cost_rate = np.scalar(inputs["line_cost_rate_coeff"][0]) * d**2
-        elif line_mat == "chain_stud":
-            line_props = getLineProps(1e3 * d/1.89, material='chain_studlink', source='default')
-        else:
-            line_props = getLineProps(1e3 * d/1.8, material=line_mat, source='default')
-
-        if line_props is not None:
-            mass_den = line_props['m']
-            cost_rate = line_props['cost']
-
-        # Cost of anchors
-        anchor_total = anchor_rate * n_anchors
-
-        # Cost of all of the mooring lines
-        legs_total = n_lines * cost_rate * L_mooring
-
-        # Total summations
-        outputs["mooring_cost"] = legs_total + anchor_total
-        outputs["line_mass"] = mass_den * L_mooring
-        outputs["mooring_mass"] = (outputs["line_mass"] + anchor_mass) * n_lines
+        d["line_mass"] = change("line_mass_density") * length + inputs["line_mass_density"] * change("unstretched_length")
+        d["mooring_mass"] = d["line_mass"].sum() + dmass.sum()
+        d["mooring_cost"] = change("line_cost_rate") @ length + inputs["line_cost_rate"] @ change("unstretched_length") + dcost.sum()
+        return d
 
     def setup_partials(self):
-        custom_line = self.options["options"]["line_material"][0] == "custom"
-        custom_anchor = self.options["options"]["line_anchor"][0] == "custom"
+        opt = self.options["options"]
+        custom = all(k == "custom" for k in opt["anchors"])
+        sized = [] if custom else ["mooring_anchor_mass", "mooring_anchor_cost", "mooring_mass", "mooring_cost"]
+        anchors = ["mooring_anchor_design_load", "constr_anchor_vertical", "constr_anchor_lateral"] + sized
+        extreme = ["max_surge_restoring_force", "mooring_max_tension", "constr_axial_load"] + anchors
+        neutral = ["mooring_stiffness", "mooring_neutral_load", "mooring_plot_matrix"]
+        self.declare_partials(neutral + extreme, MooringSystem.names)
+        self.declare_partials(extreme, "max_surge_fraction")
+        self.declare_partials([k for k in extreme if k != "max_surge_restoring_force"], "survival_heel")
 
-        # Results of MoorPy
-        surge = ["max_surge_restoring_force", "constr_axial_load"]
-        anchors = ["constr_anchor_vertical", "constr_anchor_lateral"] + ([] if custom_anchor else ["mooring_cost"])
-        lines = ["mooring_stiffness", "mooring_neutral_load", "operational_heel_restoring_force", "survival_heel_restoring_force"]
-        lines += ["mooring_plot_matrix"] + surge + anchors
-        system = ["water_depth", "fairlead_radius", "fairlead", "line_length", "line_diameter", "anchor_radius"]
-        if custom_line:
-            system += ["line_mass_density_coeff", "line_stiffness_coeff"]
-        self.declare_partials(lines, system)
-        self.declare_partials(surge, "max_surge_fraction")
-        self.declare_partials("operational_heel_restoring_force", "operational_heel")
-        self.declare_partials(["survival_heel_restoring_force"] + anchors, "survival_heel")
-
-        # Simple formulas
-        geometry = ["line_length", "water_depth", "fairlead", "anchor_radius", "fairlead_radius", "survival_heel"]
-        self.declare_partials("constr_mooring_length", geometry)
+        self.declare_partials("constr_axial_load", "line_breaking_load")
+        self.declare_partials("constr_mooring_length", ["water_depth", "mooring_nodes", "unstretched_length", "survival_heel"])
         self.declare_partials("constr_anchor_vertical", "anchor_max_vertical_load")
         self.declare_partials("constr_anchor_lateral", "anchor_max_lateral_load")
-        self.declare_partials(["line_mass", "mooring_mass"], "line_length")
-        if custom_line:
-            self.declare_partials(["line_mass", "mooring_mass"], ["line_diameter", "line_mass_density_coeff"])
-            self.declare_partials("mooring_cost", "line_cost_rate_coeff")
-            self.declare_partials("constr_axial_load", "line_breaking_load_coeff")
-        else:
-            self.declare_partials(["line_mass", "mooring_mass"], "line_diameter")
-        if custom_anchor:
-            self.declare_partials("mooring_mass", "anchor_mass")
-            self.declare_partials("mooring_cost", "anchor_cost")
-            self.declare_partials("mooring_cost", "line_length")
-            self.declare_partials("mooring_cost", "line_diameter")
+        self.declare_partials(["mooring_anchor_mass", "mooring_mass"], "anchor_mass")
+        self.declare_partials(["mooring_anchor_cost", "mooring_cost"], "anchor_cost")
+        self.declare_partials("line_mass", ["unstretched_length", "line_mass_density"])
+        self.declare_partials(["mooring_mass", "mooring_cost"], "unstretched_length")
+        self.declare_partials("mooring_mass", "line_mass_density")
+        self.declare_partials("mooring_cost", "line_cost_rate")

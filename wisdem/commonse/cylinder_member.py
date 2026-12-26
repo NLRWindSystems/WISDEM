@@ -1572,7 +1572,10 @@ class MemberComplex(MatrixFreeComponent):
     ballast_I_base : numpy array[6], [kg*m**2]
         Moments of inertia of permanent ballast relative to bottom point
     variable_ballast_capacity : float, [m**3]
-        inner radius of column at potential ballast mass
+        Volume of all spaces for variable ballast
+    variable_ballast_Vpts, variable_ballast_spts : numpy array[10 * n_ballast], [m**3]
+        Volume of the variable ballast and the non-dimensional position of its surface.  Several spaces fill up one after the
+        other, from the first joint on
     constr_ballast_capacity : numpy array[n_ballast]
         Used ballast volume relative to total capacity, must be <= 1.0
     total_mass : float, [kg]
@@ -1714,8 +1717,8 @@ class MemberComplex(MatrixFreeComponent):
         self.add_output("ballast_z_cg", 0.0, units="m")
         self.add_output("ballast_I_base", np.zeros(6), units="kg*m**2")
         self.add_output("variable_ballast_capacity", 0.0, units="m**3")
-        self.add_output("variable_ballast_Vpts", val=np.zeros(10), units="m**3")
-        self.add_output("variable_ballast_spts", val=np.zeros(10))
+        self.add_output("variable_ballast_Vpts", val=np.zeros(10 * max(n_ball, 1)), units="m**3")
+        self.add_output("variable_ballast_spts", val=np.zeros(10 * max(n_ball, 1)))
         self.add_output("constr_ballast_capacity", np.zeros(n_ball))
 
         self.add_output("total_mass", 0.0, units="kg")
@@ -2402,6 +2405,7 @@ class MemberComplex(MatrixFreeComponent):
         s_end = s_ballast[:, 0].copy()
         z_cg = np.zeros(n_ballast)
         V_avail = np.zeros(n_ballast)
+        variable = []
         for k in range(n_ballast):
             # Find geometry of the ballast space
             sinterp = np.linspace(s_ballast[k, 0], s_ballast[k, 1], npts)
@@ -2444,9 +2448,10 @@ class MemberComplex(MatrixFreeComponent):
                     I_temp += Icg + V_pts[ii] * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
                 I_ballast += rho_ballast[k] * util.unassembleI(I_temp)
             else:
-                outputs["variable_ballast_capacity"] = V_avail[k]
-                outputs["variable_ballast_Vpts"] = np.cumsum(np.r_[0, V_pts])
-                outputs["variable_ballast_spts"] = sinterp
+                variable.append((sinterp, V_pts))
+
+        if variable:
+            self.join_variable_ballast(variable, outputs)
 
         # Save permanent ballast mass and variable height
         outputs["ballast_mass"] = m_ballast.sum()
@@ -2455,6 +2460,20 @@ class MemberComplex(MatrixFreeComponent):
         outputs["ballast_cost"] = np.dot(km_ballast, m_ballast)
         outputs["ballast_height"] = s_end - s_ballast[:, 0]
         outputs["constr_ballast_capacity"] = V_ballast / V_avail
+
+    def join_variable_ballast(self, spaces, outputs):
+        """One curve of the volume along the member for all spaces with variable ballast.  They fill up one after the other,
+        from the first joint on.  The curve ends with repeated points if there are also spaces with permanent ballast."""
+        spaces = sorted(spaces, key=lambda space: np.real(space[0][0]))
+        full, s_pts, V_pts = 0.0, [], []
+        for s_space, V_space in spaces:
+            s_pts.append(s_space)
+            V_pts.append(full + np.cumsum(np.r_[0, V_space]))
+            full = V_pts[-1][-1]
+        n_more = outputs["variable_ballast_spts"].size - 10 * len(spaces) if "variable_ballast_spts" in outputs else 0
+        outputs["variable_ballast_capacity"] = full
+        outputs["variable_ballast_Vpts"] = np.concatenate(V_pts + [np.full(n_more, full)])
+        outputs["variable_ballast_spts"] = np.concatenate(s_pts + [np.full(n_more, s_pts[-1][-1])])
 
     def add_rectangular_ballast_sections(self, inputs, outputs):
         # TODO: we might need to consider ballast along the member in the future when the rectangular member is placed horizontally, which is most common case
@@ -2485,6 +2504,7 @@ class MemberComplex(MatrixFreeComponent):
         s_end = s_ballast[:, 0].copy()
         z_cg = np.zeros(n_ballast)
         V_avail = np.zeros(n_ballast)
+        variable = []
         for k in range(n_ballast):
             # Find geometry of the ballast space
             sinterp = np.linspace(s_ballast[k, 0], s_ballast[k, 1], npts)
@@ -2534,9 +2554,10 @@ class MemberComplex(MatrixFreeComponent):
                     I_temp += Icg + V_pts[ii] * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
                 I_ballast += rho_ballast[k] * util.unassembleI(I_temp)
             else:
-                outputs["variable_ballast_capacity"] = V_avail[k]
-                outputs["variable_ballast_Vpts"] = np.cumsum(np.r_[0, V_pts])
-                outputs["variable_ballast_spts"] = sinterp
+                variable.append((sinterp, V_pts))
+
+        if variable:
+            self.join_variable_ballast(variable, outputs)
 
         # Save permanent ballast mass and variable height
         outputs["ballast_mass"] = m_ballast.sum()
@@ -2683,6 +2704,54 @@ class MemberComplex(MatrixFreeComponent):
         outputs["section_L_bay"][: n_nodes - 1] = self.L_bay
 
 
+CA_END = 0.6  # added mass of an end face relative to the water in a half sphere on it, as in RAFT
+_GAUSS = 0.5 + 0.5 * np.sqrt(0.6) * np.array([-1.0, 0.0, 1.0]), np.array([5.0, 8.0, 5.0]) / 18.0
+
+
+def member_added_mass(xyz0, dxyz, s, dz, side, ends, spin=None):
+    """Added mass of the submerged part of a member with strip theory, for motions of the origin.
+
+    Parameters
+    ----------
+    xyz0, dxyz : arrays[3]
+        first joint, and vector to the second one
+    s, dz : arrays
+        fractions of the length at the ends of the segments, and lengths of the segments
+    side : function
+        added masses per length for flow along the local y and z directions, at arrays of fractions of the length
+    ends : list
+        fraction of the length and added mass along the member, for its end faces and changes of diameter
+    spin : function, optional
+        added moment of inertia per length about the axis of the member
+    """
+    axes = util.member_axes(dxyz)
+    points, weights = _GAUSS
+    A = np.zeros((6, 6))
+    for k in range(len(dz)):
+        at = s[k] + points * (s[k + 1] - s[k])
+        w = weights * dz[k]
+        across = side(at)
+        for i, si in enumerate(at):
+            sides = across[0][i] * np.outer(axes[1], axes[1]) + across[1][i] * np.outer(axes[2], axes[2])
+            A += w[i] * util.matrix_at_origin(sides, xyz0 + si * dxyz)
+        if spin is not None:
+            A[3:, 3:] += np.sum(w * spin(at)) * np.outer(axes[0], axes[0])
+    for si, mass in ends:
+        A += util.matrix_at_origin(mass * np.outer(axes[0], axes[0]), xyz0 + si * dxyz)
+    return A
+
+
+def end_masses(rho, s, D, s_ghost1, s_ghost2, waterline):
+    """Added mass along the member at its end faces and where its diameter changes.  Ends inside of other members have none."""
+    half_sphere = CA_END * rho * np.pi / 12.0
+    ends = [(0.5 * (s[k] + s[k + 1]), half_sphere * np.abs(D[k + 1] ** 3 - D[k] ** 3)) for k in range(len(s) - 1)]
+    if np.real(s_ghost1) <= 0.0:
+        ends.append((s[0], half_sphere * D[0] ** 3))
+    if np.real(s_ghost2) >= 1.0 and not waterline:
+        ends.append((s[-1], half_sphere * D[-1] ** 3))
+    return ends
+
+
 def declare_hydro_partials(comp, lengths):
     """Partials of the outputs that MemberHydro and RectangularMemberHydro share, for the names of the inputs with side lengths."""
     n = comp.options["n_full"]
@@ -2692,8 +2761,9 @@ def declare_hydro_partials(comp, lengths):
 
     submerged = ["displacement", "buoyancy_force", "center_of_buoyancy", "Awater", "Iwaterx", "Iwatery", "added_mass"]
     comp.declare_partials(submerged, ["s_full", "z_full", "s_ghost1", "s_ghost2"] + lengths)
+    comp.declare_partials("added_mass", comp.coefficients)
     comp.declare_partials(["buoyancy_force", "added_mass"], "rho_water")
-    comp.declare_partials(["center_of_buoyancy", "waterline_centroid"], ["joint1", "joint2"])
+    comp.declare_partials(["center_of_buoyancy", "waterline_centroid", "added_mass"], ["joint1", "joint2"])
     comp.declare_partials("waterline_centroid", "s_full")
     # Only the height of the nodes matters, and only close to the water surface
     for of in submerged + ["waterline_centroid"]:
@@ -2710,7 +2780,7 @@ def hydro_partials(comp, inputs, partials, lengths):
     z = inputs["nodes_xyz"][:, 2]
     wet = z.min() < 0.0
     crossing = np.where((z[:-1] < 0.0) != (z[1:] < 0.0))[0]
-    for wrt in ["s_full", "z_full", "s_ghost1", "s_ghost2", "rho_water", "joint1", "joint2", "nodes_xyz"] + lengths:
+    for wrt in ["s_full", "z_full", "s_ghost1", "s_ghost2", "rho_water", "joint1", "joint2", "nodes_xyz"] + lengths + comp.coefficients:
         of = [k for k in comp._var_rel_names["output"] if (k, wrt) in partials and k not in ("z_dim", "d_eff")]
         size = inputs[wrt].size
         J = {k: np.zeros((comp._var_rel2meta[k]["size"], size)) for k in of}
@@ -2743,6 +2813,8 @@ class MemberHydro(ExplicitComponent):
         z-coordinates of section nodes
     outer_diameter_full : numpy array[n_full], [m]
         outer diameter at each section node bottom to top (length = nsection + 1)
+    ca_usr_grid_full : numpy array[n_full]
+        added mass coefficient of the sides, relative to the displaced water.  Negative for the default of 1
 
 
     Returns
@@ -2759,12 +2831,14 @@ class MemberHydro(ExplicitComponent):
         Area of waterplace cross section
     Iwater : float, [m**4]
         Second moment of area of waterplane cross section
-    added_mass : numpy array[6], [kg]
-        hydrodynamic added mass matrix diagonal
+    added_mass : numpy array[6, 6], [kg]
+        hydrodynamic added mass matrix for motions of the origin at the water surface
     waterline_centroid : numpy array[2], [m]
         x-y center of waterplane crossing for this member
 
     """
+
+    coefficients = ["ca_usr_grid_full"]
 
     def initialize(self):
         self.options.declare("n_full")
@@ -2782,6 +2856,7 @@ class MemberHydro(ExplicitComponent):
         self.add_input("s_full", np.zeros(n_full), units="m")
         self.add_input("z_full", np.zeros(n_full), units="m")
         self.add_input("outer_diameter_full", np.zeros(n_full), units="m")
+        self.add_input("ca_usr_grid_full", -np.ones(n_full))
         self.add_input("s_ghost1", 0.0)
         self.add_input("s_ghost2", 1.0)
 
@@ -2792,7 +2867,7 @@ class MemberHydro(ExplicitComponent):
         self.add_output("Awater", 0.0, units="m**2")
         self.add_output("Iwaterx", 0.0, units="m**4")
         self.add_output("Iwatery", 0.0, units="m**4")
-        self.add_output("added_mass", np.zeros(6), units="kg")
+        self.add_output("added_mass", np.zeros((6, 6)), units="kg")
         self.add_output("waterline_centroid", np.zeros(2), units="m")
         self.add_output("z_dim", np.zeros(n_full), units="m")
         self.add_output("d_eff", np.zeros(n_full), units="m")
@@ -2873,28 +2948,16 @@ class MemberHydro(ExplicitComponent):
         outputs["Iwatery"] = 0.25 * np.pi * r_waterline**4.0
         outputs["Awater"] = np.pi * r_waterline**2.0
 
-        # Calculate diagonal entries of added mass matrix
-        temp = np.linspace(z_under[0], z_under[-1], 200)
-        r_under = np.interp(temp, z_under, r_under)
-        z_under = temp
-        m_a = np.zeros(6)
-        m_a[:2] = rho_water * V_under_tot  # A11 surge, A22 sway
+        # Added mass
+        Ca = inputs["ca_usr_grid_full"]
+        Ca = Ca if np.all(np.real(Ca) >= 0.0) else np.ones(len(s_full))
 
-        # Lxy = np.sqrt((xyz[:, 0].max() - xyz[:, 0].min()) ** 2 + (xyz[:, 1].max() - xyz[:, 1].min()) ** 2)
-        D = 2 * util.largest(r_under)
-        # Lxy = np.maximum(Lxy, D)
-        m_a[2] = (1.0 / 6.0) * rho_water * D**3.0  # A33 heave * Lxy *
-        try:
-            # Numpy v1/2 clash
-            m_a[3:5] = (
-                np.pi * rho_water * np.trapezoid((z_under - z_cb) ** 2.0 * r_under**2.0, z_under)
-            )  # A44 roll, A55 pitch
-        except AttributeError:
-            m_a[3:5] = (
-                np.pi * rho_water * np.trapz((z_under - z_cb) ** 2.0 * r_under**2.0, z_under)
-            )  # A44 roll, A55 pitch
-        m_a[5] = 0.0  # A66 yaw
-        outputs["added_mass"] = m_a
+        def side(s):
+            ma = rho_water * np.interp(s, s_full, Ca) * np.pi * np.interp(s, s_full, R_od) ** 2
+            return ma, ma
+
+        ends = end_masses(rho_water, s_under, 2.0 * r_under, s_ghost1, s_ghost2, waterline)
+        outputs["added_mass"] = member_added_mass(xyz0, dxyz, s_under, dz, side, ends)
 
     def setup_partials(self):
         declare_hydro_partials(self, ["outer_diameter_full"])
@@ -2935,6 +2998,9 @@ class RectangularMemberHydro(ExplicitComponent):
         side length a at each section node bottom to top (length = nsection + 1)
     side_length_b_full : numpy array[n_full], [m]
         side length b at each section node bottom to top (length = nsection + 1)
+    ca_usr_grid_full, cay_usr_grid_full : numpy array[n_full]
+        added mass coefficients for flow along sides a and b, relative to the displaced water.  Negative for values from the
+        aspect ratio
 
 
     Returns
@@ -2951,12 +3017,14 @@ class RectangularMemberHydro(ExplicitComponent):
         Area of waterplace cross section
     Iwaterx, Iwatery : float, [m**4]
         Second moment of area of waterplane cross section
-    added_mass : numpy array[6], [kg]
-        hydrodynamic added mass matrix diagonal
+    added_mass : numpy array[6, 6], [kg]
+        hydrodynamic added mass matrix for motions of the origin at the water surface
     waterline_centroid : numpy array[2], [m]
         x-y center of waterplane crossing for this member
 
     """
+
+    coefficients = ["ca_usr_grid_full", "cay_usr_grid_full"]
 
     def initialize(self):
         self.options.declare("n_full")
@@ -2975,6 +3043,8 @@ class RectangularMemberHydro(ExplicitComponent):
         self.add_input("z_full", np.zeros(n_full), units="m")
         self.add_input("side_length_a_full", np.zeros(n_full), units="m")
         self.add_input("side_length_b_full", np.zeros(n_full), units="m")
+        self.add_input("ca_usr_grid_full", -np.ones(n_full))
+        self.add_input("cay_usr_grid_full", -np.ones(n_full))
         self.add_input("s_ghost1", 0.0)
         self.add_input("s_ghost2", 1.0)
 
@@ -2985,7 +3055,7 @@ class RectangularMemberHydro(ExplicitComponent):
         self.add_output("Awater", 0.0, units="m**2")
         self.add_output("Iwaterx", 0.0, units="m**4")
         self.add_output("Iwatery", 0.0, units="m**4")
-        self.add_output("added_mass", np.zeros(6), units="kg")
+        self.add_output("added_mass", np.zeros((6, 6)), units="kg")
         self.add_output("waterline_centroid", np.zeros(2), units="m")
         self.add_output("z_dim", np.zeros(n_full), units="m")
 
@@ -2997,8 +3067,6 @@ class RectangularMemberHydro(ExplicitComponent):
         z_full = inputs["z_full"]
         a = inputs["side_length_a_full"]
         b = inputs["side_length_b_full"]
-        ARx = a/b
-        ARy = b/a
         rho_water = inputs["rho_water"]
 
         # Get coordinates at full nodes
@@ -3040,8 +3108,6 @@ class RectangularMemberHydro(ExplicitComponent):
         z_under = np.interp(s_under, s_full, z_full)
         a_under = np.interp(s_under, s_full, a)
         b_under = np.interp(s_under, s_full, b)
-        ARx_under = np.interp(s_under, s_full, ARx)
-        ARy_under = np.interp(s_under, s_full, ARy)
 
         if waterline:
             a_waterline = a_under[-1]
@@ -3070,46 +3136,25 @@ class RectangularMemberHydro(ExplicitComponent):
         outputs["Iwatery"] =b_waterline*a_waterline**3/12
         outputs["Awater"] = a_waterline * b_waterline
 
-        # Calculate diagonal entries of added mass matrix
-        temp = np.linspace(z_under[0], z_under[-1], 200)
-        a_under = np.interp(temp, z_under, a_under)
-        b_under = np.interp(temp, z_under, b_under)
-        ARx_under = np.interp(temp, z_under, ARx_under)
-        ARy_under = np.interp(temp, z_under, ARy_under)
-        z_under = temp
-        dz_under = np.diff(z_under)
-        m_a = np.zeros(6)
+        # Added mass.  Side b is along the local y-axis, and flow along it meets side a
+        def coefficient(name, s, AR, width, area):
+            Ca = inputs[name]
+            if np.all(np.real(Ca) >= 0.0):
+                return np.interp(s, s_full, Ca) * area
+            return rectangular_Ca(AR)[0] * 0.25 * np.pi * width**2
 
-        cax, dcax_dARx = rectangular_Ca(ARx_under)
-        cay, dcay_dARx = rectangular_Ca(ARy_under)
+        def side(s):
+            a_s, b_s = np.interp(s, s_full, a), np.interp(s, s_full, b)
+            along_a = coefficient("ca_usr_grid_full", s, a_s / b_s, b_s, a_s * b_s)
+            along_b = coefficient("cay_usr_grid_full", s, b_s / a_s, a_s, a_s * b_s)
+            return rho_water * along_b, rho_water * along_a
 
-        ma_x = (0.5*(cax[:-1]+cax[1:]))*0.25*np.pi*(0.5*(b_under[:-1]+b_under[1:]))**2*dz_under
-        ma_y = (0.5*(cay[:-1]+cay[1:]))*0.25*np.pi*(0.5*(b_under[:-1]+b_under[1:]))**2*dz_under
+        def spin(s):  # of an ellipse with these axes
+            return rho_water * np.pi / 128.0 * (np.interp(s, s_full, a) ** 2 - np.interp(s, s_full, b) ** 2) ** 2
 
-        m_a[0] = np.sum(ma_x)
-        m_a[1] = np.sum(ma_y)
-
-        # Lxy = np.maximum(Lxy, D)
-        m_a[2] = 0  # Axial added mass? A33 heave * Lxy *
-        # TODO: Axial added mass needs better calculation
-        try:
-            # Numpy v1/2 clash
-            m_a[3:5] = (
-                rho_water * np.trapezoid((z_under - z_cb) ** 2.0 * a_under * b_under, z_under)
-            )  # A44 roll, A55 pitch
-            # Borrow idea from Reference: https://www.orcina.com/webhelp/OrcaFlex/Content/html/6Dbuoys,Hydrodynamicpropertiesofarectangularbox.htm
-            # Make an equivalent elliptical cylinder
-            # yaw added mass per unit length
-            m_a[5] = np.trapezoid(1.0/8.0*rho_water*np.pi*(a_under**2-b_under**2)**2,z_under) # A66 yaw
-        except AttributeError:
-            m_a[3:5] = (
-                rho_water * np.trapz((z_under - z_cb) ** 2.0 * a_under * b_under, z_under)
-            )  # A44 roll, A55 pitch
-            # Borrow idea from Reference: https://www.orcina.com/webhelp/OrcaFlex/Content/html/6Dbuoys,Hydrodynamicpropertiesofarectangularbox.htm
-            # Make an equivalent elliptical cylinder
-            # yaw added mass per unit length
-            m_a[5] = np.trapz(1.0/8.0*rho_water*np.pi*(a_under**2-b_under**2)**2,z_under) # A66 yaw
-        outputs["added_mass"] = m_a
+        D = 2.0 * np.sqrt(a_under * b_under / np.pi)  # circle with the same area
+        ends = end_masses(rho_water, s_under, D, s_ghost1, s_ghost2, waterline)
+        outputs["added_mass"] = member_added_mass(xyz0, dxyz, s_under, dz, side, ends, spin)
 
     def setup_partials(self):
         declare_hydro_partials(self, ["side_length_a_full", "side_length_b_full"])
@@ -3200,9 +3245,8 @@ class Global2MemberLoads(ExplicitComponent):
             Px_g, Py_g, Pz_g = inputs["Px_global"], inputs["Py_global"], inputs["Pz_global"]
             qdyn_g = inputs["qdyn_global"]
 
-        # Get rotation matrix that puts x along member axis
-        unit_x = np.array([1.0, 0.0, 0.0])
-        R = util.rotate_align_vectors(dxyz, unit_x)
+        # Directions of the member, the same as in the frame that takes these loads
+        R = util.member_axes(dxyz)
         P_local = R @ np.c_[Px_g, Py_g, Pz_g].T
 
         # Store local loads
@@ -3243,10 +3287,9 @@ class Global2MemberLoads(ExplicitComponent):
         memmax = self.options["memmax"]
         P = np.c_[inputs["Px_global"], inputs["Py_global"], inputs["Pz_global"]]
         dxyz = inputs["joint2"] - inputs["joint1"]
-        unit_x = np.array([1.0, 0.0, 0.0])
-        R = util.rotate_align_vectors(dxyz, unit_x)
+        R = util.member_axes(dxyz)
         with np.complex_step():
-            dR = [util.rotate_align_vectors(dxyz + 1j * STEP * e, unit_x).imag / STEP for e in np.eye(3)]
+            dR = [util.member_axes(dxyz + 1j * STEP * e).imag / STEP for e in np.eye(3)]
 
         # W puts the loads on the nodes of the member.  Its rows after the last node are zero
         if memmax:

@@ -305,6 +305,37 @@ def rotateI(I, th, axis="z"):
     return Iout
 
 
+def member_axes(d):
+    """Rows with the local x, y and z directions of a member along d, as in gradframe.
+
+    x is along the member and y is horizontal; for vertical members y is the global y-direction.
+    """
+    x = d / np.linalg.norm(d)
+    vertical = np.sqrt(np.sum(np.real(x[:2]) ** 2)) < 1e-6
+    y = np.cross(np.array([-np.sign(np.real(x[2])), 0.0, 0.0]) if vertical else np.array([0.0, 0.0, 1.0]), x)
+    y = y / np.linalg.norm(y)
+    return np.stack((x, y, np.cross(x, y)))
+
+
+def moved_with(x):
+    """Matrix H with the motion of a point at x: translation + H @ rotation."""
+    zero = 0.0 * x[0]
+    return np.array([[zero, x[2], -x[1]], [-x[2], zero, x[0]], [x[1], -x[0], zero]])
+
+
+def matrix_at_origin(A, x):
+    """6x6 matrix (mass or stiffness) for motions of the origin, from a 3x3 matrix A for translations of a point at x."""
+    T = np.concatenate((np.eye(3), moved_with(x)), axis=1)
+    return T.T @ A @ T
+
+
+def mass_matrix(mass, cg, inertia):
+    """6x6 mass matrix for motions of the origin, with the inertia [xx yy zz xy xz yz] about the center of mass."""
+    M = matrix_at_origin(mass * np.eye(3), cg)
+    M[3:, 3:] = M[3:, 3:] + assembleI(inertia)
+    return M
+
+
 def rotate_align_vectors(a, b):
     # https://math.stackexchange.com/questions/180418/calculate-rotation-matrix-to-align-vector-a-to-vector-b-in-3d
     mag_a = np.linalg.norm(a)
