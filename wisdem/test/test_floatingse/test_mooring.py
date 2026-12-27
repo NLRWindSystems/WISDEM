@@ -77,6 +77,7 @@ class TestMooring(unittest.TestCase):
         p = self.run_mooring()
         line = 640.0 * p["line_mass_density"][0]
         npt.assert_allclose(p["line_mass"], line)
+        npt.assert_allclose(p["line_cost"], 640.0 * p["line_cost_rate"])
         npt.assert_allclose(p["mooring_mass"], 6 * line + 6 * 100.0)
         npt.assert_allclose(p["mooring_cost"], 6 * 640.0 * 500.0 + 6 * 10.0)
         between = np.linalg.norm(self.nodes[3, :2] - self.nodes[0, :2])

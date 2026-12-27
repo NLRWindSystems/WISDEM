@@ -233,12 +233,12 @@ def get_nacelle_mass(prob):
     #              'MoI_TT_xx', 'MoI_TT_yy', 'MoI_TT_zz', 'MoI_TT_xy', 'MoI_TT_xz', 'MoI_TT_yz']
     nacDF = prob.model.wt.wt_rna.drivese.nac._mass_table
     hub_cm_in = prob["drivese.hub_system_cm"][0]
-    L_drive = prob["drivese.L_drive"][0]
+    s_hub = prob["drivese.s_hub"][0]
     tilt = prob.get_val('drivetrain.uptilt', 'rad')[0]
     shaft0 = prob["drivese.shaft_start"]
     Cup = -1.0 
     cm_array = np.array([Cup * np.cos(tilt), 0.0, np.sin(tilt)])   
-    hub_cm = R = shaft0 + (L_drive + hub_cm_in) * cm_array
+    hub_cm = R = shaft0 + (s_hub + hub_cm_in) * cm_array
     hub_mass = prob['drivese.hub_system_mass']
     hub_I = prob["drivese.hub_system_I"]
     hub_I_TT = util.rotateI(hub_I, -Cup * tilt, axis="y")
@@ -246,7 +246,7 @@ def get_nacelle_mass(prob):
                                  hub_mass * (np.dot(R, R) * np.eye(3) - np.outer(R, R)) )
     blades_cm_in = prob["drivese.blades_cm"][0]
     blades_mass = prob['drivese.blades_mass']
-    blades_cm = R = shaft0 + (L_drive + hub_cm_in + blades_cm_in) * cm_array
+    blades_cm = R = shaft0 + (s_hub + 0.5 * prob["drivese.hub_diameter"][0] + blades_cm_in) * cm_array
     blades_I = prob["drivese.blades_I"]
     blades_I_TT = util.rotateI(blades_I, -Cup * tilt, axis="y")
     blades_I_TT = util.unassembleI( util.assembleI(blades_I_TT) +

@@ -249,7 +249,7 @@ class Spinner(ExplicitComponent):
 
     def setup(self):
         # Inputs
-        self.add_discrete_input("n_blades", val=0)
+        self.add_discrete_input("n_blades", val=3)
         self.add_discrete_input("n_front_brackets", val=0)
         self.add_discrete_input("n_rear_brackets", val=0)
         self.add_input("blade_root_diameter", val=0.0, units="m")
@@ -270,7 +270,7 @@ class Spinner(ExplicitComponent):
         # Outputs
         self.add_output("spinner_diameter", val=0.0, units="m")
         self.add_output("spinner_mass", val=0.0, units="kg")
-        self.add_output("spinner_cost", val=0.0, units="kg")
+        self.add_output("spinner_cost", val=0.0, units="USD")
         self.add_output("spinner_cm", val=0.0, units="m")
         self.add_output("spinner_I", val=np.zeros(6), units="kg*m**2")
 
@@ -424,7 +424,7 @@ class PitchSystem(ExplicitComponent):
 
     def setup(self):
         # Inputs
-        self.add_discrete_input("n_blades", val=0)
+        self.add_discrete_input("n_blades", val=3)
         self.add_input("blade_mass", val=0.0, units="kg")
         self.add_input("rho", val=0.0, units="kg/m**3")
         self.add_input("Xy", val=0.0, units="Pa")
@@ -546,7 +546,7 @@ class Hub_Adder(ExplicitComponent):
         self.add_input("hub_I", val=np.zeros(6), units="kg*m**2")
 
         self.add_input("spinner_mass", val=0.0, units="kg")
-        self.add_input("spinner_cost", val=0.0, units="kg")
+        self.add_input("spinner_cost", val=0.0, units="USD")
         self.add_input("spinner_cm", val=0.0, units="m")
         self.add_input("spinner_I", val=np.zeros(6), units="kg*m**2")
 
@@ -676,6 +676,7 @@ class Hub_System(om.Group):
             "hub_shell",
             HubShell(gamma=opt["hub_gamma"]),
             promotes=[
+                "n_blades",
                 "hub_mass",
                 "hub_diameter",
                 "hub_cost",

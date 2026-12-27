@@ -592,11 +592,11 @@ components:
                 values: [0.0, 0.0]
             z:
                 grid: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
-                values: [0.0, 10.8, 21.61, 32.41, 43.22, 54.02, 64.82, 75.63, 86.43, 97.23, 108.0]
+                values: [0.0, 10.756, 21.523, 32.279, 43.045, 53.801, 64.558, 75.324, 86.08, 96.837, 107.563]
     drivetrain:
         outer_shape:
             uptilt: 4.999629720311564
-            distance_tt_hub: 2.0
+            distance_tt_hub: 2.437
             overhang: 5.0
         gearbox:
             gear_ratio: 97
@@ -617,7 +617,7 @@ components:
         bedplate:
             flange_width: 1.0
             flange_thickness: 0.05
-            web_thickness: 0.05
+            web_thickness: 0.2
             material: steel
         other_components:
             mb1Type: CARB

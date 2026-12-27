@@ -541,6 +541,10 @@ class TowerSEProp(om.Group):
         )
 
         self.add_subsystem(
+            "refine_cd", RefineDrag(modeling_options=mod_opt), promotes=[("cd_in", "tower_cd_in"), "cd_usr"]
+        )
+
+        self.add_subsystem(
             "member",
             mem.MemberStandard(column_options=temp_opt, idx=0, n_mat=n_mat, n_refine=mod_opt["n_refine"], member_shape = "circular"),
             promotes=promlist
@@ -581,6 +585,33 @@ class RefineLumpedMass(ExplicitComponent):
         mod_opt = self.options["modeling_options"]
         cols = np.arange(mod_opt["n_height"])
         self.declare_partials("lumped_mass", "lumped_mass_in", rows=mod_opt["n_refine"] * cols, cols=cols, val=1.0)
+
+
+class RefineDrag(ExplicitComponent):
+    """
+    Interpolate the drag coefficients to the nodes of the refined tower.  Negative values, the default, stand for the
+    coefficients of a cylinder that depend on the Reynolds number.
+    """
+
+    def initialize(self):
+        self.options.declare("modeling_options")
+
+    def setup(self):
+        mod_opt = self.options["modeling_options"]
+        if "n_height" not in mod_opt:
+            mod_opt["n_height"] = mod_opt["n_height_tower"]
+        n, n_full = mod_opt["n_height"], get_nfull(mod_opt["n_height"], nref=mod_opt["n_refine"])
+        self.add_input("cd_in", -np.ones(n))
+        self.add_output("cd_usr", -np.ones(n_full))
+        x = np.arange(n_full) / mod_opt["n_refine"]
+        self.weights = np.stack([np.interp(x, np.arange(n), unit) for unit in np.eye(n)], axis=1)
+
+    def compute(self, inputs, outputs):
+        outputs["cd_usr"] = self.weights @ inputs["cd_in"]
+
+    def setup_partials(self):
+        rows, cols = np.nonzero(self.weights)
+        self.declare_partials("cd_usr", "cd_in", rows=rows, cols=cols, val=self.weights[rows, cols])
 
 
 class DistributeLumpedMass(ExplicitComponent):

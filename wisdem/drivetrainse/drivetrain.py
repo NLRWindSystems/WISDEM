@@ -215,10 +215,36 @@ class DrivetrainSE(om.Group):
         self.add_subsystem("hub", Hub_System(modeling_options=opt["hub"]), promotes=["*"])
         self.add_subsystem("gear", Gearbox(direct_drive=direct, gearbox_torque_density = opt["gearbox_torque_density"]), promotes=["*"])
 
+        def add_generator():
+            self.add_subsystem("rpm", dc.RPM_Input(n_pc=n_pc), promotes=["*"])
+            if dogen:
+                gentype = self.options["modeling_options"]["WISDEM"]["DriveSE"]["generator"]["type"]
+                self.add_subsystem(
+                    "generator",
+                    Generator(design=gentype, n_pc=n_pc),
+                    promotes=[
+                        "generator_mass_user",
+                        "generator_mass",
+                        "generator_cost",
+                        "generator_I",
+                        "machine_rating",
+                        "generator_efficiency",
+                        "rated_torque",
+                        ("rotor_mass", "generator_rotor_mass"),
+                        ("rotor_I", "generator_rotor_I"),
+                        ("stator_mass", "generator_stator_mass"),
+                        ("stator_I", "generator_stator_I"),
+                    ],
+                )
+            else:
+                self.add_subsystem("gensimp", dc.GeneratorSimple(direct_drive=direct, n_pc=n_pc), promotes=["*"])
+
         # Layout and mass for the big items
         if direct:
             self.add_subsystem("layout", lay.DirectLayout(), promotes=["*"])
         else:
+            # The bedplate is below the generator, so the size of the generator comes first
+            add_generator()
             self.add_subsystem("layout", lay.GearedLayout(), promotes=["*"])
 
         # All the smaller items
@@ -228,29 +254,8 @@ class DrivetrainSE(om.Group):
         self.add_subsystem("elec", dc.Electronics(), promotes=["*"])
         self.add_subsystem("yaw", dc.YawSystem(), promotes=["yaw_mass", "yaw_system_mass_user", "yaw_I", "yaw_cm", "rotor_diameter", "D_top"])
 
-        # Generator
-        self.add_subsystem("rpm", dc.RPM_Input(n_pc=n_pc), promotes=["*"])
-        if dogen:
-            gentype = self.options["modeling_options"]["WISDEM"]["DriveSE"]["generator"]["type"]
-            self.add_subsystem(
-                "generator",
-                Generator(design=gentype, n_pc=n_pc),
-                promotes=[
-                    "generator_mass_user",
-                    "generator_mass",
-                    "generator_cost",
-                    "generator_I",
-                    "machine_rating",
-                    "generator_efficiency",
-                    "rated_torque",
-                    ("rotor_mass", "generator_rotor_mass"),
-                    ("rotor_I", "generator_rotor_I"),
-                    ("stator_mass", "generator_stator_mass"),
-                    ("stator_I", "generator_stator_I"),
-                ],
-            )
-        else:
-            self.add_subsystem("gensimp", dc.GeneratorSimple(direct_drive=direct, n_pc=n_pc), promotes=["*"])
+        if direct:
+            add_generator()
 
         # Final tallying
         self.add_subsystem("misc", dc.MiscNacelleComponents(direct_drive=direct), promotes=["*"])
@@ -258,16 +263,20 @@ class DrivetrainSE(om.Group):
         self.add_subsystem("rna", dc.RNA_Adder(), promotes=["*"])
 
         # Structural analysis
+        reactions = [("base_F", "bedplate_base_F"), ("base_M", "bedplate_base_M")]
         self.add_subsystem(
             "lss", ds.Hub_Rotor_LSS_Frame(n_dlcs=n_dlcs, modeling_options=opt, direct_drive=direct), promotes=["*"]
         )
         if direct:
             self.add_subsystem(
-                "nose", ds.Nose_Stator_Bedplate_Frame(modeling_options=opt, n_dlcs=n_dlcs), promotes=["*"]
+                "nose", ds.Nose_Stator_Bedplate_Frame(modeling_options=opt, n_dlcs=n_dlcs), promotes=["*"] + reactions
             )
         else:
             self.add_subsystem("hss", ds.HSS_Frame(modeling_options=opt, n_dlcs=n_dlcs), promotes=["*"])
-            self.add_subsystem("bed", ds.Bedplate_IBeam_Frame(modeling_options=opt, n_dlcs=n_dlcs), promotes=["*"])
+            self.add_subsystem("bed", ds.Bedplate_IBeam_Frame(modeling_options=opt, n_dlcs=n_dlcs), promotes=["*"] + reactions)
+
+        # Loads on the tower, with the mass properties of the RNA that the tower uses
+        self.add_subsystem("toploads", dc.TowerTopLoads(n_dlcs=n_dlcs), promotes=["*"])
 
         # Dynamics
         self.add_subsystem("dyn", dc.DriveDynamics(), promotes=["*"])

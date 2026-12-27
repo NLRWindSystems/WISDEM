@@ -91,19 +91,25 @@ def link_sections(links, elements, columns, dsection, material):
         links.add("section", (elements, SECTION[column]), wrt, 0)
 
 
-def tilt_gravity(tilt):
-    """Gravity in the axes of a shaft that is tilted by an angle in degrees, and its derivative."""
-    angle = np.deg2rad(tilt)
-    c, s = gravity * np.cos(angle), gravity * np.sin(angle)
-    return np.array([-s, 0.0, -c]), np.deg2rad(np.array([-c, 0.0, s]))
+def tilt_gravity(tilt, upwind):
+    """Gravity in the axes of a shaft whose hub end is raised by an angle in degrees, and its derivative."""
+    R, dR = tilt_rotation(tilt, upwind)
+    down = np.array([0.0, 0.0, -gravity])
+    return down @ R, down @ dR
 
 
-def tilt_rotation(tilt):
-    """Matrix that rotates vectors from the axes of the tilted shaft to those of the tower top, and its derivative."""
+def tilt_rotation(tilt, upwind):
+    """Matrix that rotates vectors from the axes of the tilted shaft to those of the tower top, and its derivative.
+
+    The x-axis of the shaft points downwind, as that of the hub loads of CCBlade.  The hub is at the high end of the shaft, so
+    the x-axis goes down for an upwind rotor, and up for a downwind rotor.
+    """
+    sign = -1.0 if upwind else 1.0
     angle = np.deg2rad(tilt)
-    c, s = np.cos(angle), np.sin(angle)
+    c, s = np.cos(angle), sign * np.sin(angle)
     R = np.array([[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]])
-    return R, np.deg2rad(np.array([[-s, 0.0, -c], [0.0, 0.0, 0.0], [c, 0.0, -s]]))
+    dc, ds = -np.sin(angle), sign * np.cos(angle)
+    return R, np.deg2rad(np.array([[dc, 0.0, -ds], [0.0, 0.0, 0.0], [ds, 0.0, dc]]))
 
 
 def safety_factor(modeling_options):
@@ -203,6 +209,10 @@ class Hub_Rotor_LSS_Frame(ExplicitComponent):
         Aero-only moment vector applied to the hub
     blades_mass : float, [kg]
         Mass of all blades
+    blades_cm : float, [m]
+        Center of mass of all blades along the shaft, from the hub center
+    hub_diameter : float, [m]
+        Hub diameter; its center is where the aero loads act
     s_mb1 : float, [m]
         Bearing 1 s-coordinate along drivetrain, measured from bedplate (direct) or tower center (geared)
     s_mb2 : float, [m]
@@ -281,6 +291,7 @@ class Hub_Rotor_LSS_Frame(ExplicitComponent):
         self.add_input("M_aero_hub", val=np.zeros((3, n_dlcs)), units="N*m")
         self.add_input("blades_mass", 0.0, units="kg")
         self.add_input("blades_cm", 0.0, units="m")
+        self.add_input("hub_diameter", 0.0, units="m")
         self.add_input("blades_I", np.zeros(6), units="kg*m**2")
         self.add_input("s_mb1", val=0.0, units="m")
         self.add_input("s_mb2", val=0.0, units="m")
@@ -323,7 +334,7 @@ class Hub_Rotor_LSS_Frame(ExplicitComponent):
         shaft = ["s_lss", "lss_diameter", "lss_wall_thickness"]
         self.masses = ["generator_rotor_mass", "brake_mass"] if direct else ["gearbox_mass", "carrier_mass"]
         self.frame_inputs = shaft + self.masses + [
-            "tilt", "hub_system_mass", "hub_system_cm", "blades_mass", "blades_cm", "F_aero_hub", "M_aero_hub",
+            "tilt", "hub_system_mass", "hub_system_cm", "blades_mass", "blades_cm", "hub_diameter", "F_aero_hub", "M_aero_hub",
             "lss_E", "lss_G", "lss_rho",
         ]  # fmt: skip
         frame_outputs = [
@@ -367,13 +378,16 @@ class Hub_Rotor_LSS_Frame(ExplicitComponent):
         m_blades_hub = m_blades + m_hub + 1e-10
         masses = np.zeros((3, 10))
         masses[:, 0] = np.array([m_blades_hub, m_torq, m_add])
-        masses[0, 1] = Cup * (m_blades * inputs["blades_cm"][0] + m_hub * inputs["hub_system_cm"][0]) / m_blades_hub
+        # The last node is the hub flange, and the blades and the aero loads are relative to the hub center
+        r_hub = 0.5 * inputs["hub_diameter"][0]
+        masses[0, 1] = Cup * (m_blades * (r_hub + inputs["blades_cm"][0]) + m_hub * inputs["hub_system_cm"][0]) / m_blades_hub
 
         cases = []
         for k in range(n_dlcs):
             force = np.zeros((n, 6))
-            force[-1, :3], force[-1, 3:] = inputs["F_aero_hub"][:, k], inputs["M_aero_hub"][:, k]
-            cases.append(dict(gravity=tilt_gravity(inputs["tilt"][0])[0], node_force=force))
+            F = inputs["F_aero_hub"][:, k]
+            force[-1, :3], force[-1, 3:] = F, inputs["M_aero_hub"][:, k] + Cup * r_hub * np.array([0.0, -F[2], F[1]])
+            cases.append(dict(gravity=tilt_gravity(inputs["tilt"][0], upwind)[0], node_force=force))
 
         # Upwind bearing restricts translation, downwind bearing carries moments, and the stator absorbs the torque
         model = frame_model(
@@ -433,12 +447,14 @@ class Hub_Rotor_LSS_Frame(ExplicitComponent):
         link_sections(links, np.arange(n - 1), TUBE, dtube, ("lss_E", "lss_G", "lss_rho"))
 
         m_hub, m_blades = inputs["hub_system_mass"][0], inputs["blades_mass"][0]
-        cm_hub, cm_blades = Cup * inputs["hub_system_cm"][0], Cup * inputs["blades_cm"][0]
+        r_hub = 0.5 * inputs["hub_diameter"][0]
+        cm_hub, cm_blades = Cup * inputs["hub_system_cm"][0], Cup * (r_hub + inputs["blades_cm"][0])
         m = m_blades + m_hub + 1e-10
         cm = (m_blades * cm_blades + m_hub * cm_hub) / m
         for name, mi, cmi in (("hub_system", m_hub, cm_hub), ("blades", m_blades, cm_blades)):
             links.add("point_mass", (0, np.arange(2)), name + "_mass", 0, np.array([1.0, (cmi - cm) / m]))
             links.add("point_mass", (0, 1), name + "_cm", 0, Cup * mi / m)
+        links.add("point_mass", (0, 1), "hub_diameter", 0, 0.5 * Cup * m_blades / m)
         links.add("point_mass", (1, 0), self.masses[0], 0)
         links.add("point_mass", (2, 0), self.masses[1], 0)
         if not self.options["direct_drive"]:  # the mass of the carrier is a part of the gearbox mass
@@ -446,9 +462,12 @@ class Hub_Rotor_LSS_Frame(ExplicitComponent):
 
         for k in range(n_dlcs):
             case = "case{}.".format(k)
-            links.add(case + "gravity", (np.arange(3),), "tilt", 0, tilt_gravity(inputs["tilt"][0])[1])
+            links.add(case + "gravity", (np.arange(3),), "tilt", 0, tilt_gravity(inputs["tilt"][0], upwind)[1])
             links.add(case + "node_force", (-1, np.arange(3)), "F_aero_hub", np.arange(3) * n_dlcs + k)
             links.add(case + "node_force", (-1, np.arange(3, 6)), "M_aero_hub", np.arange(3) * n_dlcs + k)
+            lever, F = Cup * np.array([-1.0, 1.0]), inputs["F_aero_hub"][[2, 1], k]
+            links.add(case + "node_force", (-1, np.array([4, 5])), "F_aero_hub", np.array([2, 1]) * n_dlcs + k, r_hub * lever)
+            links.add(case + "node_force", (-1, np.array([4, 5])), "hub_diameter", 0, 0.5 * lever * F)
         return links
 
     def compute_partials(self, inputs, partials, discrete_inputs):
@@ -562,6 +581,7 @@ class HSS_Frame(ExplicitComponent):
     def setup(self):
         n_dlcs = self.options["n_dlcs"]
 
+        self.add_discrete_input("upwind", True)
         self.add_input("tilt", 0.0, units="deg")
         self.add_input("s_hss", val=np.zeros(3), units="m")
         self.add_input("hss_diameter", val=np.zeros(2), units="m")
@@ -596,12 +616,13 @@ class HSS_Frame(ExplicitComponent):
         self.declare_partials("constr_hss_vonmises", "hss_Xy")
         self.declare_partials("hss_spring_constant", shaft + ["hss_G"])
 
-    def model(self, inputs):
+    def model(self, inputs, upwind):
         """The model of gradframe and the cross sections."""
         s_hss = inputs["s_hss"]
         n = len(s_hss)
         xyz = np.zeros((n, 3))
-        xyz[:, 0] = s_hss
+        Cup = -1.0 if upwind else 1.0
+        xyz[:, 0] = Cup * s_hss
 
         tube = tube_prop(s_hss, np.flip(inputs["hss_diameter"]), np.flip(inputs["hss_wall_thickness"]))
         section = section_array(tube, TUBE, n - 1, *(inputs[k][0] for k in ("hss_E", "hss_G", "hss_rho")))
@@ -609,13 +630,13 @@ class HSS_Frame(ExplicitComponent):
         # Brake and generator
         masses = np.zeros((2, 10))
         masses[:, 0] = np.array([inputs["brake_mass"][0], inputs["generator_mass"][0]])
-        masses[1, 1] = inputs["s_generator"][0] - s_hss[-1]
+        masses[1, 1] = Cup * (inputs["s_generator"][0] - s_hss[0])
 
         cases = []
         for k in range(self.options["n_dlcs"]):
             force = np.zeros((n, 6))
             force[-1, 3] = inputs["M_aero_hub"][0, k] / inputs["gear_ratio"][0]
-            cases.append(dict(gravity=tilt_gravity(inputs["tilt"][0])[0], node_force=force))
+            cases.append(dict(gravity=tilt_gravity(inputs["tilt"][0], upwind)[0], node_force=force))
 
         # Fixed at the generator attachment
         model = frame_model(
@@ -624,10 +645,10 @@ class HSS_Frame(ExplicitComponent):
         )  # fmt: skip
         return model, tube
 
-    def compute(self, inputs, outputs):
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         n_dlcs = self.options["n_dlcs"]
         gamma = safety_factor(self.options["modeling_options"])
-        model, tube = self.model(inputs)
+        model, tube = self.model(inputs, discrete_inputs["upwind"])
         states = [model.static(k) for k in range(n_dlcs)]
 
         outputs["hss_spring_constant"] = torsion_spring(inputs["s_hss"], tube, inputs["hss_G"][0])
@@ -640,37 +661,38 @@ class HSS_Frame(ExplicitComponent):
         outputs["hss_bending_stress"] = np.zeros(axial.shape)
         outputs["constr_hss_vonmises"] = TubevonMisesStressUtilization(axial, 0.0, shear, gamma, inputs["hss_Xy"][0])
 
-    def links(self, model, inputs, dtube):
+    def links(self, model, inputs, upwind, dtube):
         """How the arrays of the model depend on the inputs."""
         n_dlcs = self.options["n_dlcs"]
         n = len(inputs["s_hss"])
+        Cup = -1.0 if upwind else 1.0
         links = Links(model)
-        links.add("xyz", (np.arange(n), 0), "s_hss", np.arange(n))
+        links.add("xyz", (np.arange(n), 0), "s_hss", np.arange(n), Cup)
         link_sections(links, np.arange(n - 1), TUBE, dtube, ("hss_E", "hss_G", "hss_rho"))
         links.add("point_mass", (0, 0), "brake_mass", 0)
         links.add("point_mass", (1, 0), "generator_mass", 0)
-        links.add("point_mass", (1, 1), "s_generator", 0)
-        links.add("point_mass", (1, 1), "s_hss", n - 1, -1.0)
+        links.add("point_mass", (1, 1), "s_generator", 0, Cup)
+        links.add("point_mass", (1, 1), "s_hss", 0, -Cup)
         ratio = inputs["gear_ratio"][0]
         for k in range(n_dlcs):
             case = "case{}.".format(k)
-            links.add(case + "gravity", (np.arange(3),), "tilt", 0, tilt_gravity(inputs["tilt"][0])[1])
+            links.add(case + "gravity", (np.arange(3),), "tilt", 0, tilt_gravity(inputs["tilt"][0], upwind)[1])
             links.add(case + "node_force", (-1, 3), "M_aero_hub", k, 1.0 / ratio)
             links.add(case + "node_force", (-1, 3), "gear_ratio", 0, -inputs["M_aero_hub"][0, k] / ratio**2)
         return links
 
-    def compute_partials(self, inputs, partials):
+    def compute_partials(self, inputs, partials, discrete_inputs):
         n_dlcs = self.options["n_dlcs"]
         gamma = safety_factor(self.options["modeling_options"])
         sigma_y = inputs["hss_Xy"][0]
 
-        model, tube = self.model(inputs)
+        model, tube = self.model(inputs, discrete_inputs["upwind"])
         states = [model.static(k) for k in range(n_dlcs)]
         dtube = tube_derivatives(
             inputs["s_hss"], np.flip(inputs["hss_diameter"]), np.flip(inputs["hss_wall_thickness"]),
             ("s_hss", "hss_diameter", "hss_wall_thickness"), flip=True,
         )  # fmt: skip
-        dframe = FrameDerivatives(self.links(model, inputs, dtube), inputs, n_dlcs)
+        dframe = FrameDerivatives(self.links(model, inputs, discrete_inputs["upwind"], dtube), inputs, n_dlcs)
 
         for k, static in enumerate(states):
             axial, shear, _ = tube_stress(static.end_forces, tube)
@@ -890,13 +912,16 @@ class Nose_Stator_Bedplate_Frame(ExplicitComponent):
     def model(self, inputs, upwind):
         """The model of gradframe, the cross sections, and the nodes of stator and bearings."""
         Cup = -1.0 if upwind else 1.0
-        x_c, z_c = inputs["x_bedplate"], inputs["z_bedplate"]
-        x_nose = Cup * inputs["s_nose"][1:] + x_c[-1]  # First point duplicated with bedplate
-        n = len(x_c) + len(x_nose)
+        x_c, z_c, s_nose = inputs["x_bedplate"], inputs["z_bedplate"], inputs["s_nose"]
+        tilt = np.deg2rad(inputs["tilt"][0])
+        R = tilt_rotation(inputs["tilt"][0], upwind)[0]
+
+        # All in the axes of the tower top, with the nose along the tilted shaft
+        n = len(x_c) + len(s_nose) - 1  # First point duplicated with bedplate
         xyz = np.zeros((n, 3))
-        xyz[:, 0] = np.r_[x_c, x_nose]
-        xyz[:, 2] = np.r_[z_c, z_c[-1] * np.ones(len(x_nose))]
-        istator, i1, i2 = (find_nearest(xyz[:, 0], Cup * inputs[k][0] + x_c[-1]) for k in ("s_stator", "s_mb1", "s_mb2"))
+        xyz[:, 0] = np.r_[x_c, x_c[-1] + Cup * np.cos(tilt) * s_nose[1:]]
+        xyz[:, 2] = np.r_[z_c, z_c[-1] + np.sin(tilt) * s_nose[1:]]
+        istator, i1, i2 = (len(x_c) - 1 + find_nearest(s_nose, inputs[k][0]) for k in ("s_stator", "s_mb1", "s_mb2"))
 
         bed = tube_prop(x_c, inputs["D_bedplate"], inputs["t_bedplate"])
         nose = tube_prop(inputs["s_nose"], np.flip(inputs["nose_diameter"]), np.flip(inputs["nose_wall_thickness"]))
@@ -911,9 +936,9 @@ class Nose_Stator_Bedplate_Frame(ExplicitComponent):
         for k in range(self.options["n_dlcs"]):
             force = np.zeros((n, 6))
             for node, name in ((istator, "torq"), (i2, "mb2"), (i1, "mb1")):
-                force[node, :3] += inputs["F_" + name][:, k]
-                force[node, 3:] += inputs["M_" + name][:, k]
-            cases.append(dict(gravity=tilt_gravity(inputs["tilt"][0])[0], node_force=force))
+                force[node, :3] += R @ inputs["F_" + name][:, k]
+                force[node, 3:] += R @ inputs["M_" + name][:, k]
+            cases.append(dict(gravity=np.array([0.0, 0.0, -gravity]), node_force=force))
 
         # Rigid base
         model = frame_model(
@@ -1000,10 +1025,9 @@ class Nose_Stator_Bedplate_Frame(ExplicitComponent):
         outputs["constr_stator_deflection"] = gamma * deflection["s"].max() / inputs["stator_deflection_allowable"][0]
         outputs["constr_stator_angle"] = gamma * np.abs(angle["s"]).max() / inputs["stator_angle_allowable"][0]
 
-        # Total forces and moments, rotated from tilt axes to yaw/tower axes
-        R = tilt_rotation(inputs["tilt"][0])[0]
-        outputs["base_F"] = np.stack([-R @ s.reactions[0, :3] for s in states], axis=1)
-        outputs["base_M"] = np.stack([-R @ s.reactions[0, 3:] for s in states], axis=1)
+        # Total forces and moments
+        outputs["base_F"] = np.stack([-s.reactions[0, :3] for s in states], axis=1)
+        outputs["base_M"] = np.stack([-s.reactions[0, 3:] for s in states], axis=1)
 
         # Stresses, one per element
         axial, shear, M = (np.stack(v, axis=1) for v in zip(*(tube_stress(s.end_forces, tube) for s in states)))
@@ -1025,16 +1049,20 @@ class Nose_Stator_Bedplate_Frame(ExplicitComponent):
         for i, name in ((0, "x_bedplate"), (2, "z_bedplate")):
             links.add("xyz", (bed, i), name, bed)
             links.add("xyz", (nose, i), name, n_bed - 1)
-        links.add("xyz", (nose, 0), "s_nose", np.arange(1, n - n_bed + 1), Cup)
+        tilt, s_nose = np.deg2rad(inputs["tilt"][0]), inputs["s_nose"][1:]
+        R, dR = tilt_rotation(inputs["tilt"][0], upwind)
+        for i, rate, by_tilt in ((0, Cup * np.cos(tilt), -Cup * np.sin(tilt)), (2, np.sin(tilt), np.cos(tilt))):
+            links.add("xyz", (nose, i), "s_nose", np.arange(1, n - n_bed + 1), rate)
+            links.add("xyz", (nose, i), "tilt", 0, np.deg2rad(by_tilt) * s_nose)
         link_sections(links, np.arange(n - 1), TUBE, dtube, ("bedplate_E", "bedplate_G", "bedplate_rho"))
         for i, name in enumerate(("other_mass", "generator_stator_mass", "mb1_mass", "mb2_mass")):
             links.add("point_mass", (i, 0), name, 0)
         for k in range(n_dlcs):
             case = "case{}.".format(k)
-            links.add(case + "gravity", (np.arange(3),), "tilt", 0, tilt_gravity(inputs["tilt"][0])[1])
             for node, name in ((istator, "torq"), (i2, "mb2"), (i1, "mb1")):
-                links.add(case + "node_force", (node, np.arange(3)), "F_" + name, np.arange(3) * n_dlcs + k)
-                links.add(case + "node_force", (node, np.arange(3, 6)), "M_" + name, np.arange(3) * n_dlcs + k)
+                for load, rows in (("F_" + name, np.arange(3)), ("M_" + name, np.arange(3, 6))):
+                    links.add(case + "node_force", (node, rows[:, np.newaxis]), load, np.arange(3) * n_dlcs + k, R)
+                    links.add(case + "node_force", (node, rows), "tilt", 0, dR @ inputs[load][:, k])
         return links
 
     def compute_partials(self, inputs, partials, discrete_inputs):
@@ -1064,7 +1092,6 @@ class Nose_Stator_Bedplate_Frame(ExplicitComponent):
 
         factor = nodal2sectional(self.curved_beam(inputs))[0]
         dfactor = {k: nodal2sectional(v)[0] for k, v in self.curved_beam_derivatives(inputs).items()}
-        R, dR = tilt_rotation(inputs["tilt"][0])
         deflection = np.array([np.sqrt(np.sum(s.disp[istator, :3] ** 2)) for s in states])
         angle = np.array([np.sum(s.disp[istator, 3:]) for s in states])
 
@@ -1090,11 +1117,7 @@ class Nose_Stator_Bedplate_Frame(ExplicitComponent):
                 partials["bedplate_nose_axial_stress", wrt][k::n_dlcs] = daxial
                 partials["bedplate_nose_shear_stress", wrt][k::n_dlcs] = dshear
 
-                dF, dM = -R @ dr[0, :3], -R @ dr[0, 3:]
-                if wrt == "tilt":
-                    dF[:, 0] -= dR @ static.reactions[0, :3]
-                    dM[:, 0] -= dR @ static.reactions[0, 3:]
-                partials["base_F", wrt][k::n_dlcs], partials["base_M", wrt][k::n_dlcs] = dF, dM
+                partials["base_F", wrt][k::n_dlcs], partials["base_M", wrt][k::n_dlcs] = -dr[0, :3], -dr[0, 3:]
 
                 for name, i in (("mb1", i1), ("mb2", i2)):
                     limit = inputs[name + "_max_defl_ang"][0]
@@ -1186,9 +1209,9 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
     bedplate_angle : float, [rad]
         Maximum rotation angle at bedplate I-beam tip
     base_F : numpy array[3, n_dlcs], [N]
-        Total reaction force at bedplate base in tower top coordinate system
+        Total force at the center of the tower top in tower top coordinate system
     base_M : numpy array[3, n_dlcs], [N*m]
-        Total reaction moment at bedplate base in tower top coordinate system
+        Total moment at the center of the tower top in tower top coordinate system
     bedplate_axial_stress : numpy array[22, n_dlcs], [Pa]
         Axial stress in Curved_beam structure
     bedplate_shear_stress : numpy array[22, n_dlcs], [Pa]
@@ -1217,6 +1240,7 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
         self.add_input("tilt", 0.0, units="deg")
         self.add_input("D_top", 0.0, units="m")
         self.add_input("s_drive", val=np.zeros(12), units="m")
+        self.add_input("shaft_start", val=np.zeros(3), units="m")
         self.add_input("bedplate_flange_width", val=0.0, units="m")
         self.add_input("bedplate_flange_thickness", val=0.0, units="m")
         self.add_input("bedplate_web_height", val=0.0, units="m")
@@ -1230,7 +1254,6 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
         self.add_input("mb2_I", np.zeros(3), units="kg*m**2")
         self.add_input("mb2_max_defl_ang", 0.0, units="rad")
         self.add_input("s_gearbox", val=0.0, units="m")
-        self.add_input("s_generator", val=0.0, units="m")
         self.add_input("F_mb1", val=np.zeros((3, n_dlcs)), units="N")
         self.add_input("F_mb2", val=np.zeros((3, n_dlcs)), units="N")
         self.add_input("F_torq", val=np.zeros((3, n_dlcs)), units="N")
@@ -1267,7 +1290,7 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
 
     def setup_partials(self):
         self.frame_inputs = list(self.sizes) + [
-            "tilt", "D_top", "s_drive", "mb1_mass", "mb2_mass", "other_mass", "F_mb1", "F_mb2", "F_torq", "F_generator",
+            "tilt", "D_top", "s_drive", "shaft_start", "mb1_mass", "mb2_mass", "other_mass", "F_mb1", "F_mb2", "F_torq", "F_generator",
             "M_mb1", "M_mb2", "M_torq", "M_generator", "bedplate_E", "bedplate_G", "bedplate_rho",
         ]  # fmt: skip
         frame_outputs = [
@@ -1288,13 +1311,28 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
     @staticmethod
     def loads(inputs):
         """Nodes of the loads, and the names of their forces and moments."""
-        at = {"mb2": "s_mb2", "mb1": "s_mb1", "torq": "s_gearbox", "generator": "s_generator"}
-        return [(find_nearest(inputs["s_drive"], inputs[s][0]), name) for name, s in at.items()]
+        at = {"mb2": "s_mb2", "mb1": "s_mb1", "torq": "s_gearbox"}
+        # Those of the generator are at the end of the high speed shaft, where its frame is fixed
+        return [(find_nearest(inputs["s_drive"], inputs[s][0]), name) for name, s in at.items()] + [(2, "generator")]
+
+    @staticmethod
+    def shaft_height(inputs, i):
+        """Height of the shaft at node i above the beams, whose nodes are at the height of the tower top."""
+        return inputs["shaft_start"][2] + inputs["s_drive"][i] * np.sin(np.deg2rad(inputs["tilt"][0]))
+
+    @staticmethod
+    def positions(inputs, upwind):
+        """Nodes on the tower axis line and on the two beams."""
+        s_drive = inputs["s_drive"]
+        n = len(s_drive)
+        xyz = np.zeros((3 * n, 3))
+        xyz[:, 0] = np.tile((-1.0 if upwind else 1.0) * s_drive * np.cos(np.deg2rad(inputs["tilt"][0])), 3)
+        xyz[:, 1] = 0.25 * inputs["D_top"][0] * np.repeat([0.0, 1.0, -1.0], n)
+        return xyz
 
     def model(self, inputs, upwind):
         """The model of gradframe, the cross section of the beams, and the supported nodes."""
-        Cup = -1.0 if upwind else 1.0
-        R = tilt_rotation(inputs["tilt"][0])[0]
+        R = tilt_rotation(inputs["tilt"][0], upwind)[0]
         s_drive = inputs["s_drive"]
         n = len(s_drive)
         node = np.arange(n)
@@ -1302,9 +1340,7 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
         # 2 parallel I-beams, with inner line of points to receive loads & distribute
         # No connections on ghost nodes, just connections to I-beams at same xval
         # Elements connect the lines, then connect the I-beams to the center nodes
-        xyz = np.zeros((3 * n, 3))
-        xyz[:, 0] = np.tile(Cup * s_drive * np.cos(np.deg2rad(inputs["tilt"][0])), 3)
-        xyz[:, 1] = 0.25 * inputs["D_top"][0] * np.repeat([0.0, 1.0, -1.0], n)
+        xyz = self.positions(inputs, upwind)
         beams = np.r_[np.c_[node[:-1], node[1:]] + n, np.c_[node[:-1], node[1:]] + 2 * n]
         plates = np.r_[np.c_[node + n, node], np.c_[node + 2 * n, node]]
 
@@ -1319,13 +1355,17 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
         itower, i1, i2 = (find_nearest(s_drive, s) for s in (0.0, inputs["s_mb1"][0], inputs["s_mb2"][0]))
         masses = np.zeros((3, 10))
         masses[:, 0] = np.array([inputs[k][0] for k in ("other_mass", "mb1_mass", "mb2_mass")])
+        masses[0, 1] = -xyz[itower, 0]  # at the tower axis, which can be between two nodes
 
         cases = []
         for k in range(self.options["n_dlcs"]):
             force = np.zeros((3 * n, 6))
             for i, name in self.loads(inputs):
-                force[i, :3] += R @ inputs["F_" + name][:, k]
-                force[i, 3:] += R @ inputs["M_" + name][:, k]
+                F = R @ inputs["F_" + name][:, k]
+                force[i, :3] += F
+                force[i, 3:] += R @ inputs["M_" + name][:, k] + self.shaft_height(inputs, i) * np.array([-F[1], F[0], 0.0])
+            # The high speed shaft gets its torque from the gearbox, which feels the opposite
+            force[self.loads(inputs)[2][0], 3:] -= R[:, 0] * inputs["M_generator"][0, k]
             cases.append(dict(gravity=np.array([0.0, 0.0, -gravity]), node_force=force))
 
         base = [itower + n, itower + 2 * n]
@@ -1377,9 +1417,12 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
         outputs["constr_stator_deflection"] = gamma * deflection / inputs["stator_deflection_allowable"][0]
         outputs["constr_stator_angle"] = gamma * angle / inputs["stator_angle_allowable"][0]
 
-        # Total forces and moments at base
+        # Total forces and moments at the center of the tower top, with the moment of the forces in the two beams
         outputs["base_F"] = -np.stack([np.sum(s.reactions[base, :3], axis=0) for s in states], axis=1)
-        outputs["base_M"] = -np.stack([np.sum(s.reactions[base, 3:], axis=0) for s in states], axis=1)
+        arm = self.positions(inputs, discrete_inputs["upwind"])[base]
+        outputs["base_M"] = -np.stack(
+            [np.sum(s.reactions[base, 3:] + np.cross(arm, s.reactions[base, :3]), axis=0) for s in states], axis=1
+        )
 
         # Stresses, one per element of the beams
         axial, shear = (np.stack(v, axis=1) for v in zip(*(self.stress(s.end_forces[: 2 * n - 2], beam) for s in states)))
@@ -1394,7 +1437,7 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
         s_drive = inputs["s_drive"]
         n = len(s_drive)
         tilt = np.deg2rad(inputs["tilt"][0])
-        R, dR = tilt_rotation(inputs["tilt"][0])
+        R, dR = tilt_rotation(inputs["tilt"][0], upwind)
         nodes, three = np.arange(3 * n), np.arange(3)[:, np.newaxis]
         links = Links(model)
         links.add("xyz", (nodes, 0), "s_drive", np.tile(np.arange(n), 3), Cup * np.cos(tilt))
@@ -1404,12 +1447,25 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
         link_sections(links, np.arange(2 * n - 2), IBEAM, dbeam, ("bedplate_E", "bedplate_G", "bedplate_rho"))
         for i, name in enumerate(("other_mass", "mb1_mass", "mb2_mass")):
             links.add("point_mass", (i, 0), name, 0)
+        itower = find_nearest(s_drive, 0.0)
+        links.add("point_mass", (0, 1), "s_drive", itower, -Cup * np.cos(tilt))
+        links.add("point_mass", (0, 1), "tilt", 0, Cup * s_drive[itower] * np.deg2rad(np.sin(tilt)))
+        igear = self.loads(inputs)[2][0]
         for k in range(n_dlcs):
             force = "case{}.node_force".format(k)
+            links.add(force, (igear, three[:, 0] + 3), "M_generator", k, -R[:, 0])
+            links.add(force, (igear, three[:, 0] + 3), "tilt", 0, -dR[:, 0] * inputs["M_generator"][0, k])
             for i, name in self.loads(inputs):
                 for load, first in (("F_" + name, 0), ("M_" + name, 3)):
                     links.add(force, (i, first + three), load, np.arange(3) * n_dlcs + k, R)
                     links.add(force, (i, first + three[:, 0]), "tilt", 0, dR @ inputs[load][:, k])
+                h, F = self.shaft_height(inputs, i), inputs["F_" + name][:, k]
+                about, dh = np.array([3, 4]), np.deg2rad(s_drive[i] * np.cos(tilt))
+                turned, dturned = (np.array([-m[1], m[0]]) for m in (R, dR))
+                links.add(force, (i, about[:, np.newaxis]), "F_" + name, np.arange(3) * n_dlcs + k, h * turned)
+                links.add(force, (i, about), "tilt", 0, (h * dturned + dh * turned) @ F)
+                links.add(force, (i, about), "shaft_start", 2, turned @ F)
+                links.add(force, (i, about), "s_drive", i, np.sin(tilt) * turned @ F)
         return links
 
     def compute_partials(self, inputs, partials, discrete_inputs):
@@ -1425,6 +1481,15 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
         d = section_derivatives(IBeam, *(inputs[k][0] for k in self.sizes))
         dbeam = {wrt: {name: v[i] for name, v in d.items()} for i, wrt in enumerate(self.sizes)}
         dframe = FrameDerivatives(self.links(model, inputs, upwind, dbeam), inputs, n_dlcs)
+
+        # Derivatives of the positions of the two supports
+        Cup, tilt = -1.0 if upwind else 1.0, np.deg2rad(inputs["tilt"][0])
+        itower = base[0] - n
+        darm = {"s_drive": np.zeros((2, 3, n)), "tilt": np.zeros((2, 3, 1)), "D_top": np.zeros((2, 3, 1))}
+        darm["s_drive"][:, 0, itower] = Cup * np.cos(tilt)
+        darm["tilt"][:, 0, 0] = -Cup * inputs["s_drive"][itower] * np.deg2rad(np.sin(tilt))
+        darm["D_top"][:, 1, 0] = 0.25, -0.25
+        xyz = self.positions(inputs, upwind)
 
         bearings = [("mb" + k, find_nearest(inputs["s_drive"], inputs["s_mb" + k][0])) for k in "12"]
         ends = [(k, i) for k in range(n_dlcs) for i in (n, -1)]
@@ -1448,7 +1513,13 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
                 partials["constr_bedplate_vonmises", wrt][k::n_dlcs] = von_mises_derivative(
                     utilization, axial, hoop, shear, daxial, 0.0, dshear, gamma, sigma_y
                 )
+                # Moments of the forces in the beams, for which also the positions of the supports can change
+                arm, force = xyz[base], static.reactions[base, :3]
+                moment = np.cross(arm[:, :, np.newaxis], dr[base, :3], axis=1)
+                if wrt in darm:
+                    moment = moment + np.cross(darm[wrt], force[:, :, np.newaxis], axis=1)
                 dr = np.sum(dr[base], axis=0)
+                dr[3:] += np.sum(moment, axis=0)
                 partials["base_F", wrt][k::n_dlcs], partials["base_M", wrt][k::n_dlcs] = -dr[:3], -dr[3:]
 
                 for name, i in bearings:

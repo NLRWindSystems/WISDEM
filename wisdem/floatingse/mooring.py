@@ -246,8 +246,8 @@ class Mooring(MatrixFreeComponent):
 
     Returns
     -------
-    line_mass : numpy array[n_lines], [kg]
-        mass of the lines
+    line_mass, line_cost : numpy array[n_lines], [kg], [USD]
+        mass and cost of the lines
     mooring_anchor_mass, mooring_anchor_cost : numpy array[n_anchors], [kg], [USD]
         mass and cost of the anchors
     mooring_mass, mooring_cost : float, [kg], [USD]
@@ -299,6 +299,7 @@ class Mooring(MatrixFreeComponent):
         self.add_input("survival_heel", 0.0, units="rad")
 
         self.add_output("line_mass", np.zeros(n_lines), units="kg")
+        self.add_output("line_cost", np.zeros(n_lines), units="USD")
         self.add_output("mooring_anchor_mass", np.zeros(n_anchors), units="kg")
         self.add_output("mooring_anchor_cost", np.zeros(n_anchors), units="USD")
         self.add_output("mooring_mass", 0.0, units="kg")
@@ -397,7 +398,8 @@ class Mooring(MatrixFreeComponent):
         # Totals
         outputs["line_mass"] = lines = inputs["line_mass_density"] * length
         outputs["mooring_mass"] = lines.sum() + mass.sum()
-        outputs["mooring_cost"] = inputs["line_cost_rate"] @ length + cost.sum()
+        outputs["line_cost"] = lines = inputs["line_cost_rate"] * length
+        outputs["mooring_cost"] = lines.sum() + cost.sum()
 
     def directional_derivative(self, inputs, direction):
         """Finite differences of the results for each line and position, and exact derivatives of all that follows from them.
@@ -441,7 +443,8 @@ class Mooring(MatrixFreeComponent):
 
         d["line_mass"] = change("line_mass_density") * length + inputs["line_mass_density"] * change("unstretched_length")
         d["mooring_mass"] = d["line_mass"].sum() + dmass.sum()
-        d["mooring_cost"] = change("line_cost_rate") @ length + inputs["line_cost_rate"] @ change("unstretched_length") + dcost.sum()
+        d["line_cost"] = change("line_cost_rate") * length + inputs["line_cost_rate"] * change("unstretched_length")
+        d["mooring_cost"] = d["line_cost"].sum() + dcost.sum()
         return d
 
     def setup_partials(self):
@@ -462,6 +465,7 @@ class Mooring(MatrixFreeComponent):
         self.declare_partials(["mooring_anchor_mass", "mooring_mass"], "anchor_mass")
         self.declare_partials(["mooring_anchor_cost", "mooring_cost"], "anchor_cost")
         self.declare_partials("line_mass", ["unstretched_length", "line_mass_density"])
+        self.declare_partials("line_cost", ["unstretched_length", "line_cost_rate"])
         self.declare_partials(["mooring_mass", "mooring_cost"], "unstretched_length")
         self.declare_partials("mooring_mass", "line_mass_density")
         self.declare_partials("mooring_cost", "line_cost_rate")

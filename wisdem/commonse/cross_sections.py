@@ -159,11 +159,11 @@ class IBeam(CrossSectionBase):
 
     @property
     def Iyy(self):  # 2nd area moment of inertia w.r.t. z-z running through center of web
-        return (2 * self.tw * self.Lf**3 + self.Hw * self.tw**3) / 12.0
+        return (2 * self.tf * self.Lf**3 + self.Hw * self.tw**3) / 12.0
 
     @property
-    def J0(self):  # polar moment of inertia w.r.t. z-z axis (torsional)
-        return 2 * self.Lf * self.tf**3 + self.H * self.tw**3
+    def J0(self):  # torsion constant of thin plates, which is not the polar moment Ixx + Iyy
+        return (2 * self.Lf * self.tf**3 + self.Hw * self.tw**3) / 3.0
 
     @property
     def Asx(self):  # Shear Area for tubular cross-section

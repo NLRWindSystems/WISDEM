@@ -448,6 +448,83 @@ class TestGroup(unittest.TestCase):
         self.assertGreater(prob["drivetrain_spring_constant"], 1e10)
         self.assertGreater(prob["drivetrain_damping_coefficient"], 1e7)
 
+    def testGearedInertia(self):
+        """The parts are at the places of the layout diagram of the documentation, and the RNA has their total inertia."""
+        opt = {"WISDEM": {"n_dlc": 1, "RotorSE": {"n_pc": 20}}, "flags": {"generator": False}, "materials": {"n_mat": 1}}
+        opt["WISDEM"]["DriveSE"] = {
+            "direct": False, "gearbox_torque_density": 0.0, "hub": {"hub_gamma": 2.0, "spinner_gamma": 1.5},
+            "gamma_f": 1.35, "gamma_m": 1.3, "gamma_n": 1.0,
+        }  # fmt: skip
+        L_h1, L_12, L_gearbox, L_hss, L_generator, D_hub = 1.0, 2.0, 1.1, 1.5, 1.25, 6.0
+        overhang, height, tilt, D_top = 6.0, 4.875, np.deg2rad(5.0), 4.0
+        wf, tf, tw = 1.5, 0.07, 0.04  # I-beams
+        for ahead in (-1.0, 1.0):  # upwind and downwind
+            prob = om.Problem(reports=False)
+            prob.model = DrivetrainSE(modeling_options=opt)
+            prob.setup()
+            prob = set_common(prob, opt)
+            values = dict(
+                upwind=ahead < 0.0, L_h1=L_h1, L_12=L_12, L_hss=L_hss, L_generator=L_generator, hub_diameter=D_hub, D_top=D_top,
+                gearbox_length_user=L_gearbox, overhang=overhang, drive_height=height, tilt=5.0, blades_mass=5e4,
+                lss_diameter=[2.3, 2.3], lss_wall_thickness=[0.05, 0.05], hss_diameter=[0.8, 0.8], hss_wall_thickness=[0.05, 0.05],
+                bedplate_flange_width=wf, bedplate_flange_thickness=tf, bedplate_web_thickness=tw, planet_numbers=[3, 3, 0],
+                gear_configuration="eep", gear_ratio=90.0, generator_efficiency_user=np.zeros((20, 2)),
+                blades_I=[6e6, 3e6, 3e6, 0.0, 0.0, 0.0],
+            )  # fmt: skip
+            for k, v in values.items():
+                prob[k] = v
+            prob.run_model()
+            get = lambda k: prob.get_val(k)
+
+            # Distances from the center of the hub along the shaft, which goes down behind the hub
+            flange = 0.5 * D_hub
+            gearbox = flange + L_h1 + L_12 + 0.1 + 0.5 * L_gearbox
+            hss = gearbox + 0.5 * L_gearbox + 0.5 * L_hss
+            generator = hss + 0.5 * L_hss + 0.5 * L_generator
+            axis = np.array([ahead * np.cos(tilt), 0.0, np.sin(tilt)])
+            hub = np.array([ahead * overhang, 0.0, height])
+            on_shaft = {
+                "mb1": flange + L_h1, "mb2": flange + L_h1 + L_12, "lss": flange + 0.5 * (L_h1 + L_12 + 0.1), "gearbox": gearbox,
+                "hss": hss, "generator": generator, "hvac": generator, "hub_system": flange - get("hub_system_cm")[0],
+                "blades": -get("blades_cm")[0], "brake": 0.5 * (gearbox + generator),
+            }  # fmt: skip
+
+            parts = []  # mass, position and inertia tensor
+            along = np.outer(axis, axis)
+            for k, s in on_shaft.items():
+                I = get(k + "_I")
+                parts.append((get(k + "_mass")[0], hub - s * axis, I[0] * along + I[1] * (np.eye(3) - along)))
+
+            # The bedplate goes from the hub flange to the end of the generator, below the generator and the gearbox
+            end = generator + 0.5 * L_generator
+            L = (end - flange) * np.cos(tilt)
+            H = height - max(
+                end * np.sin(tilt) + get("R_generator")[0] * np.cos(tilt),
+                (gearbox + 0.5 * L_gearbox) * np.sin(tilt) + 0.5 * get("D_gearbox")[0] * np.cos(tilt),
+            )
+            x = ahead * (overhang - 0.5 * (flange + end) * np.cos(tilt))
+            h = H - 2 * tf - 0.05
+            for y in (-0.25 * D_top, 0.25 * D_top):
+                for b, t, z in ((wf, tf, 0.5 * tf), (tw, h, tf + 0.5 * h), (wf, tf, 1.5 * tf + h)):
+                    m = 7850.0 * L * b * t
+                    parts.append((m, np.array([x, y, z]), m / 12.0 * np.diag([b**2 + t**2, L**2 + t**2, L**2 + b**2])))
+
+            # The cover starts at the same end, and has the platform at the height of the beams
+            x = ahead * (overhang - end * np.cos(tilt) + 0.55 * (overhang + D_top))
+            z = 0.55 * (2.0 * get("R_generator")[0] + H)
+            side = 0.5 * D_top + 0.5 * 0.015 * 120.0
+            for k, r in (
+                ("cover", [x, 0.0, z]), ("platform", [x, 0.0, H]), ("yaw", [0.0, 0.0, 0.0]),
+                ("converter", [0.0, side, 0.9]), ("transformer", [0.0, -side, 0.9]),
+            ):  # fmt: skip
+                parts.append((get(k + "_mass")[0], np.array(r), np.diag(get(k + "_I"))))
+
+            m = sum(p[0] for p in parts)
+            tensor = sum(I + m_i * (r @ r * np.eye(3) - np.outer(r, r)) for m_i, r, I in parts)
+            npt.assert_allclose(get("rna_mass"), m)
+            npt.assert_allclose(get("rna_cm"), sum(p[0] * p[1] for p in parts) / m)
+            npt.assert_allclose(get("rna_I_TT"), tensor[[0, 1, 2, 0, 0, 1], [0, 1, 2, 1, 2, 2]], atol=1e-3)
+
 
 class TestPartials(unittest.TestCase):
     def testMaterials(self):
