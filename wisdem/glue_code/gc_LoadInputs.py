@@ -3,6 +3,7 @@ import numpy as np
 import wisdem.inputs as sch
 from wisdem.floatingse.mooring import kinds
 from wisdem.commonse.utilities import sectional2nodal
+from wisdem.drivetrainse.generator import Generator as GeneratorDesign
 
 
 class WindTurbineOntologyPython(object):
@@ -67,9 +68,8 @@ class WindTurbineOntologyPython(object):
             and self.wt_init["components"]["drivetrain"]["generator"]["h_s"] > 0.0
         )
         if flags["generator"]:
-            self.modeling_options["WISDEM"]["DriveSE"]["generator"]["type"] = self.wt_init["components"]["drivetrain"][
-                "generator"
-            ]["type"].lower()
+            gentype = GeneratorDesign.update_file(self.wt_init["components"]["drivetrain"]["generator"])
+            self.modeling_options["WISDEM"]["DriveSE"]["generator"]["type"] = gentype
 
         # Offshore flags
         flags["floating"] = self.modeling_options["flags"]["floating_platform"]
@@ -1163,98 +1163,12 @@ class WindTurbineOntologyPython(object):
             ].tolist()
 
         if self.modeling_options["flags"]["generator"]:
-            self.wt_init["components"]["drivetrain"]["generator"]["B_r"] = float(wt_opt["generator.B_r"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["P_Fe0e"] = float(wt_opt["generator.P_Fe0e"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["P_Fe0h"] = float(wt_opt["generator.P_Fe0h"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["S_N"] = float(wt_opt["generator.S_N"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["alpha_p"] = float(wt_opt["generator.alpha_p"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["b_r_tau_r"] = float(wt_opt["generator.b_r_tau_r"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["b_ro"] = float(wt_opt["generator.b_ro"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["b_s_tau_s"] = float(wt_opt["generator.b_s_tau_s"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["b_so"] = float(wt_opt["generator.b_so"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["cofi"] = float(wt_opt["generator.cofi"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["freq"] = float(wt_opt["generator.freq"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["h_i"] = float(wt_opt["generator.h_i"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["h_sy0"] = float(wt_opt["generator.h_sy0"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["h_w"] = float(wt_opt["generator.h_w"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["k_fes"] = float(wt_opt["generator.k_fes"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["k_fillr"] = float(wt_opt["generator.k_fillr"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["k_fills"] = float(wt_opt["generator.k_fills"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["k_s"] = float(wt_opt["generator.k_s"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["m"] = wt_opt["generator.m"]
-            self.wt_init["components"]["drivetrain"]["generator"]["mu_0"] = float(wt_opt["generator.mu_0"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["mu_r"] = float(wt_opt["generator.mu_r"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["p"] = float(wt_opt["generator.p"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["phi"] = float(wt_opt["generator.phi"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["q1"] = wt_opt["generator.q1"]
-            self.wt_init["components"]["drivetrain"]["generator"]["q2"] = wt_opt["generator.q2"]
-            self.wt_init["components"]["drivetrain"]["generator"]["ratio_mw2pp"] = float(
-                wt_opt["generator.ratio_mw2pp"][0]
-            )
-            self.wt_init["components"]["drivetrain"]["generator"]["resist_Cu"] = float(wt_opt["generator.resist_Cu"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["sigma"] = float(wt_opt["generator.sigma"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["y_tau_p"] = float(wt_opt["generator.y_tau_p"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["y_tau_pr"] = float(wt_opt["generator.y_tau_pr"][0])
-
-            self.wt_init["components"]["drivetrain"]["generator"]["I_0"] = float(wt_opt["generator.I_0"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["d_r"] = float(wt_opt["generator.d_r"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["h_m"] = float(wt_opt["generator.h_m"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["h_0"] = float(wt_opt["generator.h_0"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["h_s"] = float(wt_opt["generator.h_s"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["len_s"] = float(wt_opt["generator.len_s"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["n_r"] = float(wt_opt["generator.n_r"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["rad_ag"] = float(wt_opt["generator.rad_ag"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["t_wr"] = float(wt_opt["generator.t_wr"][0])
-
-            self.wt_init["components"]["drivetrain"]["generator"]["n_s"] = float(wt_opt["generator.n_s"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["b_st"] = float(wt_opt["generator.b_st"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["d_s"] = float(wt_opt["generator.d_s"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["t_ws"] = float(wt_opt["generator.t_ws"][0])
-
-            self.wt_init["components"]["drivetrain"]["generator"]["rho_Copper"] = float(
-                wt_opt["generator.rho_Copper"][0]
-            )
-            self.wt_init["components"]["drivetrain"]["generator"]["rho_Fe"] = float(wt_opt["generator.rho_Fe"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["rho_Fes"] = float(wt_opt["generator.rho_Fes"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["rho_PM"] = float(wt_opt["generator.rho_PM"][0])
-
-            self.wt_init["components"]["drivetrain"]["generator"]["C_Cu"] = float(wt_opt["generator.C_Cu"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["C_Fe"] = float(wt_opt["generator.C_Fe"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["C_Fes"] = float(wt_opt["generator.C_Fes"][0])
-            self.wt_init["components"]["drivetrain"]["generator"]["C_PM"] = float(wt_opt["generator.C_PM"][0])
-
-            if self.modeling_options["WISDEM"]["DriveSE"]["generator"]["type"] in ["pmsg_outer"]:
-                self.wt_init["components"]["drivetrain"]["generator"]["N_c"] = float(wt_opt["generator.N_c"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["b"] = float(wt_opt["generator.b"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["c"] = float(wt_opt["generator.c"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["E_p"] = float(wt_opt["generator.E_p"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["h_yr"] = float(wt_opt["generator.h_yr"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["h_ys"] = float(wt_opt["generator.h_ys"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["h_sr"] = float(wt_opt["generator.h_sr"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["h_ss"] = float(wt_opt["generator.h_ss"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["t_r"] = float(wt_opt["generator.t_r"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["t_s"] = float(wt_opt["generator.t_s"][0])
-
-                self.wt_init["components"]["drivetrain"]["generator"]["u_allow_pcent"] = float(
-                    wt_opt["generator.u_allow_pcent"][0]
+            gentype = self.modeling_options["WISDEM"]["DriveSE"]["generator"]["type"]
+            for name, (key, _, units, _) in GeneratorDesign.file_inputs(gentype).items():
+                value = wt_opt["generator." + name]
+                self.wt_init["components"]["drivetrain"]["generator"][key] = (
+                    int(value) if units == "discrete" else float(value[0])
                 )
-                self.wt_init["components"]["drivetrain"]["generator"]["y_allow_pcent"] = float(
-                    wt_opt["generator.y_allow_pcent"][0]
-                )
-                self.wt_init["components"]["drivetrain"]["generator"]["z_allow_deg"] = float(
-                    wt_opt["generator.z_allow_deg"][0]
-                )
-                self.wt_init["components"]["drivetrain"]["generator"]["B_tmax"] = float(wt_opt["generator.B_tmax"][0])
-
-            if self.modeling_options["WISDEM"]["DriveSE"]["generator"]["type"] in ["eesg", "pmsg_arms", "pmsg_disc"]:
-                self.wt_init["components"]["drivetrain"]["generator"]["tau_p"] = float(wt_opt["generator.tau_p"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["h_ys"] = float(wt_opt["generator.h_ys"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["h_yr"] = float(wt_opt["generator.h_yr"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["b_arm"] = float(wt_opt["generator.b_arm"][0])
-
-            elif self.modeling_options["WISDEM"]["DriveSE"]["generator"]["type"] in ["scig", "dfig"]:
-                self.wt_init["components"]["drivetrain"]["generator"]["B_symax"] = float(wt_opt["generator.B_symax"][0])
-                self.wt_init["components"]["drivetrain"]["generator"]["S_Nmax"] = float(wt_opt["generator.S_Nmax"][0])
 
         # Update tower
         if self.modeling_options["flags"]["tower"]:

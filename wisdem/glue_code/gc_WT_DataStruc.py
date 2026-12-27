@@ -10,6 +10,7 @@ from wisdem.commonse.cnumpy import PchipInterpolator
 
 from wisdem.ccblade.Polar import Polar, _alpha_window_in_bounds, _find_alpha0, _find_linear_region
 from wisdem.commonse.utilities import arc_length
+from wisdem.drivetrainse.generator import Generator as GeneratorDesign
 from wisdem.rotorse.parametrize_rotor import ComputeReynolds, ParametrizeBladeAero, ParametrizeBladeStruct
 from wisdem.rotorse.geometry_tools.geometry import remap2grid, trailing_edge_smoothing
 from wisdem.commonse.component import STEP, ExplicitComponent, MatrixFreeComponent
@@ -2303,88 +2304,11 @@ class Generator(om.Group):
             ivc.add_output("generator_radius_user", val=0.0, units="m")
             ivc.add_output("generator_efficiency_user", val=np.zeros((n_pc, 2)))
         else:
-            ivc.add_output("B_r", val=1.2, units="T")
-            ivc.add_output("P_Fe0e", val=1.0, units="W/kg")
-            ivc.add_output("P_Fe0h", val=4.0, units="W/kg")
-            ivc.add_output("S_N", val=-0.002)
-            ivc.add_output("alpha_p", val=0.5 * np.pi * 0.7)
-            ivc.add_output("b_r_tau_r", val=0.45)
-            ivc.add_output("b_ro", val=0.004, units="m")
-            ivc.add_output("b_s_tau_s", val=0.45)
-            ivc.add_output("b_so", val=0.004, units="m")
-            ivc.add_output("cofi", val=0.85)
-            ivc.add_output("freq", val=60, units="Hz")
-            ivc.add_output("h_i", val=0.001, units="m")
-            ivc.add_output("h_sy0", val=0.0)
-            ivc.add_output("h_w", val=0.005, units="m")
-            ivc.add_output("k_fes", val=0.9)
-            ivc.add_output("k_fillr", val=0.7)
-            ivc.add_output("k_fills", val=0.65)
-            ivc.add_output("k_s", val=0.2)
-            ivc.add_discrete_output("m", val=3)
-            ivc.add_output("mu_0", val=np.pi * 4e-7, units="m*kg/s**2/A**2")
-            ivc.add_output("mu_r", val=1.06, units="m*kg/s**2/A**2")
-            ivc.add_output("p", val=3.0)
-            ivc.add_output("phi", val=90, units="deg")
-            ivc.add_discrete_output("q1", val=6)
-            ivc.add_discrete_output("q2", val=4)
-            ivc.add_output("ratio_mw2pp", val=0.7)
-            ivc.add_output("resist_Cu", val=1.8e-8 * 1.4, units="ohm/m")
-            ivc.add_output("sigma", val=40e3, units="Pa")
-            ivc.add_output("y_tau_p", val=1.0)
-            ivc.add_output("y_tau_pr", val=10.0 / 12)
-
-            ivc.add_output("I_0", val=0.0, units="A")
-            ivc.add_output("d_r", val=0.0, units="m")
-            ivc.add_output("h_m", val=0.0, units="m")
-            ivc.add_output("h_0", val=0.0, units="m")
-            ivc.add_output("h_s", val=0.0, units="m")
-            ivc.add_output("len_s", val=0.0, units="m")
-            ivc.add_output("n_r", val=0.0)
-            ivc.add_output("rad_ag", val=0.0, units="m")
-            ivc.add_output("t_wr", val=0.0, units="m")
-
-            ivc.add_output("n_s", val=0.0)
-            ivc.add_output("b_st", val=0.0, units="m")
-            ivc.add_output("d_s", val=0.0, units="m")
-            ivc.add_output("t_ws", val=0.0, units="m")
-
-            ivc.add_output("rho_Copper", val=0.0, units="kg*m**-3")
-            ivc.add_output("rho_Fe", val=0.0, units="kg*m**-3")
-            ivc.add_output("rho_Fes", val=0.0, units="kg*m**-3")
-            ivc.add_output("rho_PM", val=0.0, units="kg*m**-3")
-
-            ivc.add_output("C_Cu", val=0.0, units="USD/kg")
-            ivc.add_output("C_Fe", val=0.0, units="USD/kg")
-            ivc.add_output("C_Fes", val=0.0, units="USD/kg")
-            ivc.add_output("C_PM", val=0.0, units="USD/kg")
-
-            if self.options["gentype"] in ["pmsg_outer"]:
-                ivc.add_output("N_c", 0.0)
-                ivc.add_output("b", 0.0)
-                ivc.add_output("c", 0.0)
-                ivc.add_output("E_p", 0.0, units="V")
-                ivc.add_output("h_yr", val=0.0, units="m")
-                ivc.add_output("h_ys", val=0.0, units="m")
-                ivc.add_output("h_sr", 0.0, units="m", desc="Structural Mass")
-                ivc.add_output("h_ss", 0.0, units="m")
-                ivc.add_output("t_r", 0.0, units="m")
-                ivc.add_output("t_s", 0.0, units="m")
-
-                ivc.add_output("u_allow_pcent", 0.0)
-                ivc.add_output("y_allow_pcent", 0.0)
-                ivc.add_output("z_allow_deg", 0.0, units="deg")
-                ivc.add_output("B_tmax", 0.0, units="T")
-
-            if self.options["gentype"] in ["eesg", "pmsg_arms", "pmsg_disc"]:
-                ivc.add_output("tau_p", val=0.0, units="m")
-                ivc.add_output("h_ys", val=0.0, units="m")
-                ivc.add_output("h_yr", val=0.0, units="m")
-                ivc.add_output("b_arm", val=0.0, units="m")
-
-            elif self.options["gentype"] in ["scig", "dfig"]:
-                ivc.add_output("B_symax", val=0.0, units="T")
-                ivc.add_output("S_Nmax", val=-0.2)
+            for name, (_, value, units, desc) in GeneratorDesign.file_inputs(self.options["gentype"]).items():
+                if units == "discrete":
+                    ivc.add_discrete_output(name, val=value, desc=desc)
+                else:
+                    ivc.add_output(name, val=value, units=units, desc=desc)
 
 
 class Compute_Grid(ExplicitComponent):

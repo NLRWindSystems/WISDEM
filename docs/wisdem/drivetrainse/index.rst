@@ -17,4 +17,5 @@ DrivetrainSE
     intro
     layout
     components
+    generator
     structural

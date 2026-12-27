@@ -650,12 +650,18 @@ class TestServo(unittest.TestCase):
         npt.assert_allclose(prob["rated_T"], 0.5 * T_peak, rtol=1e-8)
         npt.assert_array_less(prob["T"], (1 + 1e-8) * 0.5 * T_peak)
 
-    def powercurve(self, region3=True, **values):
+    def powercurve(self, region3=True, loss=None, **values):
+        """With loss, a factor on losses that depend on speed and power, the efficiency is given for both."""
         (n_span, n_aoa, n_Re) = NPZFILE["airfoils_cl"].shape
         options = dict(n_span=n_span, n_aoa=n_aoa, n_Re=n_Re, regulation_reg_III=region3, fix_pitch_regI12=False, n_pc=20, n_pc_spline=20)
         prob = om.Problem(reports=False)
-        prob.model.add_subsystem("c", rp.ComputePowerCurve(modeling_options={"WISDEM": {"RotorSE": options}}), promotes=["*"])
+        prob.model.add_subsystem("c", rp.ComputePowerCurve(modeling_options={"WISDEM": {"RotorSE": options}, "flags": {"generator": loss is not None}}), promotes=["*"])
         prob = fillprob(prob, 20, n_span)
+        if loss is not None:
+            prob["lss_rpm"] = np.linspace(8.0, 80.0 / prob["Rtip"][0] * 30.0 / np.pi, 20)  # up to the rated speed
+            x, n = prob["lss_rpm"] / prob["lss_rpm"][-1], len(prob["map_load"])
+            prob["map_load"] = load = (np.arange(1, n + 1) / n) ** 2
+            prob["generator_efficiency_map"] = np.ravel([0.94 - loss * (0.005 * s**2 / load + 0.03 * load / s**2) for s in x])
         prob["omega_min"], prob["max_allowable_blade_tip_speed"], prob["tsr_operational"] = 8.0, 80.0, 8.0
         for k, v in values.items():
             prob[k] = v
@@ -683,6 +689,23 @@ class TestServo(unittest.TestCase):
                         most = curve.run(np.full(len(grid), V[i]), np.full(len(grid), rpm[i]), grid).P.max()
                         self.assertGreater(P[i], most * (1 - 1e-6))
                         self.assertLess(abs(curve.slopes(V[i : i + 1], rpm[i : i + 1], x[i : i + 1]).P_x[0]), 1e-8)
+
+    def testEfficiencyMap(self):
+        """The efficiency at each wind speed is that of the generator at the speed and the power of the rotor there."""
+        prob = self.powercurve(loss=1.0)
+        s, eff = prob["Omega"] / prob["lss_rpm"][-1], prob["P"] / prob["P_aero"]
+        rated = np.argmax(prob["P_aero"])
+        load = prob["P_aero"] / prob["P_aero"][rated]
+        self.assertLess(load[0], 0.5 * s[0] ** 3)  # the smallest rotor speed takes much more power away than the wind has
+        expected = 0.94 - (0.005 * s**2 / load + 0.03 * load / s**2)
+        inside = (load > prob["map_load"][0]) & (s < 1.0)
+        self.assertGreater(np.sum(inside), 5)
+        npt.assert_allclose(eff[inside] / prob["gearbox_efficiency"], expected[inside], atol=2e-3)
+        npt.assert_allclose(prob["P"][prob["V"] >= prob["rated_V"]], 5e6, rtol=1e-8)
+        # Without an effect of the power it is the table by speed
+        prob, table = self.powercurve(loss=0.0), self.powercurve(generator_efficiency=np.full(20, 0.94))
+        for k in ("P", "pitch", "rated_V", "Omega"):
+            npt.assert_allclose(prob[k], table[k], rtol=1e-8, atol=1e-8, err_msg=k)
 
     def testPitchLimit(self):
         """The limit of the pitch angle has no effect in region 2, and bounds the pitch angle where it is searched for."""
@@ -739,6 +762,8 @@ class TestServo(unittest.TestCase):
             "smallest pitch angle": dict(control_pitch=5.0, min_pitch_limit=3.0),
             "table of efficiency from the power": dict(lss_rpm=np.zeros(20)),
             "no limit on the tip speed": dict(max_allowable_blade_tip_speed=0.0, omega_max=11.0),
+            "efficiency by speed and power": dict(loss=1.0),
+            "efficiency by speed and power, thrust limit": dict(loss=1.0, peak_thrust_shaving=0.8),
         }
         for name, values in cases.items():
             with self.subTest(name):

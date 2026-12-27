@@ -33,12 +33,12 @@ def test_5MW():
 
     wt_opt, _, _ = run_wisdem(fname_wt_input, fname_modeling_options, fname_analysis_options)
 
-    assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(23.921212, abs=0.01)
+    assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(24.095456, abs=0.01)
     assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
         16485.0072740210, abs=0.01
     )  # new value: improved interpolation
-    assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(53.90308152884386, abs=0.1)
-    assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(4.448203, abs=0.1)
+    assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(53.666306, abs=0.1)
+    assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(4.437497, abs=0.1)
     assert wt_opt["towerse.z_param"][-1] == pytest.approx(87.6, abs=0.01)
 
 
@@ -50,22 +50,22 @@ def test_15MW(no_wombat_model_file, subtests):
     wt_opt, _, _ = run_wisdem(fname_wt_input, fname_modeling_options, fname_analysis_options)
 
     with subtests.test("Check WOMBAT-based OpEx effects on LCOE"):
-        assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(78.081493, abs=0.1)
+        assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(77.061197, abs=0.1)
         assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
             68233.0936092383, abs=1
         )  # new value: improved interpolation
-        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(71.31998439201831, abs=1.0)
-        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(22.970252, abs=0.1)
+        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(72.330392, abs=1.0)
+        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(22.976127, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(144.386, abs=0.001)
 
     wt_opt, _, _ = run_wisdem(fname_wt_input, no_wombat_model_file, fname_analysis_options)
     with subtests.test("Check fixed assumption OpEx effects on LCOE"):
-        assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(78.081493, abs=0.1)
+        assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(77.061197, abs=0.1)
         assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
             68233.0936092383, abs=1
         )  # new value: improved interpolation
-        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(76.07140864323416, abs=1.0)
-        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(22.970252, abs=0.1)
+        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(77.025856, abs=1.0)
+        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(22.976127, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(144.386, abs=0.001)
 
 
@@ -77,22 +77,22 @@ def test_3p4MW(no_wombat_model_file, subtests):
     wt_opt, _, _ = run_wisdem(fname_wt_input, fname_modeling_options, fname_analysis_options)
 
     with subtests.test("Check WOMBAT-based OpEx effects on LCOE"):
-        assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(13.587202, abs=0.1)
+        assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(13.566422, abs=0.1)
         assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
             14534.711602944584, abs=0.1
         )  # new value: improved interpolation
-        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(36.9540020013954, abs=0.1)
-        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(7.641408, abs=0.1)
+        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(37.304926, abs=0.1)
+        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(7.655353, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(107.563, abs=0.001)
 
     wt_opt, _, _ = run_wisdem(fname_wt_input, no_wombat_model_file, fname_analysis_options)
     with subtests.test("Check fixed assumption OpEx effects on LCOE"):
-        assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(13.587202, abs=0.1)
+        assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(13.566422, abs=0.1)
         assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
             14534.711602944584, abs=0.1
         )  # new value: improved interpolation
-        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(39.662923878737445, abs=0.1)
-        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(7.641408, abs=0.1)
+        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(40.012660, abs=0.1)
+        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(7.655353, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(107.563, abs=0.001)
 
 

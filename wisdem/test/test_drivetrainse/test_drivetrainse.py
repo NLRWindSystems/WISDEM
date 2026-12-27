@@ -117,29 +117,29 @@ class TestGroup(unittest.TestCase):
         prob["generator.D_shaft"] = 3.3
         prob["generator.D_nose"] = 2.2
 
-        prob["generator.P_mech"] = 10.71947704e6  # rev 1 9.94718e6
         prob["generator.rad_ag"] = 4.0  # rev 1  4.92
         prob["generator.len_s"] = 1.7  # rev 2.3
         prob["generator.h_s"] = 0.7  # rev 1 0.3
-        prob["generator.p"] = 70  # 100.0    # rev 1 160
+        prob["generator.pole_pairs"] = 70  # 100.0    # rev 1 160
         prob["generator.h_m"] = 0.005  # rev 1 0.034
         prob["generator.h_ys"] = 0.04  # rev 1 0.045
         prob["generator.h_yr"] = 0.06  # rev 1 0.045
-        prob["generator.b"] = 2.0
-        prob["generator.c"] = 5.0
+        prob["generator.slot_pole_numerator"] = 2
+        prob["generator.slot_pole_denominator"] = 5
         prob["generator.B_tmax"] = 1.9
-        prob["generator.E_p"] = 3300 / np.sqrt(3)
-        prob["generator.t_r"] = 0.05  # Rotor disc thickness
-        prob["generator.h_sr"] = 0.04  # Rotor cylinder thickness
-        prob["generator.t_s"] = 0.053  # Stator disc thickness
-        prob["generator.h_ss"] = 0.04  # Stator cylinder thickness
-        prob["generator.u_allow_pcent"] = 8.5  # % radial deflection
-        prob["generator.y_allow_pcent"] = 1.0  # % axial deflection
-        prob["generator.z_allow_deg"] = 0.05  # torsional twist
-        prob["generator.sigma"] = 60.0e3  # Shear stress
+        prob["generator.turns_per_coil"] = 3.0
+        prob["generator.current_density_design"] = 3.0
+        prob["generator.disc_thickness_rotor"] = 0.05  # Rotor disc thickness
+        prob["generator.cylinder_thickness_rotor"] = 0.04  # Rotor cylinder thickness
+        prob["generator.disc_thickness_stator"] = 0.053  # Stator disc thickness
+        prob["generator.cylinder_thickness_stator"] = 0.04  # Stator cylinder thickness
+        prob["generator.radial_allow_percent"] = 8.5  # % radial deflection
+        prob["generator.axial_allow_percent"] = 1.0  # % axial deflection
+        prob["generator.twist_allow"] = 0.05  # torsional twist
+        prob["generator.shear_stress_allow"] = 60.0e3  # Shear stress
         prob["generator.B_r"] = 1.279
         prob["generator.ratio_mw2pp"] = 0.8
-        prob["generator.h_0"] = 5e-3
+        prob["generator.slot_opening_height"] = 5e-3
         prob["generator.h_w"] = 4e-3
         prob["generator.k_fes"] = 0.8
         prob["generator.C_Cu"] = 4.786  # Unit cost of Copper $/kg
@@ -168,7 +168,8 @@ class TestGroup(unittest.TestCase):
         self.assertGreater(prob["generator_mass"], 100e3)
         self.assertGreater(prob["generator_cost"], 100e3)
         npt.assert_array_less(100e3, prob["generator_I"])
-        npt.assert_array_less(0.8, prob["generator_efficiency"])
+        npt.assert_array_less(0.85, prob["generator_efficiency"][10:])
+        npt.assert_array_less(prob["generator_efficiency"], 1.0)
         npt.assert_array_less(prob["generator_efficiency"], 1.0)
         self.assertGreater(prob["drivetrain_spring_constant"], 1e10)
         self.assertGreater(prob["drivetrain_damping_coefficient"], 1e7)
@@ -298,52 +299,33 @@ class TestGroup(unittest.TestCase):
         prob["gear_ratio"] = 90.0
 
         prob["generator.rho_Fe"] = 7700.0
-        prob["generator.rho_Fes"] = 7850.0
         prob["generator.rho_Copper"] = 8900.0
-        prob["generator.rho_PM"] = 7450.0
-        prob["generator.B_r"] = 1.2
-        prob["generator.E"] = 2e11
-        prob["generator.G"] = 79.3e9
         prob["generator.P_Fe0e"] = 1.0
         prob["generator.P_Fe0h"] = 4.0
-        prob["generator.S_N"] = -0.002
-        prob["generator.alpha_p"] = 0.5 * np.pi * 0.7
-        prob["generator.b_r_tau_r"] = 0.45
-        prob["generator.b_ro"] = 0.004
-        prob["generator.b_s_tau_s"] = 0.45
-        prob["generator.b_so"] = 0.004
-        prob["generator.cofi"] = 0.85
-        prob["generator.freq"] = 60
-        prob["generator.h_i"] = 0.001
-        prob["generator.h_sy0"] = 0.0
+        prob["generator.slot_width_ratio_rotor"] = 0.45
+        prob["generator.slot_opening_rotor"] = 0.004
+        prob["generator.slot_width_ratio_stator"] = 0.45
+        prob["generator.slot_opening_stator"] = 0.004
+        prob["generator.grid_frequency"] = 60
         prob["generator.h_w"] = 0.005
-        prob["generator.k_fes"] = 0.9
-        prob["generator.k_s"] = 0.2
-        prob["generator.m"] = 3
+        prob["generator.n_phases"] = 3
         prob["generator.mu_0"] = np.pi * 4e-7
-        prob["generator.mu_r"] = 1.06
-        prob["generator.p"] = 3.0
-        prob["generator.phi"] = np.deg2rad(90)
-        prob["generator.ratio_mw2pp"] = 0.7
+        prob["generator.pole_pairs"] = 3.0
         prob["generator.resist_Cu"] = 1.8e-8 * 1.4
-        prob["generator.sigma"] = 40e3
-        prob["generator.v"] = 0.3
-        prob["generator.y_tau_p"] = 1.0
-        prob["generator.y_tau_pr"] = 10.0 / 12
-        prob["generator.cofi"] = 0.9
-        prob["generator.y_tau_p"] = 12.0 / 15.0
-        prob["generator.sigma"] = 21.5e3
+        prob["generator.coil_span_rotor"] = 10.0 / 12
+        prob["generator.coil_span_stator"] = 12.0 / 15.0
+        prob["generator.shear_stress_allow"] = 21.5e3
         prob["generator.rad_ag"] = 0.61
         prob["generator.len_s"] = 0.49
         prob["generator.h_s"] = 0.08
-        prob["generator.I_0"] = 40.0
+        prob["generator.magnetizing_current"] = 40.0
         prob["generator.B_symax"] = 1.3
-        prob["generator.S_Nmax"] = -0.2
-        prob["generator.h_0"] = 0.01
+        prob["generator.slip_max"] = -0.2
+        prob["generator.slot_height_rotor"] = 0.01
         prob["generator.k_fillr"] = 0.55
-        prob["generator.k_fills"] = 0.65
-        prob["generator.q1"] = 5
-        prob["generator.q2"] = 4
+        prob["generator.k_fills"] = 0.4
+        prob["generator.slots_per_pole_phase_stator"] = 5
+        prob["generator.slots_per_pole_phase_rotor"] = 4
 
         # prob['generator.D_shaft'] = 2.3
 

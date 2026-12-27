@@ -73,6 +73,7 @@ Other base classes
 ^^^^^^^^^^^^^^^^^^
 
 - ``wisdem.commonse.component.MatrixFreeComponent`` gives products of the derivatives with a change of the inputs, and never builds the whole matrix.  It is for components with very large inputs, such as the airfoil tables of all blade stations, and for slow models of which only a few inputs change in an optimization.  ``setup_partials`` declares the dependencies without a ``method``; ``compute_partials`` is not needed.
+- ``wisdem.commonse.forward.EquationComponent`` is for components with many formulas, such as those of the generators.  A method ``evaluate`` has the formulas, and ``compute_partials`` runs it with ``Forward`` numbers, which carry their derivatives and apply the chain rule in each operation.  The derivatives are exact and take about as long as a few evaluations, however many inputs there are.
 - ``wisdem.commonse.frame.FrameComponent`` is a ``MatrixFreeComponent`` for one frame of gradframe, whose equations are factored once per design and then serve all design variables.
 - ``wisdem.ccblade.derivatives.SparseJacobianComponent`` is for analyses of the rotor with CCBlade, whose derivatives are sparse.
 

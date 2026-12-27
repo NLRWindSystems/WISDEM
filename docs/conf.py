@@ -50,6 +50,9 @@ extensions = [
 ]
 
 
+# Without the methods that all components inherit from OpenMDAO
+numpydoc_show_inherited_class_members = False
+
 # Numbering figures in HTML format (always numbered in latex)
 numfig = True
 

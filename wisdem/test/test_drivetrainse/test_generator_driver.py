@@ -8,73 +8,25 @@ from wisdem.test.test_drivetrainse.test_components import check_partials
 
 
 class TestGenerators(unittest.TestCase):
-    def setUp(self):
-        self.inputs = {}
-        self.outputs = {}
-        self.discrete_inputs = {}
-        self.discrete_outputs = {}
-
-        self.inputs["machine_rating"] = 5e6
-        self.inputs["rated_torque"] = 4.143289e6
-
-        self.inputs["rho_Fe"] = 7700.0
-        self.inputs["rho_Fes"] = 7850.0
-        self.inputs["rho_Copper"] = 8900.0
-        self.inputs["rho_PM"] = 7450.0
-
-        self.inputs["B_r"] = 1.2
-        self.inputs["E"] = 2e11
-        self.inputs["G"] = 79.3e9
-        self.inputs["P_Fe0e"] = 1.0
-        self.inputs["P_Fe0h"] = 4.0
-        self.inputs["S_N"] = -0.002
-        self.inputs["alpha_p"] = 0.5 * np.pi * 0.7
-        self.inputs["b_r_tau_r"] = 0.45
-        self.inputs["b_ro"] = 0.004
-        self.inputs["b_s_tau_s"] = 0.45
-        self.inputs["b_so"] = 0.004
-        self.inputs["cofi"] = 0.85
-        self.inputs["freq"] = 60
-        self.inputs["h_i"] = 0.001
-        self.inputs["h_sy0"] = 0.0
-        self.inputs["h_w"] = 0.005
-        self.inputs["k_fes"] = 0.9
-        self.inputs["k_fillr"] = 0.7
-        self.inputs["k_fills"] = 0.65
-        self.inputs["k_s"] = 0.2
-        self.discrete_inputs["m"] = 3
-        self.inputs["mu_0"] = np.pi * 4e-7
-        self.inputs["mu_r"] = 1.06
-        self.inputs["p"] = 3.0
-        self.inputs["phi"] = np.deg2rad(90)
-        self.discrete_inputs["q1"] = 6
-        self.discrete_inputs["q2"] = 4
-        self.inputs["ratio_mw2pp"] = 0.7
-        self.inputs["resist_Cu"] = 1.8e-8 * 1.4
-        self.inputs["sigma"] = 40e3
-        self.inputs["v"] = 0.3
-        self.inputs["y_tau_p"] = 1.0
-        self.inputs["y_tau_pr"] = 10.0 / 12
-        for k in self.inputs:
-            self.inputs[k] = np.array( [self.inputs[k]] )
-
-    def testConstraints(self):
-        pass
-
     def testMofI(self):
         inputs = {}
         outputs = {}
         myobj = gen.MofI()
 
-        inputs["R_out"] = np.array([ 3.0 ])
-        inputs["stator_mass"] = np.array([ 60.0 ])
-        inputs["rotor_mass"] = np.array([ 40.0 ])
-        inputs["generator_mass"] = np.array([ 100.0 ])
-        inputs["len_s"] = np.array([ 2.0 ])
+        inputs["rotor_mass"] = np.array([40.0])
+        inputs["stator_mass"] = np.array([60.0])
+        inputs["gyration_rotor"] = np.array([3.0])
+        inputs["gyration_stator"] = np.array([2.0])
+        inputs["len_s"] = np.array([2.0])
         myobj.compute(inputs, outputs)
-        npt.assert_equal(outputs["generator_I"], np.r_[50.0 * 9, 25.0 * 9 + 100.0 / 3.0, 25.0 * 9 + 100.0 / 3.0])
-        npt.assert_almost_equal(outputs["rotor_I"], 0.4 * outputs["generator_I"])
-        npt.assert_almost_equal(outputs["stator_I"], 0.6 * outputs["generator_I"])
+        npt.assert_almost_equal(outputs["rotor_I"], [360.0, 180.0 + 40.0 / 3.0, 180.0 + 40.0 / 3.0])
+        npt.assert_almost_equal(outputs["stator_I"], [240.0, 120.0 + 20.0, 120.0 + 20.0])
+        npt.assert_almost_equal(outputs["generator_I"], outputs["rotor_I"] + outputs["stator_I"])
+
+    def testLoadFraction(self):
+        prob = check_partials(gen.LoadFraction(n_pc=4), {"shaft_rpm": np.array([2.0, 4.0, 6.0, 8.0])})
+        npt.assert_allclose(prob["load_fraction"], [1 / 64, 1 / 8, 27 / 64, 1.0])
+        npt.assert_equal(prob["rated_rpm"], 8.0)
 
     def testCost(self):
         inputs = {}
@@ -120,14 +72,14 @@ class TestGenerators(unittest.TestCase):
         myobj = gen.PowerElectronicsEff()
 
         inputs["machine_rating"] = np.array([ 2e6 ])
-        inputs["shaft_rpm"] = np.arange(10.1)
-        inputs["shaft_rpm"][0] = 0.1
-        inputs["eandm_efficiency"] = np.ones(inputs["shaft_rpm"].shape)
+        inputs["load_fraction"] = np.linspace(0.0, 1.0, 11)
+        inputs["load_fraction"][0] = 1e-4
+        inputs["eandm_efficiency"] = np.ones(inputs["load_fraction"].shape)
         myobj.compute(inputs, outputs)
         npt.assert_array_less(outputs["converter_efficiency"], 1.0)
-        npt.assert_array_less(0.97, outputs["converter_efficiency"][1:])
+        npt.assert_array_less(0.97, outputs["converter_efficiency"][4:])
         npt.assert_array_less(outputs["transformer_efficiency"], 1.0)
-        npt.assert_array_less(0.97, outputs["transformer_efficiency"][1:])
+        npt.assert_array_less(0.97, outputs["transformer_efficiency"][4:])
         npt.assert_almost_equal(
             outputs["generator_efficiency"], outputs["transformer_efficiency"] * outputs["converter_efficiency"]
         )
@@ -135,9 +87,9 @@ class TestGenerators(unittest.TestCase):
         inputs["machine_rating"] = 20e6
         myobj.compute(inputs, outputs)
         npt.assert_array_less(outputs["converter_efficiency"], 1.0)
-        npt.assert_array_less(0.97, outputs["converter_efficiency"][1:])
+        npt.assert_array_less(0.97, outputs["converter_efficiency"][4:])
         npt.assert_array_less(outputs["transformer_efficiency"], 1.0)
-        npt.assert_array_less(0.97, outputs["transformer_efficiency"][1:])
+        npt.assert_array_less(0.97, outputs["transformer_efficiency"][4:])
         npt.assert_almost_equal(
             outputs["generator_efficiency"], outputs["transformer_efficiency"] * outputs["converter_efficiency"]
         )
@@ -148,17 +100,16 @@ class TestPartials(unittest.TestCase):
         rng = np.random.default_rng(0)
         names = {k for pair in gen.Constraints.DIFFERENCES.values() for k in pair}
         prob = check_partials(gen.Constraints(), {k: rng.uniform(1.0, 2.0) for k in names})
-        npt.assert_equal(prob["con_TC2r"], prob["TC2r"] - prob["TC1"])
-        npt.assert_equal(prob["con_TC2s"], prob["TC2s"] - prob["TC1"])
+        npt.assert_equal(prob["con_torque"], prob["torque_volume"] - prob["torque_volume_required"])
+        npt.assert_equal(prob["con_radial_rotor"], prob["radial_allow_rotor"] - prob["radial_deflection_rotor"])
 
-        for stator, rotor in ((0.0, 0.0), (60.0, 0.0), (60.0, 40.0)):
-            values = {"R_out": 3.0, "stator_mass": stator, "rotor_mass": rotor, "generator_mass": 100.0, "len_s": 2.0}
-            check_partials(gen.MofI(), values)
+        values = {"rotor_mass": 60.0, "stator_mass": 40.0, "gyration_rotor": 3.0, "gyration_stator": 2.5, "len_s": 2.0}
+        check_partials(gen.MofI(), values)
 
         values = {"C_Cu": 2.0, "C_Fe": 0.5, "C_Fes": 4.0, "C_PM": 3.0}
         check_partials(gen.Cost(), {**values, "Copper": 10.0, "Iron": 20.0, "mass_PM": 3.0, "Structural_mass": 40.0})
 
-        values = {"machine_rating": 5e6, "shaft_rpm": np.linspace(1.0, 10.0, 20), "eandm_efficiency": np.linspace(0.8, 0.95, 20)}
+        values = {"machine_rating": 5e6, "load_fraction": np.linspace(0.02, 1.0, 20), "eandm_efficiency": np.linspace(0.8, 0.95, 20)}
         check_partials(gen.PowerElectronicsEff(), values)
 
 

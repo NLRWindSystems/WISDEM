@@ -5,182 +5,105 @@ Copyright (c) NREL. All rights reserved.
 Electromagnetic design based on conventional magnetic circuit laws
 Structural design based on McDonald's thesis """
 
-import wisdem.commonse.cnumpy as np
+import warnings
+
 import openmdao.api as om
 
+import wisdem.commonse.cnumpy as np
 import wisdem.drivetrainse.generator_models as gm
 from wisdem.commonse.component import ExplicitComponent
+
+N_LOAD = 12  # number of powers in the efficiency map
 
 # ----------------------------------------------------------------------------------------------
 
 
-class Constraints(ExplicitComponent):
+class LoadFraction(ExplicitComponent):
     """
-    Provides a material cost estimate for a PMSG _arms generator. Manufacturing costs are excluded.
+    Power of the generator at each speed relative to the rated power.
+
+    Below the rated speed the turbine keeps its best tip speed ratio, where the power grows with the cube of the speed.
 
     Parameters
     ----------
-    u_allow_s : float, [m]
-
-    u_as : float, [m]
-
-    z_allow_s : float, [m]
-
-    z_as : float, [m]
-
-    y_allow_s : float, [m]
-
-    y_as : float, [m]
-
-    b_allow_s : float, [m]
-
-    b_st : float, [m]
-
-    u_allow_r : float, [m]
-
-    u_ar : float, [m]
-
-    y_allow_r : float, [m]
-
-    y_ar : float, [m]
-
-    z_allow_r : float, [m]
-
-    z_ar : float, [m]
-
-    b_allow_r : float, [m]
-
-    b_arm : float, [m]
-
-    TC1 : float, [m**3]
-
-    TC2r : float, [m**3]
-
-    TC2s : float, [m**3]
-
-    B_g : float, [T]
-
-    B_smax : float, [T]
-
-    K_rad : float
-
-    K_rad_LL : float
-
-    K_rad_UL : float
-
-    D_ratio : float
-
-    D_ratio_LL : float
-
-    D_ratio_UL : float
-
+    shaft_rpm : numpy array[n_pc], [rpm]
+        Shaft speeds up to the rated speed
 
     Returns
     -------
-    con_uas : float, [m]
-
-    con_zas : float, [m]
-
-    con_yas : float, [m]
-
-    con_bst : float, [m]
-
-    con_uar : float, [m]
-
-    con_yar : float, [m]
-
-    con_zar : float, [m]
-
-    con_br : float, [m]
-
-    TCr : float, [m**3]
-
-    TCs : float, [m**3]
-
-    con_TC2r : float, [m**3]
-
-    con_TC2s : float, [m**3]
-
-    con_Bsmax : float, [T]
-
-    K_rad_L : float
-
-    K_rad_U : float
-
-    D_ratio_L : float
-
-    D_ratio_U : float
-
+    load_fraction : numpy array[n_pc]
+        Power relative to the rated power
+    rated_rpm : float, [rpm]
+        Rated speed, the last one
 
     """
 
-    def setup(self):
-        self.add_input("u_allow_s", val=0.0, units="m")
-        self.add_input("u_as", val=0.0, units="m")
-        self.add_input("z_allow_s", val=0.0, units="m")
-        self.add_input("z_as", val=0.0, units="m")
-        self.add_input("y_allow_s", val=0.0, units="m")
-        self.add_input("y_as", val=0.0, units="m")
-        self.add_input("b_allow_s", val=0.0, units="m")
-        self.add_input("b_st", val=0.0, units="m")
-        self.add_input("u_allow_r", val=0.0, units="m")
-        self.add_input("u_ar", val=0.0, units="m")
-        self.add_input("y_allow_r", val=0.0, units="m")
-        self.add_input("y_ar", val=0.0, units="m")
-        self.add_input("z_allow_r", val=0.0, units="m")
-        self.add_input("z_ar", val=0.0, units="m")
-        self.add_input("b_allow_r", val=0.0, units="m")
-        self.add_input("b_arm", val=0.0, units="m")
-        self.add_input("TC1", val=0.0, units="m**3")
-        self.add_input("TC2r", val=0.0, units="m**3")
-        self.add_input("TC2s", val=0.0, units="m**3")
-        self.add_input("B_g", val=0.0, units="T")
-        self.add_input("B_smax", val=0.0, units="T")
-        self.add_input("K_rad", val=0.0)
-        self.add_input("K_rad_LL", val=0.0)
-        self.add_input("K_rad_UL", val=0.0)
-        self.add_input("D_ratio", val=0.0)
-        self.add_input("D_ratio_LL", val=0.0)
-        self.add_input("D_ratio_UL", val=0.0)
+    def initialize(self):
+        self.options.declare("n_pc", default=20)
 
-        self.add_output("con_uas", val=0.0, units="m")
-        self.add_output("con_zas", val=0.0, units="m")
-        self.add_output("con_yas", val=0.0, units="m")
-        self.add_output("con_bst", val=0.0, units="m")
-        self.add_output("con_uar", val=0.0, units="m")
-        self.add_output("con_yar", val=0.0, units="m")
-        self.add_output("con_zar", val=0.0, units="m")
-        self.add_output("con_br", val=0.0, units="m")
-        self.add_output("TCr", val=0.0, units="m**3")
-        self.add_output("TCs", val=0.0, units="m**3")
-        self.add_output("con_TC2r", val=0.0, units="m**3")
-        self.add_output("con_TC2s", val=0.0, units="m**3")
-        self.add_output("con_Bsmax", val=0.0, units="T")
-        self.add_output("K_rad_L", val=0.0)
-        self.add_output("K_rad_U", val=0.0)
-        self.add_output("D_ratio_L", val=0.0)
-        self.add_output("D_ratio_U", val=0.0)
+    def setup(self):
+        n_pc = self.options["n_pc"]
+        self.add_input("shaft_rpm", val=np.zeros(n_pc), units="rpm")
+        self.add_output("load_fraction", val=np.ones(n_pc))
+        self.add_output("rated_rpm", val=0.0, units="rpm")
+
+    def compute(self, inputs, outputs):
+        outputs["rated_rpm"] = inputs["shaft_rpm"][-1]
+        outputs["load_fraction"] = (inputs["shaft_rpm"] / inputs["shaft_rpm"][-1]) ** 3
+
+    def setup_partials(self):
+        n = self.options["n_pc"]
+        i = np.arange(n - 1)
+        # Own speed and rated speed.  The last point is at the rated speed, where the ratio is always 1.
+        self.declare_partials("load_fraction", "shaft_rpm", rows=np.r_[i, i], cols=np.r_[i, 0 * i + n - 1])
+        self.declare_partials("rated_rpm", "shaft_rpm", rows=[0], cols=[n - 1], val=1.0)
+
+    def compute_partials(self, inputs, partials):
+        rpm = inputs["shaft_rpm"]
+        x = rpm[:-1] / rpm[-1]
+        partials["load_fraction", "shaft_rpm"] = 3 * np.r_[x**2, -(x**3)] / rpm[-1]
+
+
+# ----------------------------------------------------------------------------------------------
+class Constraints(ExplicitComponent):
+    """
+    Margins to the limits of the design, for constraints in optimizations.
+
+    Each output is the difference of the two inputs that DIFFERENCES lists.  All outputs with names that begin with "con_",
+    K_rad_L and D_ratio_L have to be positive, and K_rad_U and D_ratio_U negative.  Which of them have a meaning depends on the
+    design of the generator.
+    """
 
     # Outputs and the two inputs of which they are the difference
     DIFFERENCES = {
-        "con_uas": ("u_allow_s", "u_as"),
-        "con_zas": ("z_allow_s", "z_as"),
-        "con_yas": ("y_allow_s", "y_as"),
-        "con_bst": ("b_allow_s", "b_st"),
-        "con_uar": ("u_allow_r", "u_ar"),
-        "con_yar": ("y_allow_r", "y_ar"),
-        "con_TC2r": ("TC2r", "TC1"),
-        "con_TC2s": ("TC2s", "TC1"),
+        **{
+            "con_{}_{}".format(direction, part): ("{}_allow_{}".format(direction, part), "{}_deflection_{}".format(direction, part))
+            for direction in ("radial", "axial", "tangential")
+            for part in ("rotor", "stator")
+        },
+        "con_twist_rotor": ("twist_allow", "twist_rotor"),
+        "con_twist_stator": ("twist_allow", "twist_stator"),
+        "con_arm_width_rotor": ("arm_width_allow_rotor", "arm_width_rotor"),
+        "con_arm_width_stator": ("arm_width_allow_stator", "arm_width_stator"),
+        "con_torque": ("torque_volume", "torque_volume_required"),
         "con_Bsmax": ("B_g", "B_smax"),
-        "con_zar": ("z_allow_r", "z_ar"),
-        "con_br": ("b_allow_r", "b_arm"),
-        "TCr": ("TC2r", "TC1"),
-        "TCs": ("TC2s", "TC1"),
         "K_rad_L": ("K_rad", "K_rad_LL"),
         "K_rad_U": ("K_rad", "K_rad_UL"),
         "D_ratio_L": ("D_ratio", "D_ratio_LL"),
         "D_ratio_U": ("D_ratio", "D_ratio_UL"),
     }
+
+    @staticmethod
+    def units(name):
+        if "ratio" in name or "K_rad" in name:
+            return None
+        return "deg" if "twist" in name else "m**3" if "torque" in name else "T" if "B_" in name or "Bs" in name else "m"
+
+    def setup(self):
+        for name in dict.fromkeys(k for pair in self.DIFFERENCES.values() for k in pair):
+            self.add_input(name, val=0.0, units=self.units(name))
+        for name in self.DIFFERENCES:
+            self.add_output(name, val=0.0, units=self.units(name))
 
     def compute(self, inputs, outputs):
         for of, (a, b) in self.DIFFERENCES.items():
@@ -199,14 +122,10 @@ class MofI(ExplicitComponent):
 
     Parameters
     ----------
-    R_out : float, [m]
-        Outer radius
-    stator_mass : float, [kg]
-        Total rotor mass
-    rotor_mass : float, [kg]
-        Total rotor mass
-    generator_mass : float, [kg]
-        Actual mass
+    rotor_mass, stator_mass : float, [kg]
+        Masses of rotor and stator
+    gyration_rotor, gyration_stator : float, [m]
+        Radii of gyration of rotor and stator about the axis
     len_s : float, [m]
         Stator core length
 
@@ -222,52 +141,38 @@ class MofI(ExplicitComponent):
     """
 
     def setup(self):
-        self.add_input("R_out", val=0.0, units="m")
-        self.add_input("stator_mass", val=0.0, units="kg")
-        self.add_input("rotor_mass", val=0.0, units="kg")
-        self.add_input("generator_mass", val=0.0, units="kg")
+        for part in ("rotor", "stator"):
+            self.add_input(part + "_mass", val=0.0, units="kg")
+            self.add_input("gyration_" + part, val=0.0, units="m")
+            self.add_output(part + "_I", val=np.zeros(3), units="kg*m**2")
         self.add_input("len_s", val=0.0, units="m")
-
         self.add_output("generator_I", val=np.zeros(3), units="kg*m**2")
-        self.add_output("rotor_I", val=np.zeros(3), units="kg*m**2")
-        self.add_output("stator_I", val=np.zeros(3), units="kg*m**2")
 
     def compute(self, inputs, outputs):
-        R_out = np.scalar(inputs["R_out"][0])
-        Mass = np.scalar(inputs["generator_mass"][0])
-        m_stator = np.scalar(inputs["stator_mass"][0])
-        m_rotor = np.scalar(inputs["rotor_mass"][0])
-        len_s = np.scalar(inputs["len_s"][0])
-
-        I = np.zeros(3)
-        I[0] = 0.50 * Mass * R_out**2
-        I[1] = I[2] = 0.5 * I[0] + Mass * len_s**2 / 12.0
-        outputs["generator_I"] = I
-        coeff = m_stator / Mass if np.real(m_stator) > 0.0 else 0.5
-        outputs["stator_I"] = coeff * I
-        coeff = m_rotor / Mass if np.real(m_rotor) > 0.0 else 0.5
-        outputs["rotor_I"] = coeff * I
+        I = {}
+        for part in ("rotor", "stator"):
+            about_axis = np.array([1.0, 0.5, 0.5]) * inputs["gyration_" + part] ** 2
+            I[part] = inputs[part + "_mass"] * (about_axis + np.array([0.0, 1.0, 1.0]) * inputs["len_s"] ** 2 / 12.0)
+            outputs[part + "_I"] = I[part]
+        outputs["generator_I"] = I["rotor"] + I["stator"]
 
     def setup_partials(self):
-        self.declare_partials("generator_I", ["R_out", "generator_mass", "len_s"])
-        self.declare_partials("stator_I", ["R_out", "generator_mass", "len_s", "stator_mass"])
-        self.declare_partials("rotor_I", ["R_out", "generator_mass", "len_s", "rotor_mass"])
+        for part in ("rotor", "stator"):
+            self.declare_partials([part + "_I", "generator_I"], [part + "_mass", "gyration_" + part])
+        self.declare_partials("*", "len_s")
 
     def compute_partials(self, inputs, partials):
-        R_out, len_s, mass = inputs["R_out"][0], inputs["len_s"][0], inputs["generator_mass"][0]
-        per_mass = np.array([0.5 * R_out**2] + 2 * [0.25 * R_out**2 + len_s**2 / 12.0])
-        for part in ("generator", "stator", "rotor"):
-            m, dm = mass, 1.0
-            if part != "generator":
-                m = inputs[part + "_mass"][0]
-                own = m > 0.0
-                dm = 0.0 if own else 0.5  # half of the generator without a mass of its own
-                partials[part + "_I", part + "_mass"] = own * per_mass
-                if not own:
-                    m = 0.5 * mass
-            partials[part + "_I", "generator_mass"] = dm * per_mass
-            partials[part + "_I", "R_out"] = m * R_out * np.array([1.0, 0.5, 0.5])
-            partials[part + "_I", "len_s"] = m * len_s / 6.0 * np.array([0.0, 1.0, 1.0])
+        len_s = inputs["len_s"][0]
+        across = np.array([0.0, 1.0, 1.0])
+        total = 0.0
+        for part in ("rotor", "stator"):
+            mass, k = inputs[part + "_mass"][0], inputs["gyration_" + part][0]
+            for of in (part + "_I", "generator_I"):
+                partials[of, part + "_mass"] = np.array([1.0, 0.5, 0.5]) * k**2 + across * len_s**2 / 12.0
+                partials[of, "gyration_" + part] = mass * np.array([2.0, 1.0, 1.0]) * k
+            partials[part + "_I", "len_s"] = mass * across * len_s / 6.0
+            total += mass
+        partials["generator_I", "len_s"] = total * across * len_s / 6.0
 
 
 # ----------------------------------------------------------------------------------------------
@@ -356,8 +261,8 @@ class PowerElectronicsEff(ExplicitComponent):
     ----------
     machine_rating : float, [W]
         Machine rating
-    shaft_rpm : numpy array[n_pc], [rpm]
-        rated speed of input shaft (lss for direct, hss for geared)
+    load_fraction : numpy array[n_pc]
+        Power relative to the rated power
     eandm_efficiency : numpy array[n_pc]
         Generator electromagnetic efficiency values (<1)
 
@@ -368,9 +273,11 @@ class PowerElectronicsEff(ExplicitComponent):
     transformer_efficiency : numpy array[n_pc]
         Transformer efficiency values (<1)
     generator_efficiency : numpy array[n_pc]
-        Full generato and power electronics efficiency values (<1)
+        Full generator and power electronics efficiency values (<1)
 
     """
+
+    SMALLEST = 1e-3  # efficiency at powers that do not even cover the losses
 
     def initialize(self):
         self.options.declare("n_pc", default=20)
@@ -379,7 +286,7 @@ class PowerElectronicsEff(ExplicitComponent):
         n_pc = self.options["n_pc"]
 
         self.add_input("machine_rating", val=0.0, units="W")
-        self.add_input("shaft_rpm", val=np.zeros(n_pc), units="rpm")
+        self.add_input("load_fraction", val=np.ones(n_pc))
         self.add_input("eandm_efficiency", val=np.zeros(n_pc))
 
         self.add_output("converter_efficiency", val=np.zeros(n_pc))
@@ -387,9 +294,9 @@ class PowerElectronicsEff(ExplicitComponent):
         self.add_output("generator_efficiency", val=np.zeros(n_pc))
 
     def efficiencies(self, inputs):
-        """Efficiencies of converter and transformer, each with its derivatives to the rating and to the speed ratio."""
+        """Efficiencies of converter and transformer, each with its derivatives to the rating and to the load."""
         rating = inputs["machine_rating"]
-        x = inputs["shaft_rpm"] / inputs["shaft_rpm"][-1]
+        x = inputs["load_fraction"]
 
         # This converter efficiency is from the APEEM Group in 2020
         # See Sreekant Narumanchi, Kevin Bennion, Bidzina Kekelia, Ramchandra Kotecha
@@ -406,13 +313,17 @@ class PowerElectronicsEff(ExplicitComponent):
         slope = 0.99 / (a - b) + c * (x - a) * rating
         conv = above * slope, above * c * (x - a), b / x**2 * slope + above * c * rating
 
-        # Transformer loss model is P_loss = P_0 + a^2 * P_k
-        # a is output power/rated
+        # Transformer loss model in kW is P_loss = P_0 + a^2 * P_k, with the power a relative to that of the transformer
         p0, pk, rT = 16.0, 111.0, 5.0 / 3.0
-        # This gives loss in kW, so need to convert to efficiency
-        loss = (p0 + (x / rT) ** 2 * pk) / (1e-3 * rating)
-        trans = 1.0 - loss, loss / rating, -2.0 * x * pk / rT**2 / (1e-3 * rating)
-        return conv, trans
+        power = 1e-3 * rating * x
+        loss = (p0 + (x / rT) ** 2 * pk) / power
+        trans = 1.0 - loss, loss / rating, loss / x - 2.0 * x * pk / rT**2 / power
+        return self.limit(conv), self.limit(trans)
+
+    def limit(self, result):
+        eff, *derivatives = result
+        valid = np.real(eff) > self.SMALLEST
+        return [np.where(valid, eff, self.SMALLEST)] + [np.where(valid, d, 0.0) for d in derivatives]
 
     def compute(self, inputs, outputs):
         (conv_eff, *_), (trans_eff, *_) = self.efficiencies(inputs)
@@ -421,167 +332,169 @@ class PowerElectronicsEff(ExplicitComponent):
         outputs["generator_efficiency"] = conv_eff * trans_eff * inputs["eandm_efficiency"]
 
     def setup_partials(self):
-        n = self.options["n_pc"]
-        i = np.arange(n - 1)
+        i = np.arange(self.options["n_pc"])
         of = ["converter_efficiency", "transformer_efficiency", "generator_efficiency"]
         self.declare_partials(of, "machine_rating")
-        # Own speed and rated speed.  The last point is at the rated speed, where the ratio is always 1.
-        self.declare_partials(of, "shaft_rpm", rows=np.r_[i, i], cols=np.r_[i, 0 * i + n - 1])
-        self.declare_partials("generator_efficiency", "eandm_efficiency", rows=np.arange(n), cols=np.arange(n))
+        self.declare_partials(of, "load_fraction", rows=i, cols=i)
+        self.declare_partials("generator_efficiency", "eandm_efficiency", rows=i, cols=i)
 
     def compute_partials(self, inputs, partials):
         (conv, *dconv), (trans, *dtrans) = self.efficiencies(inputs)
-        rpm, eandm = inputs["shaft_rpm"], inputs["eandm_efficiency"]
-        dgen = [eandm * (dc * trans + conv * dt) for dc, dt in zip(dconv, dtrans)]
-        for name, (d_rating, d_ratio) in (("converter", dconv), ("transformer", dtrans), ("generator", dgen)):
+        dgen = [inputs["eandm_efficiency"] * (dc * trans + conv * dt) for dc, dt in zip(dconv, dtrans)]
+        for name, (d_rating, d_load) in (("converter", dconv), ("transformer", dtrans), ("generator", dgen)):
             partials[name + "_efficiency", "machine_rating"] = d_rating
-            d = (d_ratio / rpm[-1])[:-1]
-            partials[name + "_efficiency", "shaft_rpm"] = np.r_[d, -d * rpm[:-1] / rpm[-1]]
+            partials[name + "_efficiency", "load_fraction"] = d_load
         partials["generator_efficiency", "eandm_efficiency"] = conv * trans
 
 
 # ----------------------------------------------------------------------------------------------
-class Generator(om.Group):
+class EfficiencyMap(om.Group):
+    """
+    Efficiency of the generator with converter and transformer over speed and power, for the turbine away from the best tip
+    speed ratio.
+
+    The design of the generator does not change: this evaluates its performance at a grid of points.  All inputs of the
+    component for the performance are inputs here.  ``map_load`` is the electrical power.  Relative to rated conditions the
+    power of the shaft is nearly the same, so that RotorSE uses that to find the efficiency.
+
+    Parameters
+    ----------
+    shaft_rpm : numpy array[n_pc], [rpm]
+        Speeds of the shaft
+
+    Returns
+    -------
+    map_load : numpy array[n_load]
+        Powers relative to the rated power
+    generator_efficiency_map : numpy array[n_pc * n_load]
+        Efficiency at each speed, for one power after the other
+
+    """
+
     def initialize(self):
-        genTypes = ["scig", "dfig", "eesg", "pmsg_arms", "pmsg_disc", "pmsg_outer"]
-        self.options.declare("design", values=genTypes + [m.upper() for m in genTypes])
-        self.options.declare("n_pc", default=20)
+        self.options.declare("performance", desc="Class of the component for the performance")
+        self.options.declare("n_pc", default=20, desc="Number of speeds")
+        self.options.declare("n_load", default=N_LOAD, desc="Number of powers")
 
     def setup(self):
-        genType = self.options["design"]
+        performance, n_pc, n_load = (self.options[k] for k in ("performance", "n_pc", "n_load"))
+        n = n_pc * n_load
+        # Closer together at low powers, where the efficiency falls
+        ivc = self.add_subsystem("grid", om.IndepVarComp(), promotes=["*"])
+        ivc.add_output("map_load", val=(np.arange(1, n_load + 1) / n_load) ** 2)
+
+        inputs = [k for k in performance.INPUTS if k not in ("shaft_rpm", "load_fraction")]
+        self.add_subsystem("performance", performance(n_pc=n), promotes_inputs=inputs)
+        self.promotes(
+            "performance", inputs=["shaft_rpm"], src_indices=np.repeat(np.arange(n_pc), n_load), src_shape=(n_pc,)
+        )
+        self.add_subsystem(
+            "electronics",
+            PowerElectronicsEff(n_pc=n),
+            promotes_inputs=["machine_rating"],
+            promotes_outputs=[("generator_efficiency", "generator_efficiency_map")],
+        )
+        self.connect("performance.eandm_efficiency", "electronics.eandm_efficiency")
+        for name in ("performance", "electronics"):
+            self.connect("map_load", name + ".load_fraction", src_indices=np.tile(np.arange(n_load), n_pc))
+
+
+# ----------------------------------------------------------------------------------------------
+class Generator(om.Group):
+    """
+    Generator with its costs, moments of inertia and the efficiencies including the power electronics.
+
+    The parts that depend on the design are in ``generator_models``: electromagnetics, structure and performance.
+    """
+
+    DESIGNS = gm.DESIGNS
+
+    # Specific costs, which the geometry yaml has together with the generator
+    COSTS = {
+        "C_Cu": (4.786, "Specific cost of copper"),
+        "C_Fe": (0.556, "Specific cost of the magnetic steel"),
+        "C_Fes": (0.50139, "Specific cost of the structural steel"),
+        "C_PM": (50.0, "Specific cost of the magnets"),
+    }
+
+    @classmethod
+    def find_design(cls, name):
+        """Design by its name in upper or lower case."""
+        name = name.lower().replace("disk", "disc")
+        if name not in cls.DESIGNS:
+            raise ValueError("Unknown generator design {}. Choose one of: {}".format(name, ", ".join(cls.DESIGNS)))
+        return cls.DESIGNS[name]
+
+    @classmethod
+    def file_inputs(cls, design):
+        """Inputs of a design that come from the generator section of the geometry yaml.
+
+        They are given as {name: (key in the yaml, default, units, description)}.  Angles are in degrees there, and the
+        units are "discrete" for whole numbers.  The schema of the geometry yaml has the same descriptions.
+        """
+        design = cls.find_design(design)
+        result = {}
+        for name in design.INPUTS + ["twist_allow"]:
+            key, value, units, desc = gm.GENERATOR_INPUTS[name]
+            if key is None:
+                continue
+            if units == "rad":
+                value, units = np.rad2deg(value), "deg"
+            result[name] = (design.file_keys.get(name, key), value, units, desc)
+        result.update({name: (name, value, "USD/kg", desc) for name, (value, desc) in cls.COSTS.items()})
+        return result
+
+    @classmethod
+    def update_file(cls, values):
+        """Bring the generator section of an older geometry yaml up to date, in place, and return the design.
+
+        Some keys are the same quantity with another name or parameter now.
+        """
+        design = values.get("type", values.get("generator_type", "DFIG")).lower().replace("disk", "disc")
+        cls.find_design(design)
+
+        def warn(old, new, value):
+            warnings.warn("Generator in the geometry yaml: {} is no longer used, {} = {:g} takes its place".format(old, new, value))
+
+        values.pop("E_p", None)  # follows from the number of turns
+        pole_pitch = values.pop("tau_p", 0.0)
+        if design in ("pmsg_arms", "pmsg_disc", "eesg") and pole_pitch > 0.0:
+            values["p"] = float(np.round(np.pi * values["rad_ag"] / pole_pitch))
+            warn("tau_p", "p", values["p"])
+        if design in ("dfig", "scig") and "h_r" not in values and "h_0" in values:
+            values["h_r"] = values.pop("h_0")
+            warn("h_0", "h_r", values["h_r"])
+        return design
+
+    def initialize(self):
+        self.options.declare("design", desc="One of DESIGNS, in upper or lower case")
+        self.options.declare("n_pc", default=20)
+        self.options.declare("n_load", default=N_LOAD, desc="Number of powers in the efficiency map")
+
+    def setup(self):
         n_pc = self.options["n_pc"]
+        design = self.find_design(self.options["design"])
 
-        # ivc = om.IndepVarComp()
-        # sivc = om.IndepVarComp()
-
-        self.set_input_defaults("B_r", val=1.2, units="T")
-        self.set_input_defaults("P_Fe0e", val=1.0, units="W/kg")
-        self.set_input_defaults("P_Fe0h", val=4.0, units="W/kg")
-        self.set_input_defaults("S_N", val=-0.002)
-        self.set_input_defaults("alpha_p", val=0.5 * np.pi * 0.7)
-        self.set_input_defaults("b_r_tau_r", val=0.45)
-        self.set_input_defaults("b_ro", val=0.004, units="m")
-        self.set_input_defaults("b_s_tau_s", val=0.45)
-        self.set_input_defaults("b_so", val=0.004, units="m")
-        self.set_input_defaults("cofi", val=0.85)
-        self.set_input_defaults("freq", val=60, units="Hz")
-        self.set_input_defaults("h_i", val=0.001, units="m")
-        self.set_input_defaults("h_sy0", val=0.0)
-        self.set_input_defaults("h_w", val=0.005, units="m")
-        self.set_input_defaults("k_fes", val=0.9)
-        self.set_input_defaults("k_fillr", val=0.7)
-        self.set_input_defaults("k_fills", val=0.65)
-        self.set_input_defaults("k_s", val=0.2)
-        #self.set_input_defaults("m", val=3)
-        self.set_input_defaults("mu_0", val=np.pi * 4e-7, units="m*kg/s**2/A**2")
-        self.set_input_defaults("mu_r", val=1.06, units="m*kg/s**2/A**2")
-        self.set_input_defaults("p", val=3.0)
-        self.set_input_defaults("phi", val=np.deg2rad(90), units="rad")
-        #self.set_input_defaults("q1", val=6)
-        #self.set_input_defaults("q2", val=4)
-        self.set_input_defaults("ratio_mw2pp", val=0.7)
-        self.set_input_defaults("resist_Cu", val=1.8e-8 * 1.4, units="ohm/m")
-        self.set_input_defaults("sigma", val=40e3, units="Pa")
-        self.set_input_defaults("y_tau_p", val=1.0)
-        self.set_input_defaults("y_tau_pr", val=10.0 / 12)
-
-        # self.set_input_defaults('I_0', val=0.0, units='A')
-        # self.set_input_defaults('d_r', val=0.0, units='m')
-        # self.set_input_defaults('h_m', val=0.0, units='m')
-        # self.set_input_defaults('h_0', val=0.0, units ='m')
-        # self.set_input_defaults('h_s', val=0.0, units='m')
-        # self.set_input_defaults('len_s', val=0.0, units='m')
-        # self.set_input_defaults('n_r', val=0.0)
-        # self.set_input_defaults('rad_ag', val=0.0, units='m')
-        # self.set_input_defaults('t_wr', val=0.0, units='m')
-
-        # self.set_input_defaults('n_s', val=0.0)
-        # self.set_input_defaults('b_st', val=0.0, units='m')
-        # self.set_input_defaults('d_s', val=0.0, units='m')
-        # self.set_input_defaults('t_ws', val=0.0, units='m')
-
-        # self.set_input_defaults('rho_Copper', val=0.0, units='kg*m**-3')
-        # self.set_input_defaults('rho_Fe', val=0.0, units='kg*m**-3')
-        # self.set_input_defaults('rho_Fes', val=0.0, units='kg*m**-3')
-        # self.set_input_defaults('rho_PM', val=0.0, units='kg*m**-3')
-
-        # self.set_input_defaults('C_Cu',  val=0.0, units='USD/kg')
-        # self.set_input_defaults('C_Fe',  val=0.0, units='USD/kg')
-        # self.set_input_defaults('C_Fes', val=0.0, units='USD/kg')
-        # self.set_input_defaults('C_PM',  val=0.0, units='USD/kg')
-
-        # if genType.lower() in ['pmsg_outer']:
-        #    self.set_input_defaults('r_g',0.0, units ='m')
-        #    self.set_input_defaults('N_c',0.0)
-        #    self.set_input_defaults('b',0.0)
-        #    self.set_input_defaults('c',0.0)
-        #    self.set_input_defaults('E_p',0.0, units ='V')
-        #    self.set_input_defaults('h_yr', val=0.0, units ='m')
-        #    self.set_input_defaults('h_ys', val=0.0, units ='m')
-        #    self.set_input_defaults('h_sr',0.0,units='m',desc='Structural Mass')
-        #    self.set_input_defaults('h_ss',0.0, units ='m')
-        #    self.set_input_defaults('t_r',0.0, units ='m')
-        #    self.set_input_defaults('t_s',0.0, units ='m')
-
-        #    self.set_input_defaults('u_allow_pcent',0.0)
-        #    self.set_input_defaults('y_allow_pcent',0.0)
-        #    self.set_input_defaults('z_allow_deg',0.0,units='deg')
-        #    self.set_input_defaults('B_tmax',0.0, units='T')
-
-        #    self.set_input_defaults('P_mech', 0.0, units='W')
-        #    self.set_input_defaults('y_sh', units ='m')
-        #    self.set_input_defaults('theta_sh', 0.0, units='rad')
-        #    self.set_input_defaults('D_nose',0.0, units ='m')
-        #    self.set_input_defaults('y_bd', units ='m')
-        #    self.set_input_defaults('theta_bd', 0.0, units='rad')
-
-        # if genType.lower() in ['eesg','pmsg_arms','pmsg_disc']:
-        #    self.set_input_defaults('tau_p', val=0.0, units='m')
-        #    self.set_input_defaults('h_ys',  val=0.0, units='m')
-        #    self.set_input_defaults('h_yr',  val=0.0, units='m')
-        #    self.set_input_defaults('b_arm',   val=0.0, units='m')
-
-        # elif genType.lower() in ['scig','dfig']:
-        #    self.set_input_defaults('B_symax', val=0.0, units='T')
-        #    self.set_input_defaults('S_Nmax', val=-0.2)
-
-        # if topLevelFlag:
-        #    self.add_subsystem('ivc', ivc, promotes=['*'])
-
-        #    self.set_input_defaults('machine_rating', 0.0, units='W')
-        #    self.set_input_defaults('shaft_rpm', np.linspace(1.0, 10.0, n_pc), units='rpm')
-        #    self.set_input_defaults('rated_torque', 0.0, units='N*m')
-        #    self.set_input_defaults('D_shaft', val=0.0, units='m')
         self.set_input_defaults("E", val=210e9, units="Pa")
         self.set_input_defaults("G", val=81e9, units="Pa")
-        #    self.add_subsystem('sivc', sivc, promotes=['*'])
 
         # Easy Poisson ratio assuming isotropic
         self.add_subsystem(
-            "poisson", om.ExecComp("v = 0.5*E/G - 1.0", E={"units": "Pa"}, G={"units": "Pa"}), promotes=["*"]
+            "poisson",
+            om.ExecComp("poisson_ratio = 0.5*E/G - 1.0", E={"units": "Pa"}, G={"units": "Pa"}),
+            promotes=["*"],
         )
-
-        # Add generator design component and cost
-        if genType.lower() == "scig":
-            mygen = gm.SCIG
-
-        elif genType.lower() == "dfig":
-            mygen = gm.DFIG
-
-        elif genType.lower() == "eesg":
-            mygen = gm.EESG
-
-        elif genType.lower() == "pmsg_arms":
-            mygen = gm.PMSG_Arms
-
-        elif genType.lower() == "pmsg_disc":
-            mygen = gm.PMSG_Disc
-
-        elif genType.lower() == "pmsg_outer":
-            mygen = gm.PMSG_Outer
-
-        self.add_subsystem("generator", mygen(n_pc=n_pc), promotes=["*"])
+        self.add_subsystem("load", LoadFraction(n_pc=n_pc), promotes=["*"])
+        for name, component in design.components.items():
+            self.add_subsystem(name, component(n_pc=n_pc), promotes=["*"])
         self.add_subsystem("mofi", MofI(), promotes=["*"])
         self.add_subsystem("gen_cost", Cost(), promotes=["*"])
         self.add_subsystem("constr", Constraints(), promotes=["*"])
         self.add_subsystem("eff", PowerElectronicsEff(n_pc=n_pc), promotes=["*"])
+        performance = design.components["performance"]
+        self.add_subsystem(
+            "map",
+            EfficiencyMap(performance=performance, n_pc=n_pc, n_load=self.options["n_load"]),
+            promotes_inputs=[k for k in performance.INPUTS if k != "load_fraction"],
+            promotes_outputs=["map_load", "generator_efficiency_map"],
+        )

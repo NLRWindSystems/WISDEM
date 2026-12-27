@@ -728,12 +728,13 @@ components:
             b: 2.0
             c: 5.0
             N_c: 2
+            J_s: 3.39
             B_tmax: 1.9
             u_allow_pcent: 8.5
             y_allow_pcent: 1.0
             z_allow_deg: 0.05
             sigma: 60000.0
-            h_0: 0.05
+            h_0: 0.005
             C_Cu: 4.786
             C_Fe: 0.556
             C_Fes: 0.50139

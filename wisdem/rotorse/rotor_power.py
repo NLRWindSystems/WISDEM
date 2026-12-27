@@ -30,6 +30,7 @@ from wisdem.commonse.utilities import smooth_abs, smooth_min
 from wisdem.commonse.distribution import WeibullWithMeanCDF
 from wisdem.commonse.component import ExplicitComponent
 from wisdem.commonse.solvers import bracketed_newton
+from wisdem.drivetrainse.generator import N_LOAD
 
 logger = logging.getLogger("wisdem/weis")
 
@@ -218,6 +219,19 @@ class ComputePowerCurve(SparseJacobianComponent):
             units="rpm",
             desc="Low speed shaft RPM values at which the generator efficiency values are given",
         )
+        # The detailed generator models know the efficiency at any speed and power
+        self.n_load = N_LOAD if modeling_options.get("flags", {}).get("generator", False) else 0
+        if self.n_load > 0:
+            self.add_input(
+                "map_load",
+                val=np.zeros(self.n_load),
+                desc="Powers relative to rated power at which generator_efficiency_map is given",
+            )
+            self.add_input(
+                "generator_efficiency_map",
+                val=np.zeros(self.n_pc * self.n_load),
+                desc="Generator efficiency at each lss_rpm, for one power after the other. Replaces generator_efficiency if not zero",
+            )
 
         self.add_input(
             "r",
@@ -324,7 +338,7 @@ class ComputePowerCurve(SparseJacobianComponent):
         return (grid0 - grid0[0]) / (grid0[-1] - grid0[0])
 
     def _regulation(self, inputs, discrete_inputs):
-        """Wind speeds, rotor speed as a function of the wind speed, and drivetrain efficiency as a function of the rotor speed."""
+        """Wind speeds, rotor speed as a function of the wind speed, and drivetrain efficiency as a function of rotor speed and power."""
         one = lambda name: inputs[name][0]
 
         U = self._grid() * (one("v_max") - one("v_min")) + one("v_min")
@@ -360,10 +374,16 @@ class ComputePowerCurve(SparseJacobianComponent):
                 discrete_inputs["drivetrainType"],
                 np.zeros((self.n_pc - 1, 2)),
             )
-        driveEta = one("gearbox_efficiency") * gen_eff
-        return U, U_limit, speed, lss_rpm, driveEta, Rtip_cone
+        load = None
+        if self._has_map(inputs):
+            gen_eff, load = inputs["generator_efficiency_map"], inputs["map_load"]
+        driveEta = DrivetrainEfficiency(lss_rpm, one("gearbox_efficiency") * gen_eff, load, one("rated_power"))
+        return U, U_limit, speed, driveEta, Rtip_cone
 
-    def _operating_points(self, inputs, discrete_inputs, ccblade, U, U_limit, speed, lss_rpm, driveEta):
+    def _has_map(self, inputs):
+        return self.n_load > 0 and np.any(inputs["generator_efficiency_map"])
+
+    def _operating_points(self, inputs, discrete_inputs, ccblade, U, U_limit, speed, driveEta):
         """Pitch angles and rated conditions, and the object that finds them.
 
         They are found with real numbers, and kept because derivatives are asked for at the same inputs many times.
@@ -373,7 +393,7 @@ class ComputePowerCurve(SparseJacobianComponent):
         if self._solution is None or not np.array_equal(key, self._solution[0]):
             real = {k: np.real(inputs[k]) for k in inputs}
             ccblade = make_rotor(real, discrete_inputs) if np.iscomplexobj(U) else ccblade
-            search = _PowerCurve(ccblade.rotor, np.real(lss_rpm), np.real(driveEta), real)
+            search = _PowerCurve(ccblade.rotor, driveEta.real, real)
             search.speed = lambda U: np.real(speed(U))
             search.U_limit = np.real(U_limit)
             self._solution = key, search.find(np.real(U), self.fix_pitch_regI12, self.regulation_reg_III), search
@@ -422,10 +442,10 @@ class ComputePowerCurve(SparseJacobianComponent):
             )
         self.ccblade = make_rotor(inputs, discrete_inputs)
         one = lambda name: inputs[name][0]
-        U, U_limit, speed, lss_rpm, driveEta, Rtip_cone = self._regulation(inputs, discrete_inputs)
+        U, U_limit, speed, driveEta, Rtip_cone = self._regulation(inputs, discrete_inputs)
         tsr = one("tsr_operational")
         points, search = self._operating_points(
-            inputs, discrete_inputs, self.ccblade, U, U_limit, speed, lss_rpm, driveEta
+            inputs, discrete_inputs, self.ccblade, U, U_limit, speed, driveEta
         )
 
         found, i_rated = points["rated"] is not None, points["i_rated"]
@@ -434,7 +454,7 @@ class ComputePowerCurve(SparseJacobianComponent):
             # The points follow from equations, which give their derivatives
             if "slope" not in points:
                 search.find_slopes(points)
-            curve = _PowerCurve(self.ccblade.rotor, lss_rpm, driveEta, inputs)
+            curve = _PowerCurve(self.ccblade.rotor, driveEta, inputs)
             curve.speed, curve.U_limit = speed, U_limit
             max_T = None
             if points["unshaved"] is not None:
@@ -458,10 +478,10 @@ class ComputePowerCurve(SparseJacobianComponent):
 
         # ---- evaluate all points ----
         out = self.ccblade.rotor.evaluate(Uhub, Omega_rpm, pitch, coefficients="turbine")
-        eff = np.interp(Omega_rpm, lss_rpm, driveEta)
         T, Q, M, P_aero, Cp_aero, Ct_aero, Cq_aero, Cm_aero = [
             np.array(out[key]) for key in ["T", "Q", "Mb", "P", "CP", "CT", "CQ", "CMb"]
         ]
+        eff = driveEta(Omega_rpm, P_aero)
         P = P_aero * eff
         Cp = Cp_aero * eff
         if not found:  # a repeated point
@@ -524,6 +544,8 @@ class ComputePowerCurve(SparseJacobianComponent):
         limits = ["omega_max", "max_allowable_blade_tip_speed", "tsr_operational", "Rtip", "precone"]
         control = ["v_min", "v_max", "rated_power", "omega_min", "control_pitch", "min_pitch_limit", "peak_thrust_shaving"]
         drivetrain = ["gearbox_efficiency", "generator_efficiency", "lss_rpm"]
+        if self.n_load > 0:
+            drivetrain += ["map_load", "generator_efficiency_map"]
         blade = ["r", "chord", "theta", "precurve", "presweep", "presweepTip"] + ROTOR_SCALARS + ROTOR_TABLES
         everything = list(dict.fromkeys(limits + control + drivetrain + blade))
         outputs = [k for k in self._var_rel_names["output"] if k != "V_R25"]
@@ -533,7 +555,7 @@ class ComputePowerCurve(SparseJacobianComponent):
     def derivatives(self, inputs, discrete_inputs):
         ccblade = make_rotor(inputs, discrete_inputs)
         regulation = self._regulation(inputs, discrete_inputs)
-        points, search = self._operating_points(inputs, discrete_inputs, ccblade, *regulation[:5])
+        points, search = self._operating_points(inputs, discrete_inputs, ccblade, *regulation[:4])
         if "slope" not in points:
             search.find_slopes(points)
         found, i_rated = points["rated"] is not None, points["i_rated"]
@@ -571,9 +593,14 @@ class ComputePowerCurve(SparseJacobianComponent):
                     load.v + 1e-30j, 1.0, none, discrete_inputs["drivetrainType"], np.zeros((n_pc - 1, 2))
                 )
             gen_eff = load.map(eff.real, eff.imag / 1e-30)
-        lss_rpm, driveEta = Dual(regulation[3], lss_rpm.d), Dual(regulation[4], (x["gearbox_efficiency"] * gen_eff).d)
+        load = None
+        if self._has_map(inputs):
+            gen_eff, load = x["generator_efficiency_map"], x["map_load"]
+        values = regulation[3]
+        driveEta = Dual(values.efficiency, (x["gearbox_efficiency"] * gen_eff).d)
+        driveEta = DrivetrainEfficiency(Dual(values.rpm, lss_rpm.d), driveEta, load, P_rated)
 
-        curve = _PowerCurveDerivatives(RotorDerivatives(ccblade, x), lss_rpm, driveEta, P_rated, x["control_pitch"], x["min_pitch_limit"], speed, U_limit)
+        curve = _PowerCurveDerivatives(RotorDerivatives(ccblade, x), driveEta, P_rated, x["control_pitch"], x["min_pitch_limit"], speed, U_limit)
         max_T = None
         if points["unshaved"] is not None:
             U_rated, pitch_rated = curve.rated(points["unshaved"], None)
@@ -594,8 +621,8 @@ class ComputePowerCurve(SparseJacobianComponent):
         # ---- evaluate all points ----
         keys = ["T", "Q", "Mb", "P", "CP", "CT", "CQ", "CMb"]
         out = curve.rotor.evaluate(Uhub, Omega_rpm, pitch, keys, coefficients="turbine")
-        eff = interp(Omega_rpm, lss_rpm, driveEta)
         T, Q, M, P_aero, Cp_aero, Ct_aero, Cq_aero, Cm_aero = [out[k] for k in keys]
+        eff = driveEta(Omega_rpm, P_aero)
         P, Cp = P_aero * eff, Cp_aero * eff
         if not found:  # a repeated point
             i = np.minimum(all_points, n_pc - 2)
@@ -627,12 +654,55 @@ class ComputePowerCurve(SparseJacobianComponent):
         integral.d = integral.d + x["r"].apply(np.c_[np.zeros(n_pc), mean] - np.c_[mean, np.zeros(n_pc)]).d
         results["ax_induct_rotor"] = 2.0 * integral / (x["r"][-1] * x["r"][-1])
 
-        i = np.argmin(np.round(np.abs(Omega_rpm.v / 30.0 * np.pi * regulation[5] / Uhub.v - tsr.v), 8))
+        i = np.argmin(np.round(np.abs(Omega_rpm.v / 30.0 * np.pi * regulation[4] / Uhub.v - tsr.v), 8))
         flow = curve.rotor.loads(Uhub[i], Omega_rpm[i], pitch[i], U.constant(0.0), ["a", "ap", "alpha", "cl", "cd"])
         results.update(ax_induct_regII=flow["a"], tang_induct_regII=flow["ap"], aoa_regII=flow["alpha"])
         results.update(cl_regII=flow["cl"], cd_regII=flow["cd"], L_D=flow["cl"] / flow["cd"])
         results.update(Cp_regII=Cp_aero[i], Ct_regII=Ct_aero[i])
         return results
+
+
+class DrivetrainEfficiency:
+    """Efficiency from the rotor to the grid as a function of the rotor speed [rpm] and the power of the rotor.
+
+    It is given at some speeds, either for one power each or for several of them, which are relative to the rated power.  The
+    power relative to that at rated conditions finds the efficiency in the table, so that nothing has to be solved.  Outside
+    of the table the closest value holds.  All arguments are arrays, or `Dual` arrays for derivatives.
+    """
+
+    def __init__(self, rpm, efficiency, load, P_rated):
+        self.rpm, self.efficiency, self.load, self.P_rated = rpm, efficiency, load, P_rated
+
+    @property
+    def real(self):
+        return DrivetrainEfficiency(*(None if v is None else np.real(v) for v in vars(self).values()))
+
+    @staticmethod
+    def _locate(x, table):
+        """Entry of the table below x and the position between that and the next one."""
+        v, t = (y.v if isinstance(y, Dual) else np.real(y) for y in (x, table))
+        k = np.clip(np.searchsorted(t, v, side="right") - 1, 0, len(t) - 2)
+        width = table[k + 1] - table[k]
+        width = width + 1.0 * (t[k + 1] == t[k])
+        return k, (x - table[k]) / width * (1.0 * ((v >= t[0]) & (v <= t[-1]))) + 1.0 * (v > t[-1])
+
+    def __call__(self, rpm, P):
+        e, n = self.efficiency, 1 if self.load is None else len(self.load)
+        rpm, P = (y if isinstance(y, Dual) else np.ravel(y) for y in (rpm, P))
+        k, x = self._locate(rpm, self.rpm)
+        at_speed = lambda j: e[k * n + j] + (e[(k + 1) * n + j] - e[k * n + j]) * x
+        if self.load is None:
+            return at_speed(0)
+        j, y = self._locate(P * e[-1] / self.P_rated, self.load)
+        # The losses change nearly linearly with the power, unlike the efficiency
+        low, high = self.load[j] * (1.0 - y), self.load[j + 1] * y
+        return (at_speed(j) * low + at_speed(j + 1) * high) / (low + high)
+
+    def slopes(self, rpm, P):
+        """Values and derivatives in speed and power, with the mean of both sides at the entries of the table."""
+        h, H = 1e-6 * rpm, 1e-6 * self.P_rated
+        d_rpm = (self(rpm + h, P) - self(rpm - h, P)) / (2 * h)
+        return self(rpm, P), d_rpm, (self(rpm, P + H) - self(rpm, P - H)) / (2 * H)
 
 
 class _PowerCurve:
@@ -653,8 +723,8 @@ class _PowerCurve:
 
     H = 1e-4  # step in the pitch angle (deg) for the second derivatives of the power, from exact first ones
 
-    def __init__(self, rotor, lss_rpm, efficiency, inputs):
-        self.rotor, self.lss_rpm, self.efficiency = rotor, lss_rpm, efficiency
+    def __init__(self, rotor, efficiency, inputs):
+        self.rotor, self.efficiency = rotor, efficiency
         self.P_rated, self.fine_pitch = inputs["rated_power"][0], inputs["control_pitch"][0]
         limit = inputs["min_pitch_limit"][0]
         self.lowest = limit if np.real(limit) < np.real(self.fine_pitch) else self.fine_pitch
@@ -665,7 +735,7 @@ class _PowerCurve:
     def run(self, U, rpm, pitch):
         """Electrical power relative to rated power, and thrust."""
         res = self.rotor.evaluate(U, rpm, pitch)
-        res["P"] = res["P"] * np.interp(rpm, self.lss_rpm, self.efficiency) / self.P_rated
+        res["P"] = res["P"] * self.efficiency(rpm, res["P"]) / self.P_rated
         return res
 
     # ---- search with real numbers ----
@@ -673,14 +743,13 @@ class _PowerCurve:
         """As run, with the derivatives P_x, T_x in the pitch angle, and P_U, T_U in the wind speed along the control
         curve: the rotor speed changes with the wind speed unless it is at a limit."""
         res = self.rotor.evaluate(U, rpm, pitch, derivatives=True)
-        eff = np.interp(rpm, self.lss_rpm, self.efficiency) / self.P_rated
-        h = 1e-6 * rpm
-        d_eff = (np.interp(rpm + h, self.lss_rpm, self.efficiency) - np.interp(rpm - h, self.lss_rpm, self.efficiency)) / (2 * h)
+        eff, eff_rpm, eff_P = self.efficiency.slopes(rpm, res["P"])
+        change = (eff + res["P"] * eff_P) / self.P_rated  # of the electrical power with the power of the rotor
         d_rpm = np.where(self._optimal(U, rpm), rpm / U, 0.0)
-        res["P_x"], res["T_x"] = res.d["P", "pitch"] * eff, res.d["T", "pitch"]
-        res["P_U"] = (res.d["P", "U"] + res.d["P", "Omega"] * d_rpm) * eff + res["P"] * d_eff / self.P_rated * d_rpm
+        res["P_x"], res["T_x"] = res.d["P", "pitch"] * change, res.d["T", "pitch"]
+        res["P_U"] = (res.d["P", "U"] + res.d["P", "Omega"] * d_rpm) * change + res["P"] * eff_rpm / self.P_rated * d_rpm
         res["T_U"] = res.d["T", "U"] + res.d["T", "Omega"] * d_rpm
-        res["P"] = res["P"] * eff
+        res["P"] = res["P"] * eff / self.P_rated
         return res
 
     def _optimal(self, U, rpm):
@@ -936,14 +1005,14 @@ class _PowerCurveDerivatives:
     The same steps as _PowerCurve.differentiate_pitch and differentiate_rated, which do it for one direction.
     """
 
-    def __init__(self, rotor, lss_rpm, efficiency, P_rated, fine_pitch, lowest, speed, U_limit):
-        self.rotor, self.lss_rpm, self.efficiency, self.P_rated = rotor, lss_rpm, efficiency, P_rated
+    def __init__(self, rotor, efficiency, P_rated, fine_pitch, lowest, speed, U_limit):
+        self.rotor, self.efficiency, self.P_rated = rotor, efficiency, P_rated
         self.fine_pitch, self.lowest, self.speed, self.U_limit = fine_pitch, lowest, speed, U_limit
 
     def run(self, U, rpm, pitch):
         """Electrical power relative to rated power, and thrust."""
         res = self.rotor.evaluate(U, rpm, pitch, ["P", "T"])
-        res["P"] = res["P"] * interp(rpm, self.lss_rpm, self.efficiency) / self.P_rated
+        res["P"] = res["P"] * self.efficiency(rpm, res["P"]) / self.P_rated
         return res
 
     def pitch(self, U, rpm, pitch, kind, slope, max_T):
