@@ -42,7 +42,7 @@ def pytest_configure(config):  # noqa: D103
     # If both, run them all; if neither skip any modifications; otherwise run just the
     # appropriate subset
     if integration and unit:
-        config.args = unit_tests + regression_tests
+        config.args = unit_tests + integration_tests
     elif integration:
         config.args = integration_tests
     elif unit:

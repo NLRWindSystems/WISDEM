@@ -6,6 +6,16 @@ import wisdem.commonse.utilities as util
 from wisdem.commonse.component import ExplicitComponent
 
 
+def tower_frequencies(flags):
+    """Name of the natural frequencies of the tower on its substructure.
+
+    The model of a jacket has the tower only as a mass, so that jackets use the frequencies of a tower with a fixed base.
+    """
+    if flags["floating"]:
+        return "floatingse.structural_frequencies"
+    if flags["monopile"]:
+        return "fixedse.structural_frequencies"
+    return "towerse.tower.structural_frequencies"
 
 
 class TowerModes(ExplicitComponent):

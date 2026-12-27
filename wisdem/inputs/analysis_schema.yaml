@@ -1171,7 +1171,7 @@ properties:
                             flag: *flag
                     frequency_1: &towfreq1
                         type: object
-                        description: Targeted range for tower first frequency constraint.  Since first and second frequencies are generally the same for the tower, this usually governs the second frequency as well (both fore-aft and side-side first frequency)
+                        description: Targeted range for tower first frequency constraint.  Since first and second frequencies are generally the same for the tower, this usually governs the second frequency as well (both fore-aft and side-side first frequency).  The frequency is that of the tower on its monopile or floating platform; with a jacket it is that of a tower with a fixed base.
                         default: {}
                         properties:
                             flag: *flag

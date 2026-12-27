@@ -12,65 +12,12 @@ import wisdem.commonse.utilization_dnvgl as util_dnvgl
 import wisdem.commonse.utilization_eurocode as util_euro
 import wisdem.commonse.utilization_constraints as util_con
 from wisdem.commonse import eps, gravity
-from wisdem.commonse.wind_wave_drag import CylinderEnvironment
-from wisdem.commonse.akima import Akima
+from wisdem.commonse.wind_wave_drag import CylinderEnvironment, rectangular_Ca
 from wisdem.commonse.component import STEP, ExplicitComponent, MatrixFreeComponent
 
 NULL = -9999
 NREFINE_DEFAULT = 1
 GHOST_SIZE = 1e-2  # diameter or side length (m) of the stiff connections inside of joints, which are not real structure
-
-# For rectangular
-# This assumes that the Ca only depends on the aspect ratio
-# Reference Brennen An internet bool on fluid dynamics
-AR_pt = [
-    0,
-    0.025,
-    0.111,
-    0.298,
-    0.676,
-    1.478,
-    3.555,
-    9.007,
-    40.03
-]
-
-ca_AR_pt = [
-    1.0,
-    1.05,
-    1.16,
-    1.29,
-    1.42,
-    1.65,
-    2.0,
-    2.5,
-    3.5
-]
-
-ca_AR_spline = Akima(AR_pt, ca_AR_pt, delta_x=0.0)  # exact akima because control points do not change
-
-
-def rectangular_Ca(AR):
-    """Drag coefficient for a rectangular cylinder.
-
-    Parameters
-    ----------
-    AR : array_like
-        Aspect ratio
-
-    Returns
-    -------
-    ca : array_like
-        drag coefficient (normalized by frontal project area)
-
-    """
-
-    ca = np.zeros_like(AR)
-    dca_dAR = np.zeros_like(AR)
-    idx = AR > 0
-    ca[idx], dca_dAR[idx], _, _ = ca_AR_spline.interp(AR)
-
-    return ca, dca_dAR
 
 def make_float(x):
     #return x if isinstance(x, float) else np.scalar(x[0])
@@ -3476,7 +3423,6 @@ class CylinderPostFrame(ExplicitComponent):
         self.add_input("section_rho", np.zeros(n_full - 1), units="kg/m**3")
         self.add_input("section_E", np.zeros(n_full - 1), units="Pa")
         self.add_input("section_G", np.zeros(n_full - 1), units="Pa")
-        self.add_input("section_L", np.zeros(n_full - 1), units="m")
 
         # Processed Frame3DD/OpenFAST outputs
         self.add_input("cylinder_Fz", val=np.zeros((n_full - 1, n_dlc)), units="N")

@@ -13,7 +13,7 @@ from wisdem.drivetrainse.drive_components import ElasticRNA
 from wisdem.fixed_bottomse.monopile import MonopileSE, MonopileSEPerf, MonopileSEProp
 from wisdem.glue_code.gc_WT_DataStruc import WindTurbineOntologyOpenMDAO
 from wisdem.nrelcsm.nrel_csm_cost_2015 import Turbine_CostsSE_2015
-from wisdem.commonse.turbine_constraints import TurbineConstraints
+from wisdem.commonse.turbine_constraints import TurbineConstraints, tower_frequencies
 from wisdem.plant_financese.plant_finance import PlantFinance
 from wisdem.landbosse.landbosse_omdao.landbosse import LandBOSSE
 from wisdem.commonse.component import ExplicitComponent
@@ -106,9 +106,6 @@ class WT_RNTA(om.Group):
         if modeling_options["flags"]["tower"]:
             self.add_subsystem("towerse", TowerSEPerf(modeling_options=modeling_options))
 
-        if modeling_options["flags"]["blade"] and modeling_options["flags"]["tower"]:
-            self.add_subsystem("tcons", TurbineConstraints(modeling_options=modeling_options))
-
         if modeling_options["flags"]["monopile"]:
             self.add_subsystem("fixedse", MonopileSEPerf(modeling_options=modeling_options))
 
@@ -117,6 +114,10 @@ class WT_RNTA(om.Group):
 
         elif modeling_options["flags"]["floating"]:
             self.add_subsystem("floatingse", FloatingSE(modeling_options=modeling_options))
+
+        # After the substructures, because it uses their frequencies
+        if modeling_options["flags"]["blade"] and modeling_options["flags"]["tower"]:
+            self.add_subsystem("tcons", TurbineConstraints(modeling_options=modeling_options))
 
         if modeling_options["flags"]["costs"]:
             self.add_subsystem("tcc", Turbine_CostsSE_2015(verbosity=modeling_options["General"]["verbosity"]))
@@ -788,10 +789,7 @@ class WT_RNTA(om.Group):
             self.connect("drivetrain.distance_tt_hub", "tcons.distance_tt_hub")
             self.connect("high_level_tower_props.tower_ref_axis", "tcons.ref_axis_tower")
             self.connect("tower.diameter", "tcons.outer_diameter_full")
-            if modeling_options["flags"]["floating"]:
-                self.connect("floatingse.structural_frequencies", "tcons.tower_freq", src_indices=[0])
-            else:
-                self.connect("towerse.tower.structural_frequencies", "tcons.tower_freq", src_indices=[0])
+            self.connect(tower_frequencies(modeling_options["flags"]), "tcons.tower_freq", src_indices=[0])
             self.connect("configuration.n_blades", "tcons.blade_number")
             self.connect("rotorse.rp.powercurve.rated_Omega", "tcons.rated_Omega")
 

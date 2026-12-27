@@ -48,7 +48,7 @@ class TestDrag(unittest.TestCase):
         area = 2 * r
         D = q * area * cd
 
-        Fi = rho * A * np.pi * r * r
+        Fi = 2.0 * rho * A * np.pi * r * r  # inertia coefficient of 1 + ca_usr
         Fp = Fi + D
 
         self.wave.compute(self.params, self.unknowns)
@@ -72,7 +72,7 @@ class TestDrag(unittest.TestCase):
         area = 2 * r
         D = q * area * 2.0
 
-        Fi = rho * A * np.pi * r * r
+        Fi = 2.0 * rho * A * np.pi * r * r  # inertia coefficient of 1 + ca_usr
         Fp = Fi + D
         self.wave.compute(self.params, self.unknowns)
         npt.assert_equal(self.unknowns["waveLoads_Px"], Fp)
@@ -143,6 +143,24 @@ class TestDrag(unittest.TestCase):
         """The interpolation goes through the data."""
         cd, _ = wwd.rectangular_cylinderDrag(np.array([0.5, 1.0, 2.0]))
         npt.assert_allclose(cd, [1.4, 2.0, 2.2])
+
+    def test_rectangle_wave(self):
+        """Turning a rectangle and the waves by 90 degrees gives the same load, and squares have an inertia coefficient of 2.19."""
+
+        def loads(beta, a, b, **inputs):
+            prob = om.Problem(reports=False)
+            prob.model.add_subsystem("comp", wwd.RectangularCylinderWaveDrag(nPoints=1), promotes=["*"])
+            prob.setup()
+            for k, v in dict(U=3.0, rho_water=1000.0, beta_wave=beta, a=a, b=b, **inputs).items():
+                prob.set_val(k, v)
+            prob.run_model()
+            return prob.get_val("waveLoads_Px")[0], prob.get_val("waveLoads_Py")[0]
+
+        for user in ({}, dict(ca_usr=0.7, cay_usr=0.7, cd_usr=1.1, cdy_usr=1.1)):
+            npt.assert_allclose(loads(0.0, 4.0, 9.0, A=2.0, **user)[0], loads(90.0, 9.0, 4.0, A=2.0, **user)[1])
+        npt.assert_allclose(loads(90.0, 9.0, 4.0, A=0.0, cdy_usr=1.1)[1], 0.5 * 1000.0 * 3.0**2 * 1.1 * 9.0)
+        square = loads(0.0, 5.0, 5.0, A=2.0)[0] - loads(0.0, 5.0, 5.0, A=0.0)[0]
+        npt.assert_allclose(square / (1000.0 * 25.0 * 2.0), 2.19, atol=0.01)
 
     def test_drag_derivs(self):
         """Coefficients from the user and from the Reynolds number or the aspect ratio, for all components."""

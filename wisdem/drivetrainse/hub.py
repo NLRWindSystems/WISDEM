@@ -573,7 +573,7 @@ class Hub_Adder(ExplicitComponent):
         # Mass and cost totals
         m_total = m_pitch + m_hub + m_spin
         coeff = 1.0 if np.real(m_user) == 0.0 else m_user / m_total
-        c_total = coeff * inputs["pitch_cost"] + inputs["hub_cost"] + inputs["spinner_cost"]
+        c_total = coeff * (inputs["pitch_cost"] + inputs["hub_cost"] + inputs["spinner_cost"])
 
         # CofM total
         cm_total = ((m_pitch + m_hub) * cm_hub + m_spin * cm_spin) / m_total
@@ -600,8 +600,8 @@ class Hub_Adder(ExplicitComponent):
     def setup_partials(self):
         parts = ["pitch_mass", "hub_mass", "spinner_mass"]
         self.declare_partials("hub_system_mass", parts + ["hub_system_mass_user"])
-        self.declare_partials("hub_system_cost", ["hub_cost", "spinner_cost"], val=1.0)
-        self.declare_partials("hub_system_cost", parts + ["pitch_cost", "hub_system_mass_user"])
+        costs = ["pitch_cost", "hub_cost", "spinner_cost"]
+        self.declare_partials("hub_system_cost", parts + costs + ["hub_system_mass_user"])
         self.declare_partials("hub_system_cm", parts + ["hub_cm", "spinner_cm", "hub_system_cm_user"])
         self.declare_partials(
             "hub_system_I", parts + ["hub_cm", "spinner_cm", "hub_system_mass_user", "hub_system_cm_user"],
@@ -634,10 +634,12 @@ class Hub_Adder(ExplicitComponent):
         for k, v in dcm.items():
             partials["hub_system_cm", k] = v
 
+        cost = sum(inputs[k + "_cost"][0] for k in parts)
         for k, v in dcoeff.items():
-            partials["hub_system_cost", k] = v * inputs["pitch_cost"][0]
+            partials["hub_system_cost", k] = v * cost
             partials["hub_system_mass", k] = float(scaled) if k == "hub_system_mass_user" else float(not scaled)
-        partials["hub_system_cost", "pitch_cost"] = coeff
+        for k in parts:
+            partials["hub_system_cost", k + "_cost"] = coeff
 
         # The offsets along the shaft add inertia about y and z
         across = np.array([0.0, 1.0, 1.0, 0.0, 0.0, 0.0])

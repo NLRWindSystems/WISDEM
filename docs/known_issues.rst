@@ -10,6 +10,8 @@ General issues
 --------------
 All components of WISDEM provide derivatives, see :ref:`derivatives`.  LandBOSSE, ORBIT, WOMBAT and MoorPy are differentiated numerically, and rounded numbers inside of the first three (such as numbers of vessels or trucks) make their derivatives approximate.
 
+WOMBAT simulates random failures.  A wind farm layout that is 0.1% larger changes the order of the repairs, and with it the operating costs by up to 3%.  Gradients with ``derivatives: partials`` therefore take the positions of the turbines in WOMBAT as fixed.  With ``derivatives: finite_difference`` these jumps are part of the gradient, so that it is not reliable for design variables that change the layout, such as the rotor diameter.
+
 The option ``maxtime`` of the NLopt optimizers is only checked in whole seconds on Windows, because NLopt reads the time that way there.
 
 Many duplicate variables and names exist within WISDEM. The naming should be consistent throughout and data not duplicated. Many variable names can be changed for clarity.

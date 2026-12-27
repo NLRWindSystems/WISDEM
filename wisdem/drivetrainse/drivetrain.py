@@ -328,7 +328,8 @@ class DrivetrainSE(om.Group):
                 self.linear_solver = lbgs = om.LinearBlockGS()
                 self.nonlinear_solver = nlbgs = om.NonlinearBlockGS()
                 nlbgs.options["maxiter"] = 3
-                nlbgs.options["atol"] = nlbgs.options["atol"] = 1e-2
+                nlbgs.options["atol"] = 1e-2
+                nlbgs.options["rtol"] = 1e-8
                 nlbgs.options["iprint"] = 0
             else:
                 self.connect("hss_rpm", "generator.shaft_rpm")

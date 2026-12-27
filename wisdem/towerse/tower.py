@@ -735,7 +735,6 @@ class TowerSEPerf(om.Group):
                 "section_rho",
                 "section_E",
                 "section_G",
-                "section_L",
                 "qdyn",
                 ("bending_height", "tower_height"),
             ],

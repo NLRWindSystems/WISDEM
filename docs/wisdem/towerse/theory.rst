@@ -34,6 +34,8 @@ With that assumption the two remaining forces per unit length are given as
 
 .. math:: {{F_d}^\prime_{max}} = \frac{1}{2} \rho_{water} U_{current}^2 c_d  d
 
+The inertia coefficient is :math:`c_m = 1 + c_a`.  The added mass coefficient :math:`c_a` (``ca_usr``) is 1 by default, so that :math:`c_m = 2`.  The diffraction of waves by monopiles with a large diameter relative to the wave length, which reduces :math:`c_m`, is not included.
+
 The calculation of the resulting drag is separated from the actual velocity distributions, which are handled in the commonse.environment module.
 The environment model provides default implementations for power-law wind profiles, logarithmic-law wind profiles, and linear wave theory.
 The stiffness of the soil around a monopile is described in the next section.
@@ -107,6 +109,7 @@ Mode Shapes of a Tower on a Monopile
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 If the model has a monopile and a tower, natural frequencies and mode shapes come from both together, with the boundary conditions of the monopile, so the base of the tower moves and rotates.
+The frequency constraints of the tower use these frequencies too.  For a floating turbine they use the frequencies of the tower on the platform, and for a land-based turbine or a jacket those of a tower with a fixed base.
 For the polynomials of the tower, the displacement and the rotation of its base are removed first, because the polynomials of ElastoDyn start at :math:`x^2` and describe a shape without displacement and slope at the base.
 
 .. bibliography:: ../../references.bib

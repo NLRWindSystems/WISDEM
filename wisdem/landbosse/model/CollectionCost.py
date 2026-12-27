@@ -1183,7 +1183,7 @@ class ArraySystem(CostModule):
         num_turb_full_string = int(output_dict["total_turb_per_string"])
         num_turb_partial_string = int(output_dict["num_leftover_turb"])
         turbine_distance_m = input_dict["turbine_spacing_rotor_diameters"] * input_dict["rotor_diameter_m"]
-        row_distance_m = input_dict["row_spacing_rotor_diameters"]
+        row_distance_m = input_dict["row_spacing_rotor_diameters"] * input_dict["rotor_diameter_m"]
 
         total_strings = num_full_strings + num_partial_strings
         turbines_x = np.full(

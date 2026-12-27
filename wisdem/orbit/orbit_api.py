@@ -814,6 +814,8 @@ class OrbitWisdem(MatrixFreeComponent):
         outputs["installation_capex"] = project.installation_capex
         outputs["capacity"] = project.capacity
         if "ArraySystemDesign" in project.phases:
-            discrete_outputs["layout"] = project.phases["ArraySystemDesign"].create_layout_df()
+            layout = project.phases["ArraySystemDesign"].create_layout_df()
+            layout[["longitude", "latitude"]] *= 1000.0  # km to m, for WOMBAT
+            discrete_outputs["layout"] = layout
         elif "CustomArraySystemDesign" in project.phases:
             discrete_outputs["layout"] = project.phases["CustomArraySystemDesign"].create_layout_df()

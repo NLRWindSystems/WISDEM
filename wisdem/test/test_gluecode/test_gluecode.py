@@ -54,7 +54,7 @@ def test_15MW(no_wombat_model_file, subtests):
         assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
             68233.0936092383, abs=1
         )  # new value: improved interpolation
-        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(73.16050426430054, abs=1.0)
+        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(71.31998439201831, abs=1.0)
         assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(22.970252, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(144.386, abs=0.001)
 
@@ -81,7 +81,7 @@ def test_3p4MW(no_wombat_model_file, subtests):
         assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
             14534.711602944584, abs=0.1
         )  # new value: improved interpolation
-        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(36.73124918166748, abs=0.1)
+        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(36.978541065978014, abs=0.1)
         assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(7.680387, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(107.563, abs=0.001)
 

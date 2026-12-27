@@ -87,8 +87,9 @@ per unit length (:math:`dF(z)`) takes the form,
    \label{eqn:morison}
      dF(z) = \frac{\pi d^2(z)}{4} \rho_w C_m \dot{U}_w(z)dz + \frac{1}{2} \rho_w U_w^2(z) d(z) c_d(Re)dz\quad,
 
-where :math:`C_m` is the added mass coefficient (assumed to be
-:math:`C_m=2`), :math:`U_w(z)` is the current speed as a function of
+where :math:`C_m = 1 + C_a` is the inertia coefficient with the added mass
+coefficient :math:`C_a` (``Ca`` in the windIO file, with the default
+:math:`C_a=1`, so that :math:`C_m=2`), :math:`U_w(z)` is the current speed as a function of
 height, :math:`\dot{U}_w(z)` is the acceleration as a function of
 height, and the Reynolds number is computed by substituting in the
 appropriate properties for water,

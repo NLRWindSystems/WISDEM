@@ -136,6 +136,30 @@ class TestTowerOnMonopile(unittest.TestCase):
                 npt.assert_allclose(poly / np.max(np.abs(poly)), bend / bend[-1] / np.max(np.abs(bend / bend[-1])), atol=0.02)
 
 
+class TestFrequencyConstraint(unittest.TestCase):
+    def constraints(self, tower, monopile):
+        """Limits by name, for a tower on a monopile with these ranges of frequency_1 (None: no constraint)."""
+        files = [os.path.join(examples, CASES["monopile"][0], f) for f in CASES["monopile"][1:]]
+        turbine, modeling, analysis = WindTurbineOntologyPython(*files).get_input_data()
+        for part, limits in (("tower", tower), ("monopile", monopile)):
+            option = analysis["constraints"][part]["frequency_1"]
+            option["flag"] = limits is not None
+            if limits is not None:
+                option["lower_bound"], option["upper_bound"] = limits
+        p = om.Problem(model=om.Group(), reports=False)
+        PoseOptimization(turbine, modeling, analysis).set_constraints(p)
+        return {k: (v["lower"], v["upper"]) for k, v in p.model._static_responses.items() if "frequencies" in k}
+
+    def testRanges(self):
+        """The tower and the monopile have the same frequency, and one constraint with the range that satisfies both."""
+        name = "fixedse.structural_frequencies"
+        self.assertEqual(self.constraints((0.13, 0.4), None), {name: (0.13, 0.4)})
+        self.assertEqual(self.constraints(None, (0.1, 0.2)), {name: (0.1, 0.2)})
+        self.assertEqual(self.constraints((0.13, 0.4), (0.1, 0.2)), {name: (0.13, 0.2)})
+        with self.assertRaises(ValueError):
+            self.constraints((0.3, 0.4), (0.1, 0.2))
+
+
 class TestOption(unittest.TestCase):
     def testUsesPartials(self):
         class Derived(PoseOptimization):  # as in WEIS, whose components may have no derivatives

@@ -216,7 +216,7 @@ class TestHub(unittest.TestCase):
 
     def testAdderOverrides(self):
         inputs = {
-            "pitch_mass": 1e3, "hub_mass": 3e3, "spinner_mass": 1e3, "pitch_cost": 0.0, "hub_cost": 5.0, "spinner_cost": 6.0,
+            "pitch_mass": 1e3, "hub_mass": 3e3, "spinner_mass": 1e3, "pitch_cost": 4.0, "hub_cost": 5.0, "spinner_cost": 6.0,
             "hub_cm": 2.0, "spinner_cm": 3.0, "hub_system_mass_user": 1e4, "hub_system_cm_user": 0.0,
         }  # fmt: skip
         inputs = {k: np.array([v]) for k, v in inputs.items()}
@@ -227,6 +227,7 @@ class TestHub(unittest.TestCase):
         # The mass is scaled, which does not move its centre
         adder.compute(inputs, outputs)
         self.assertAlmostEqual(outputs["hub_system_mass"], 1e4)
+        self.assertAlmostEqual(outputs["hub_system_cost"][0], 2 * (4.0 + 5.0 + 6.0))
         self.assertAlmostEqual(outputs["hub_system_cm"], 2.2)
         np.testing.assert_almost_equal(outputs["hub_system_I"], 2 * (4e3 * 0.2**2 + 1e3 * 0.8**2) * np.r_[0, 1, 1, 0, 0, 0])
 

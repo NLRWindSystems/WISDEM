@@ -1,5 +1,8 @@
 """Provides WISDEM's WOMBAT API."""
 
+from copy import deepcopy
+from uuid import uuid4
+
 import openmdao.api as om
 
 from wisdem.commonse.component import MatrixFreeComponent
@@ -35,7 +38,12 @@ class Wombat(om.Group):
 
 
 class WombatWisdem(MatrixFreeComponent):
-    """WOMBAT-WISDEM Fixed Substructure API."""
+    """WOMBAT-WISDEM Fixed Substructure API.
+
+    Gradients take the positions of the turbines as fixed.  WOMBAT simulates random failures, and a layout that is 0.1%
+    larger changes their order and with it the costs by up to 3%, more than any effect of the distances.  A derivative
+    with respect to the layout would be noise.  The costs themselves do use the current layout.
+    """
 
     derivative_method = "fd"  # the model rounds and works with tables, so that complex step is not possible
     fd_step = 1e-3
@@ -672,7 +680,9 @@ class WombatWisdem(MatrixFreeComponent):
 
     def create_layout(self, inputs, outputs, discrete_inputs, discrete_outputs):
         """Creates the WOMBAT layout DataFrame from the ORBIT outputs."""
-        layout = discrete_inputs["layout"]
+        layout = discrete_inputs["layout"].copy()
+        # In whole meters: even rounding errors, which depend on the computer, change the order of the simulated events
+        layout[["longitude", "latitude"]] = layout[["longitude", "latitude"]].astype(float).round()
         layout[["type", "subassembly", "upstream_cable"]] = ["turbine", "base_turbine", "base_array"]
         layout.loc[layout.id.isin(layout.substation_id), ["type", "subassembly", "upstream_cable"]] = [
             "substation",
@@ -685,7 +695,12 @@ class WombatWisdem(MatrixFreeComponent):
         """Creates the WOMBAT configuration file."""
 
         scenario = self.options["scenario"]
-        config = self._wombat_config
+        # The next lines change the costs of the defaults, so that every evaluation needs its own copy
+        weather = self._wombat_config["weather"]
+        config = deepcopy({k: v for k, v in self._wombat_config.items() if k != "weather"})
+        config["weather"] = weather
+        # WOMBAT names its log files after the project and the time in seconds
+        config["name"] = f"{config['name']}_{uuid4().hex}"
         config["layout"] = self.create_layout(inputs, outputs, discrete_inputs, discrete_outputs)
         config["workday_start"] = discrete_inputs["workday_start"]
         config["workday_end"] = discrete_inputs["workday_end"]
@@ -695,10 +710,6 @@ class WombatWisdem(MatrixFreeComponent):
         start = None if start == "None" else start
         if start is not None:
             config["maintenance_start"] = f'{start}/{config["start_year"]}'
-
-        start = discrete_inputs["non_operational_start"]
-        start = None if start == "None" else start
-        config["non_operational_start"] = start
 
         start = discrete_inputs["non_operational_start"]
         start = None if start == "None" else start
@@ -959,6 +970,12 @@ class WombatWisdem(MatrixFreeComponent):
 
     def setup_partials(self):
         self.declare_partials("*", "*")  # by finite differences, see MatrixFreeComponent
+
+    def _get_missing_partials(self, missing):
+        """Tell OpenMDAO that no derivatives pass through the layout, which stops with an error otherwise."""
+        super()._get_missing_partials(missing)
+        outputs = [f"{self.pathname}.{name}" for name in self._var_rel_names["output"]]
+        missing.setdefault(self.pathname, set()).update((of, f"{self.pathname}.layout") for of in outputs)
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         """Creates and runs the project, then gathers the results."""
