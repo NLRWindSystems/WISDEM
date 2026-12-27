@@ -40,8 +40,7 @@ if opt_flag:
     # Choose the optimizer to use
     prob.driver = om.ScipyOptimizeDriver()
     prob.driver.options["optimizer"] = "SLSQP"
-    prob.driver.options["tol"] = 1e-2
-    prob.driver.options["maxiter"] = 5
+    prob.driver.options["tol"] = 1e-5
 
     # Add objective
     prob.model.add_objective("nacelle_mass", scaler=1e-6)
@@ -143,7 +142,7 @@ prob["bear1.D_shaft"] = 2.2
 prob["bear2.D_shaft"] = 2.2
 prob["shaft_deflection_allowable"] = 1e-4
 prob["shaft_angle_allowable"] = 1e-3
-prob["stator_deflection_allowable"] = 1e-4
+prob["stator_deflection_allowable"] = 1e-3
 prob["stator_angle_allowable"] = 1e-3
 # ---
 

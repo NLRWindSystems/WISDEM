@@ -906,6 +906,19 @@ class TestDirectStructure(unittest.TestCase):
                 npt.assert_allclose((p["base_M"] - M0)[:, 0], np.cross(cm, [0.0, 0.0, -gravity]), atol=1e-5)
                 npt.assert_allclose(p["rna_cm"], cm, atol=1e-6)
 
+    def testAxisAngle(self):
+        """The tilt of the axis is a magnitude, without the rotation about the axis that the torque causes."""
+        for upwind in (True, False):
+            R, dR = ds.tilt_rotation(6.0, upwind)
+            disp = np.zeros((3, 6))
+            disp[:, 3:] = np.array([[1.0, 0.0, 0.0], [1.0, -3e-3, 0.0], [0.0, 3e-3, -4e-3]]) @ R.T
+            npt.assert_allclose(ds.axis_angle(disp, R[:, 0]), [0.0, 3e-3, 5e-3], atol=1e-12)
+            ddisp = np.random.default_rng(0).uniform(-1.0, 1.0, (6, 1))
+            h = 1e-6
+            ends = [ds.axis_angle(disp[2] + d * ddisp[:, 0], ds.tilt_rotation(6.0 + d, upwind)[0][:, 0]) for d in (h, -h)]
+            expected = (ends[0] - ends[1]) / (2 * h)
+            npt.assert_allclose(ds.axis_angle_derivative(disp[2], ddisp, R[:, 0], dR[:, 0]), expected, rtol=1e-6)
+
     def testLoadCases(self):
         """Several load cases give the results of each of them alone, and the largest deflections of all."""
         F, M = 1e6 * np.array([[1.0, 0.2], [0.1, -0.3], [-0.5, 0.1]]), 1e6 * np.array([[5.0, 1.0], [1.0, 2.0], [-2.0, 1.0]])

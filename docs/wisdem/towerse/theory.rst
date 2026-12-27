@@ -105,11 +105,11 @@ Before, the soil was represented by springs for the stiffness of the whole found
 The stiffness therefore grew with the number of nodes, and natural frequencies with it.
 The present model does not have this error. Natural frequencies are lower than before in the cases compared: by about 2% for the IEA 15 and 22 MW turbines.
 
-Mode Shapes of a Tower on a Monopile
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Mode Shapes of a Tower on a Monopile or Jacket
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-If the model has a monopile and a tower, natural frequencies and mode shapes come from both together, with the boundary conditions of the monopile, so the base of the tower moves and rotates.
-The frequency constraints of the tower use these frequencies too.  For a floating turbine they use the frequencies of the tower on the platform, and for a land-based turbine or a jacket those of a tower with a fixed base.
+If the model has a monopile or a jacket, and a tower, natural frequencies and mode shapes come from both together, with the boundary conditions of the monopile or with the feet of the jacket fixed, so the base of the tower moves and rotates.
+The frequency constraints of the tower use these frequencies too.  For a floating turbine they use the frequencies of the tower on the platform, and for a land-based turbine those of a tower with a fixed base.
 For the polynomials of the tower, the displacement and the rotation of its base are removed first, because the polynomials of ElastoDyn start at :math:`x^2` and describe a shape without displacement and slope at the base.
 
 .. bibliography:: ../../references.bib

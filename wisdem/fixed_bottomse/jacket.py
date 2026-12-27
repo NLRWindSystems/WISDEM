@@ -11,12 +11,13 @@ import openmdao.api as om
 
 import wisdem.commonse.manufacturing as manu
 import wisdem.commonse.cross_sections as cs
+import wisdem.commonse.cylinder_member as mem
 import wisdem.commonse.utilization_dnvgl as util_dnvgl
 import wisdem.commonse.utilization_constraints as util_con
 from wisdem.commonse import NFREQ, gravity
 from wisdem.commonse.component import STEP, ExplicitComponent
-from wisdem.commonse.frame import SECTION, Links, frame_model, mass_about_node
-from wisdem.fixed_bottomse.monopile import FORCES, lateral_partials
+from wisdem.commonse.frame import SECTION, Links, ModeShapes, frame_model, linear_loads, mass_about_node
+from wisdem.fixed_bottomse.monopile import FORCES, SECTION_INPUTS, lateral_partials
 
 
 class PreDiscretization(ExplicitComponent):
@@ -167,12 +168,24 @@ class ComputeJacketNodes(ExplicitComponent):
         partials["constr_diam_consistency", "r_head"] = -inputs["tower_base_diameter"] / r_head**2
 
 
+def tower_nodes(modeling_options):
+    """Number of nodes of the tower on the jacket, or 0 without a tower."""
+    if not modeling_options.get("flags", {}).get("tower", False):
+        return 0
+    opt = modeling_options["WISDEM"]["TowerSE"]
+    return mem.get_nfull(opt["n_height"], nref=opt["n_refine"])
+
+
 class ComputeFrame3DD(ExplicitComponent):
     """
-    Static and modal analysis of the jacket with gradframe, under the loads of the tower.
+    Static and modal analysis of the jacket with gradframe, together with the tower if the model has one.
 
     The nodes of the frame are those of the legs, those of the bays, the crossings
-    of the braces, and the ghost node, in this order.
+    of the braces, and the ghost node, in this order.  The nodes of the tower above
+    its base follow; its base is the ghost node.  The loads and the mass of the RNA
+    then act at the top of the tower, and the turbine_ inputs are not used.  Without
+    a tower, those act at the ghost node.  Outputs by node or element are for the
+    jacket only.
 
     There are n_legs "ghost" members at the top of the jacket structure to connect
     to a ghost node that receives the turbine F and M values. These members are
@@ -180,6 +193,7 @@ class ComputeFrame3DD(ExplicitComponent):
     stress, and buckling calculations.
     """
 
+    FAMILIES = ("fore_aft", "side_side", "torsion")
     GHOST = {"E": 1.0e8, "G": 1.0e8, "sigma_y": 1.0e6}  # factors on the material of the ghost members
 
     def initialize(self):
@@ -219,6 +233,24 @@ class ComputeFrame3DD(ExplicitComponent):
         self.add_input("turbine_mass", val=0.0, units="kg")
         self.add_input("turbine_cg", val=np.zeros(3), units="m")
         self.add_input("turbine_I", np.zeros(6), units="kg*m**2")
+
+        # Tower, whose positions only matter relative to its base
+        self._n_tow = n_tow = tower_nodes(mod_opt)
+        if n_tow > 0:
+            self.add_input("tower_xyz", np.zeros((n_tow, 3)), units="m")
+            units = {"A": "m**2", "Asx": "m**2", "Asy": "m**2", "rho": "kg/m**3", "E": "Pa", "G": "Pa"}
+            for k in SECTION_INPUTS:
+                self.add_input("tower_" + k, np.zeros(n_tow - 1), units=units.get(k, "kg*m**2"))
+            for k in ("Px", "Py", "Pz"):
+                self.add_input("tower_" + k, np.zeros((n_tow, n_dlc)), units="N/m")
+            self.add_input("rna_F", np.zeros((3, n_dlc)), units="N")
+            self.add_input("rna_M", np.zeros((3, n_dlc)), units="N*m")
+            self.add_input("rna_mass", val=0.0, units="kg")
+            self.add_input("rna_cg", np.zeros(3), units="m")
+            self.add_input("rna_I", np.zeros(6), units="kg*m**2")
+            for k in ("fore_aft", "side_side", "torsion"):
+                self.add_output(k + "_freqs", np.zeros(NFREQ // 2), units="Hz")
+                self.add_output("tower_" + k + "_modes", np.zeros((NFREQ // 2, 5)))
 
         n_node = 3 * n_legs * (n_bays + 1) + 1
         self.add_output("jacket_nodes", np.zeros((n_node, 3)), units="m")
@@ -330,9 +362,13 @@ class ComputeFrame3DD(ExplicitComponent):
         self.declare_partials("structural_mass", "tower_mass", val=1.0)
 
         self._wrt = nodes + sizes + ["E_mat", "G_mat", "rho_mat"]
-        self._wrt += ["turbine_" + k for k in ("F", "M", "mass", "cg", "I")]
+        self._top = "rna_" if self._n_tow > 0 else "turbine_"
+        self._wrt += [self._top + k for k in ("F", "M", "mass", "cg", "I")]
         self._wrt += ["transition_piece_mass", "transition_piece_I", "gravity_foundation_mass", "gravity_foundation_I"]
         of = ["f1", "f2", "structural_frequencies", "jacket_deflection", "top_deflection", "jacket_base_F", "jacket_base_M"]
+        if self._n_tow > 0:
+            self._wrt += ["tower_" + k for k in ("xyz", "Px", "Py", "Pz") + SECTION_INPUTS]
+            of += [k for family in self.FAMILIES for k in (family + "_freqs", "tower_" + family + "_modes")]
         self.declare_partials(of + ["jacket_" + name for name in FORCES], self._wrt)
 
     def _around(self):
@@ -383,31 +419,47 @@ class ComputeFrame3DD(ExplicitComponent):
         return xyz, e
 
     def model(self, inputs, xyz, e):
-        """The model of gradframe, with the feet of the legs fixed."""
+        """The model of gradframe, with the feet of the legs fixed.  The nodes and elements of the tower come last."""
         opt = self.options["modeling_options"]["WISDEM"]
-        n = len(xyz)
+        n, n_tow, conn = len(xyz), self._n_tow, self._conn
         section = np.stack([e[k] for k in ("A", "Asy", "Asx", "J0", "Iyy", "Ixx", "E", "G", "rho")], axis=1)
 
-        # The weight of the turbine is in its loads.  The other masses have weight
-        mass, cg = inputs["turbine_mass"][0], inputs["turbine_cg"]
+        if n_tow > 0:
+            tower = inputs["tower_xyz"]
+            xyz = np.vstack((xyz, xyz[-1] + tower[1:] - tower[0]))
+            conn = np.vstack((conn, n - 1 + np.c_[np.arange(n_tow - 1), np.arange(1, n_tow)]))
+            section = np.vstack((section, np.stack([inputs["tower_" + k] for k in SECTION_INPUTS], axis=1)))
+
+        # The weight of the turbine or RNA is in its loads.  The other masses have weight
+        top = self._top
+        mass, cg = inputs[top + "mass"][0], inputs[top + "cg"]
         masses = np.zeros((3, 10))
-        masses[0, :], self._turbine_partials = mass_about_node(mass, cg, inputs["turbine_I"])
+        masses[0, :], self._top_partials = mass_about_node(mass, cg, inputs[top + "I"])
         for i, name in ((1, "transition_piece_"), (2, "gravity_foundation_")):
             masses[i, 0], masses[i, 4:] = inputs[name + "mass"][0], inputs[name + "I"]
         weight = np.array([0.0, 0.0, gravity]) * mass
 
         cases = []
         for k in range(opt["n_dlc"]):
-            force = np.zeros((n, 6))
-            force[-1, :3] = inputs["turbine_F"][:, k] + weight
-            force[-1, 3:] = inputs["turbine_M"][:, k] + np.cross(cg, weight)
+            force = np.zeros((len(xyz), 6))
+            force[-1, :3] = inputs[top + "F"][:, k] + weight
+            force[-1, 3:] = inputs[top + "M"][:, k] + np.cross(cg, weight)
             cases.append(dict(gravity=np.array([0.0, 0.0, -gravity]), node_force=force))
+            if n_tow > 0:
+                loads = linear_loads(np.stack([inputs["tower_P" + d][:, k] for d in "xyz"], axis=1))
+                cases[-1]["dist_load"] = np.arange(len(self._conn), len(conn)), loads
 
         frame3dd_opt = opt["FixedBottomSE"]["frame3dd"]
         return frame_model(
-            xyz, self._conn, section, {int(i): "all" for i in self._leg[:, 0]}, masses=([n - 1, n - 1, 0], masses), cases=cases,
+            xyz, conn, section, {int(i): "all" for i in self._leg[:, 0]}, masses=([len(xyz) - 1, n - 1, 0], masses), cases=cases,
             shear=bool(frame3dd_opt["shear"]), geometric=bool(frame3dd_opt["geom"]),
         )  # fmt: skip
+
+    def shapes(self, modes):
+        """Modes of each family, with polynomials for the tower relative to the motion of its base."""
+        n = modes.model.n_nodes
+        nodes = np.arange(n - self._n_tow, n)
+        return {k: ModeShapes(modes, i, NFREQ // 2, nodes=nodes) for i, k in enumerate(self.FAMILIES)} if self._n_tow > 0 else {}
 
     def draw(self, xyz):
         """Save a figure of the frame."""
@@ -447,28 +499,46 @@ class ComputeFrame3DD(ExplicitComponent):
         self.frame = model = self.model(inputs, xyz, e)
         for k in range(opt["n_dlc"]):
             static = model.static(k)
+            disp = static.disp[: len(xyz)]
             # deflections due to loading (from cylinder top and wind/wave loads)
-            outputs["jacket_deflection"][:, k] = np.sqrt(static.disp[:, 0] ** 2 + static.disp[:, 1] ** 2)
+            outputs["jacket_deflection"][:, k] = np.sqrt(disp[:, 0] ** 2 + disp[:, 1] ** 2)
             base = -np.sum(static.reactions[self._leg[:, 0]], axis=0)
             outputs["jacket_base_F"][:, k], outputs["jacket_base_M"][:, k] = base[:3], base[3:]
             for name, (i, sign) in FORCES.items():
-                outputs["jacket_" + name][:, k] = sign * static.end_forces[:, i]
+                outputs["jacket_" + name][:, k] = sign * static.end_forces[: len(self._conn), i]
         outputs["top_deflection"] = outputs["jacket_deflection"][-1, :]
 
         # Modes about the state of the last load case
-        found = model.modes(NFREQ, case=opt["n_dlc"] - 1).freq[:NFREQ]
+        modes = model.modes(2 * NFREQ, case=opt["n_dlc"] - 1)  # enough to find those of all directions
+        found = modes.freq[:NFREQ]
         freq = np.zeros(NFREQ)
         freq[: len(found)] = found
         outputs["structural_frequencies"] = freq
         outputs["f1"], outputs["f2"] = freq[0], freq[1]
+        for name, v in self.shapes(modes).items():
+            outputs[name + "_freqs"], outputs["tower_" + name + "_modes"] = v.freq, v.coeffs
 
     def links(self, model, inputs, imat, slopes, bay_values):
         """How the arrays of the model depend on the inputs."""
         n_dlc = self.options["modeling_options"]["WISDEM"]["n_dlc"]
-        n_legs = len(self._leg)
+        n_legs, n_tow = len(self._leg), self._n_tow
         links = Links(model)
         rows, cols, val = self._leg_links
         links.add("xyz", (rows // 3, rows % 3), "leg_nodes", cols, val)
+        if n_tow > 0:
+            # The tower stands on the ghost node, which moves with the tops of the legs
+            above = np.arange(-n_tow + 1, 0)[:, np.newaxis]
+            i, val = rows >= 3 * self._leg.size, val[rows >= 3 * self._leg.size]
+            links.add("xyz", (above, rows[i] % 3), "leg_nodes", cols[i], val)
+            links.add("xyz", (above, np.arange(3)), "tower_xyz", 3 * (above + n_tow) + np.arange(3))
+            links.add("xyz", (above, np.arange(3)), "tower_xyz", np.arange(3), -1.0)
+            elem = np.arange(n_tow - 1)
+            for column, name in enumerate(SECTION_INPUTS):
+                links.add("section", (len(self._conn) + elem, column), "tower_" + name, elem)
+            for k in range(n_dlc):
+                for i, name in enumerate(("tower_Px", "tower_Py", "tower_Pz")):
+                    links.add("case{}.dist_load".format(k), (elem, 2 + i), name, elem * n_dlc + k)
+                    links.add("case{}.dist_load".format(k), (elem, 5 + i), name, (elem + 1) * n_dlc + k)
         rows, cols = self._bay_links
         links.add("xyz", (rows // 3, rows % 3), "bay_nodes", cols, bay_values)
         names = {"A": "A", "Asy": "Asy", "Asx": "Asz", "J0": "J", "Iyy": "Iy", "Ixx": "Iz"}
@@ -482,19 +552,20 @@ class ComputeFrame3DD(ExplicitComponent):
             links.add("section", (elem[:, np.newaxis], SECTION[name]), name + "_mat", 3 * imat + np.arange(3), factor[:, np.newaxis])
         links.add("section", (elem[:-n_legs], SECTION["rho"]), "rho_mat", imat)
 
+        top = self._top
         for name, first, size in (("mass", 0, 1), ("cg", 1, 3), ("I", 4, 6)):
-            J = self._turbine_partials[:, first : first + size]
-            links.add("point_mass", (0, np.arange(10)[:, np.newaxis]), "turbine_" + name, np.arange(size), J)
+            J = self._top_partials[:, first : first + size]
+            links.add("point_mass", (0, np.arange(10)[:, np.newaxis]), top + name, np.arange(size), J)
         for i, name in ((1, "transition_piece_"), (2, "gravity_foundation_")):
             links.add("point_mass", (i, 0), name + "mass", 0)
             links.add("point_mass", (i, np.arange(4, 10)), name + "I", np.arange(6))
-        weight, (x, y, _) = inputs["turbine_mass"][0] * gravity, inputs["turbine_cg"]
+        weight, (x, y, _) = inputs[top + "mass"][0] * gravity, inputs[top + "cg"]
         for k in range(n_dlc):
             force = "case{}.node_force".format(k)
-            links.add(force, (-1, np.arange(3)), "turbine_F", np.arange(3) * n_dlc + k)
-            links.add(force, (-1, np.arange(3, 6)), "turbine_M", np.arange(3) * n_dlc + k)
-            links.add(force, (-1, np.arange(2, 5)), "turbine_mass", 0, gravity * np.array([1.0, y, -x]))
-            links.add(force, (-1, np.array([3, 4])), "turbine_cg", np.array([1, 0]), np.array([weight, -weight]))
+            links.add(force, (-1, np.arange(3)), top + "F", np.arange(3) * n_dlc + k)
+            links.add(force, (-1, np.arange(3, 6)), top + "M", np.arange(3) * n_dlc + k)
+            links.add(force, (-1, np.arange(2, 5)), top + "mass", 0, gravity * np.array([1.0, y, -x]))
+            links.add(force, (-1, np.array([3, 4])), top + "cg", np.array([1, 0]), np.array([weight, -weight]))
         return links
 
     def compute_partials(self, inputs, partials, discrete_inputs):
@@ -550,32 +621,44 @@ class ComputeFrame3DD(ExplicitComponent):
 
         model = self.model(inputs, xyz, e)
         states = [model.static(k) for k in range(n_dlc)]
-        n_freq = min(NFREQ, len(model.modes(NFREQ, case=n_dlc - 1).freq))
+        shapes = self.shapes(model.modes(2 * NFREQ, case=n_dlc - 1))
+        # Derivatives of the shapes are the most expensive part, so ask for no more modes than are used
+        n_modes = max([NFREQ] + [1 + max(v.mode) for v in shapes.values()])
+        n_freq = min(NFREQ, len(model.modes(n_modes, case=n_dlc - 1).freq))
         of = ["case{}.{}".format(k, v) for k in range(n_dlc) for v in ("disp", "reactions", "end_forces")] + ["freq", "mass"]
-        J = self.links(model, inputs, imat, slopes, bay_values).jacobian(of, {k: inputs[k].size for k in inputs})
+        links = self.links(model, inputs, imat, slopes, bay_values)
+        J = links.jacobian(of + ["shapes"] * bool(shapes), {k: inputs[k].size for k in inputs})
+        along = ["tower_" + k for k in ("xyz", "Px", "Py", "Pz")]  # loads along the tower
         for wrt in self._wrt:
             size = inputs[wrt].size
             deflection = np.zeros((n, n_dlc, size))
             # The sum of the reactions is that of the loads and weights, without the rounding errors of the stiff ghost members
             dF = np.zeros((3, n_dlc, size))
-            if wrt == "turbine_F":
+            if wrt == self._top + "F":
                 dF += np.eye(3 * n_dlc).reshape(dF.shape)
-            elif wrt != "turbine_mass":  # its weight is in the loads
+            elif wrt in along:
+                for k in range(n_dlc):
+                    reactions = J["case{}.reactions".format(k), wrt].reshape(-1, 6, size)[self._leg[:, 0]]
+                    dF[:, k, :] = -np.sum(reactions[:, :3], axis=0)
+            elif wrt != self._top + "mass":  # its weight is in the loads
                 dF[2, :, :] = -gravity * J["mass", wrt]
             partials["jacket_base_F", wrt] = dF.reshape(-1, size)
             for k, static in enumerate(states):
                 case = "case{}.".format(k)
-                deflection[:, k, :] = lateral_partials(static.disp, J[case + "disp", wrt])
-                reactions = J[case + "reactions", wrt].reshape(n, 6, size)[self._leg[:, 0]]
+                deflection[:, k, :] = lateral_partials(static.disp, J[case + "disp", wrt])[:n]
+                reactions = J[case + "reactions", wrt].reshape(-1, 6, size)[self._leg[:, 0]]
                 partials["jacket_base_M", wrt][k::n_dlc] = -np.sum(reactions[:, 3:], axis=0)
                 for name, (i, sign) in FORCES.items():
-                    partials["jacket_" + name, wrt][k::n_dlc] = sign * J[case + "end_forces", wrt][i::12]
+                    partials["jacket_" + name, wrt][k::n_dlc] = sign * J[case + "end_forces", wrt][i::12][:n_elem]
             partials["jacket_deflection", wrt] = deflection.reshape(-1, size)
             partials["top_deflection", wrt] = deflection[-1]
             freq = np.zeros((NFREQ, size))
             freq[:n_freq] = J["freq", wrt][:n_freq]
             partials["structural_frequencies", wrt] = freq
             partials["f1", wrt], partials["f2", wrt] = freq[0], freq[1]
+            for name, v in shapes.items():
+                by_freq, by_shape = v.jacobian(links, J["freq", wrt], wrt)
+                partials[name + "_freqs", wrt], partials["tower_" + name + "_modes", wrt] = by_freq, by_shape
 
 
 class JacketPost(ExplicitComponent):

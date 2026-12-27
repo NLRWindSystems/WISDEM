@@ -138,6 +138,22 @@ def length_derivative(v, dv):
     return np.einsum("...i,...ij->...j", v / np.where(length > 0.0, length, 1.0), dv)
 
 
+def axis_angle(disp, axis=(1.0, 0.0, 0.0)):
+    """Angle by which the axis of the shaft tilts, from displacements (..., 6): the rotation without that about the axis."""
+    turn, axis = disp[..., 3:], np.asarray(axis)
+    return np.sqrt(np.sum((turn - (turn @ axis)[..., np.newaxis] * axis) ** 2, axis=-1))
+
+
+def axis_angle_derivative(disp, ddisp, axis=(1.0, 0.0, 0.0), daxis=None):
+    """Derivative of axis_angle for one node, from those of its displacements (6, size) and of the axis (3,)."""
+    turn, axis = disp[3:], np.asarray(axis)
+    across = turn - (turn @ axis) * axis
+    length = np.sqrt(np.sum(across**2))
+    unit = across / (length if length > 0.0 else 1.0)
+    d = unit @ ddisp[3:]
+    return d if daxis is None else d - (turn @ axis) * (unit @ daxis)
+
+
 def tube_stress(forces, tube):
     """Axial and shear stress, and bending moment, at the second ends of tubes from the end forces of gradframe."""
     f = forces[:, 6:]
@@ -243,7 +259,7 @@ class Hub_Rotor_LSS_Frame(ExplicitComponent):
     torq_deflection : float, [m]
         Maximum deflection distance at rotor (direct) or gearbox (geared) attachment
     torq_angle : float, [rad]
-        Maximum rotation angle at rotor (direct) or gearbox (geared) attachment
+        Maximum angle by which the axis of the shaft tilts at the rotor (direct) or gearbox (geared) attachment
     torq_axial_stress : numpy array[5, n_dlcs], [Pa]
         Axial stress in Curved_beam structure
     torq_shear_stress : numpy array[5, n_dlcs], [Pa]
@@ -411,7 +427,7 @@ class Hub_Rotor_LSS_Frame(ExplicitComponent):
 
         # Deflections and rotations at the torque attachment
         deflection = np.array([np.sqrt(np.sum(s.disp[itorq, :3] ** 2)) for s in states])
-        angle = np.array([np.sum(s.disp[itorq, 3:]) for s in states])
+        angle = np.array([axis_angle(s.disp[itorq]) for s in states])
         outputs["torq_deflection"] = deflection.max()
         outputs["torq_angle"] = angle.max()
         outputs["constr_shaft_deflection"] = gamma * deflection.max() / inputs["shaft_deflection_allowable"][0]
@@ -484,7 +500,7 @@ class Hub_Rotor_LSS_Frame(ExplicitComponent):
         dframe = FrameDerivatives(self.links(model, inputs, upwind, dtube), inputs, n_dlcs)
 
         deflection = np.array([np.sqrt(np.sum(v.disp[itorq, :3] ** 2)) for v in states])
-        angle = np.array([np.sum(v.disp[itorq, 3:]) for v in states])
+        angle = np.array([axis_angle(v.disp[itorq]) for v in states])
         for k, static in enumerate(states):
             axial, shear, _ = tube_stress(static.end_forces, tube)
             hoop = np.zeros(len(axial))
@@ -505,7 +521,7 @@ class Hub_Rotor_LSS_Frame(ExplicitComponent):
                     d = length_derivative(static.disp[itorq, :3], du[itorq, :3])
                     partials["torq_deflection", wrt], partials["constr_shaft_deflection", wrt] = d, gamma * d / limits[0]
                 if k == np.argmax(angle):
-                    d = np.sum(du[itorq, 3:], axis=0)
+                    d = axis_angle_derivative(static.disp[itorq], du[itorq])
                     partials["torq_angle", wrt], partials["constr_shaft_angle", wrt] = d, gamma * d / limits[1]
         partials["constr_shaft_deflection", "shaft_deflection_allowable"] = -gamma * deflection.max() / limits[0] ** 2
         partials["constr_shaft_angle", "shaft_angle_allowable"] = -gamma * angle.max() / limits[1] ** 2
@@ -799,11 +815,11 @@ class Nose_Stator_Bedplate_Frame(ExplicitComponent):
     stator_deflection : float, [m]
         Maximum deflection distance at stator attachment
     mb1_angle : numpy array[n_dlcs], [rad]
-        Total rotation angle of bearing 1
+        Angle by which the axis of the shaft tilts at bearing 1
     mb2_angle : numpy array[n_dlcs], [rad]
-        Total rotation angle of bearing 2
+        Angle by which the axis of the shaft tilts at bearing 2
     stator_angle : float, [rad]
-        Maximum rotation angle at stator attachment
+        Maximum angle by which the axis of the nose tilts at the stator attachment
     base_F : numpy array[3, n_dlcs], [N]
         Total reaction force at bedplate base in tower top coordinate system
     base_M : numpy array[3, n_dlcs], [N*m]
@@ -1013,17 +1029,18 @@ class Nose_Stator_Bedplate_Frame(ExplicitComponent):
         model, tube, (istator, i1, i2) = self.model(inputs, discrete_inputs["upwind"])
         states = [model.static(k) for k in range(n_dlcs)]
 
-        # Deflections and rotations at bearings- how to sum up rotation angles?
+        # Deflections, and angles by which the axis tilts, at the bearings and the stator
+        axis = tilt_rotation(inputs["tilt"][0], discrete_inputs["upwind"])[0][:, 0]
         deflection = {k: np.array([np.sqrt(np.sum(s.disp[i, :3] ** 2)) for s in states]) for k, i in (("1", i1), ("2", i2), ("s", istator))}
-        angle = {k: np.array([np.sum(s.disp[i, 3:]) for s in states]) for k, i in (("1", i1), ("2", i2), ("s", istator))}
+        angle = {k: np.array([axis_angle(s.disp[i], axis) for s in states]) for k, i in (("1", i1), ("2", i2), ("s", istator))}
         for k in "12":
             outputs["mb{}_deflection".format(k)] = deflection[k]
             outputs["mb{}_angle".format(k)] = angle[k]
-            outputs["constr_mb{}_defl".format(k)] = np.abs(angle[k] / inputs["mb{}_max_defl_ang".format(k)])
+            outputs["constr_mb{}_defl".format(k)] = angle[k] / inputs["mb{}_max_defl_ang".format(k)]
         outputs["stator_deflection"] = deflection["s"].max()
-        outputs["stator_angle"] = np.abs(angle["s"]).max()
+        outputs["stator_angle"] = angle["s"].max()
         outputs["constr_stator_deflection"] = gamma * deflection["s"].max() / inputs["stator_deflection_allowable"][0]
-        outputs["constr_stator_angle"] = gamma * np.abs(angle["s"]).max() / inputs["stator_angle_allowable"][0]
+        outputs["constr_stator_angle"] = gamma * angle["s"].max() / inputs["stator_angle_allowable"][0]
 
         # Total forces and moments
         outputs["base_F"] = np.stack([-s.reactions[0, :3] for s in states], axis=1)
@@ -1093,7 +1110,8 @@ class Nose_Stator_Bedplate_Frame(ExplicitComponent):
         factor = nodal2sectional(self.curved_beam(inputs))[0]
         dfactor = {k: nodal2sectional(v)[0] for k, v in self.curved_beam_derivatives(inputs).items()}
         deflection = np.array([np.sqrt(np.sum(s.disp[istator, :3] ** 2)) for s in states])
-        angle = np.array([np.sum(s.disp[istator, 3:]) for s in states])
+        axis, daxis = (v[:, 0] for v in tilt_rotation(inputs["tilt"][0], upwind))
+        angle = np.array([axis_angle(s.disp[istator], axis) for s in states])
 
         for k, static in enumerate(states):
             axial, shear, M = tube_stress(static.end_forces, tube)
@@ -1120,25 +1138,22 @@ class Nose_Stator_Bedplate_Frame(ExplicitComponent):
                 partials["base_F", wrt][k::n_dlcs], partials["base_M", wrt][k::n_dlcs] = -dr[0, :3], -dr[0, 3:]
 
                 for name, i in (("mb1", i1), ("mb2", i2)):
-                    limit = inputs[name + "_max_defl_ang"][0]
-                    d = np.sum(du[i, 3:], axis=0)
+                    d = axis_angle_derivative(static.disp[i], du[i], axis, daxis if wrt == "tilt" else None)
                     partials[name + "_deflection", wrt][k] = length_derivative(static.disp[i, :3], du[i, :3])
                     partials[name + "_angle", wrt][k] = d
-                    partials["constr_" + name + "_defl", wrt][k] = np.sign(np.sum(static.disp[i, 3:]) / limit) * d / limit
+                    partials["constr_" + name + "_defl", wrt][k] = d / inputs[name + "_max_defl_ang"][0]
                 if k == np.argmax(deflection):
                     d = length_derivative(static.disp[istator, :3], du[istator, :3])
                     partials["stator_deflection", wrt], partials["constr_stator_deflection", wrt] = d, gamma * d / limits[0]
-                if k == np.argmax(np.abs(angle)):
-                    d = np.sign(angle[k]) * np.sum(du[istator, 3:], axis=0)
+                if k == np.argmax(angle):
+                    d = axis_angle_derivative(static.disp[istator], du[istator], axis, daxis if wrt == "tilt" else None)
                     partials["stator_angle", wrt], partials["constr_stator_angle", wrt] = d, gamma * d / limits[1]
 
         for name, i in (("mb1", i1), ("mb2", i2)):
             limit = inputs[name + "_max_defl_ang"][0]
-            partials["constr_" + name + "_defl", name + "_max_defl_ang"] = [
-                -np.abs(np.sum(s.disp[i, 3:]) / limit) / limit for s in states
-            ]
+            partials["constr_" + name + "_defl", name + "_max_defl_ang"] = [-axis_angle(s.disp[i], axis) / limit**2 for s in states]
         partials["constr_stator_deflection", "stator_deflection_allowable"] = -gamma * deflection.max() / limits[0] ** 2
-        partials["constr_stator_angle", "stator_angle_allowable"] = -gamma * np.abs(angle).max() / limits[1] ** 2
+        partials["constr_stator_angle", "stator_angle_allowable"] = -gamma * angle.max() / limits[1] ** 2
 
 
 class Bedplate_IBeam_Frame(ExplicitComponent):
@@ -1203,9 +1218,9 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
     bedplate_deflection : float, [m]
         Maximum deflection distance at bedplate I-beam tip
     mb1_angle : numpy array[n_dlcs], [rad]
-        Total rotation angle of bearing 1
+        Angle by which the axis of the shaft tilts at bearing 1
     mb2_angle : numpy array[n_dlcs], [rad]
-        Total rotation angle of bearing 2
+        Angle by which the axis of the shaft tilts at bearing 2
     bedplate_angle : float, [rad]
         Maximum rotation angle at bedplate I-beam tip
     base_F : numpy array[3, n_dlcs], [N]
@@ -1402,17 +1417,18 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
         model, beam, base = self.model(inputs, discrete_inputs["upwind"])
         states = [model.static(k) for k in range(n_dlcs)]
 
-        # Deflections and rotations at bearings- how to sum up rotation angles?
+        # Deflections, and angles by which the axis of the shaft tilts, at the bearings
+        axis = tilt_rotation(inputs["tilt"][0], discrete_inputs["upwind"])[0][:, 0]
         for k in "12":
             i = find_nearest(inputs["s_drive"], inputs["s_mb" + k][0])
-            angle = np.array([np.sum(s.disp[i, 3:]) for s in states])
+            angle = np.array([axis_angle(s.disp[i], axis) for s in states])
             outputs["mb{}_deflection".format(k)] = np.array([np.sqrt(np.sum(s.disp[i, :3] ** 2)) for s in states])
             outputs["mb{}_angle".format(k)] = angle
             outputs["constr_mb{}_defl".format(k)] = angle / inputs["mb{}_max_defl_ang".format(k)]
 
         # Largest at the ends of the beams
         deflection = np.array([np.sqrt(np.sum(s.disp[i, :3] ** 2)) for s in states for i in (n, -1)]).max()
-        angle = np.array([np.sum(s.disp[i, 3:]) for s in states for i in (n, -1)]).max()
+        angle = np.array([axis_angle(s.disp[i], axis) for s in states for i in (n, -1)]).max()
         outputs["stator_deflection"], outputs["stator_angle"] = deflection, angle
         outputs["constr_stator_deflection"] = gamma * deflection / inputs["stator_deflection_allowable"][0]
         outputs["constr_stator_angle"] = gamma * angle / inputs["stator_angle_allowable"][0]
@@ -1494,7 +1510,8 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
         bearings = [("mb" + k, find_nearest(inputs["s_drive"], inputs["s_mb" + k][0])) for k in "12"]
         ends = [(k, i) for k in range(n_dlcs) for i in (n, -1)]
         deflection = np.array([np.sqrt(np.sum(states[k].disp[i, :3] ** 2)) for k, i in ends])
-        angle = np.array([np.sum(states[k].disp[i, 3:]) for k, i in ends])
+        axis, daxis = (v[:, 0] for v in tilt_rotation(inputs["tilt"][0], upwind))
+        angle = np.array([axis_angle(states[k].disp[i], axis) for k, i in ends])
 
         for k, static in enumerate(states):
             forces = static.end_forces[: 2 * n - 2]
@@ -1504,7 +1521,7 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
             partials["constr_bedplate_vonmises", "bedplate_Xy"][k::n_dlcs, 0] = -utilization / sigma_y
             for name, i in bearings:
                 limit = inputs[name + "_max_defl_ang"][0]
-                partials["constr_" + name + "_defl", name + "_max_defl_ang"][k] = -np.sum(static.disp[i, 3:]) / limit**2
+                partials["constr_" + name + "_defl", name + "_max_defl_ang"][k] = -axis_angle(static.disp[i], axis) / limit**2
             for wrt in self.frame_inputs:
                 du, dr, df = dframe(k, wrt)
                 daxial, dshear = self.stress_derivatives(forces, df[: 2 * n - 2], beam, dbeam.get(wrt, {}))
@@ -1523,7 +1540,7 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
                 partials["base_F", wrt][k::n_dlcs], partials["base_M", wrt][k::n_dlcs] = -dr[:3], -dr[3:]
 
                 for name, i in bearings:
-                    d = np.sum(du[i, 3:], axis=0)
+                    d = axis_angle_derivative(static.disp[i], du[i], axis, daxis if wrt == "tilt" else None)
                     partials[name + "_deflection", wrt][k] = length_derivative(static.disp[i, :3], du[i, :3])
                     partials[name + "_angle", wrt][k] = d
                     partials["constr_" + name + "_defl", wrt][k] = d / inputs[name + "_max_defl_ang"][0]
@@ -1533,7 +1550,7 @@ class Bedplate_IBeam_Frame(ExplicitComponent):
                     partials["stator_deflection", wrt], partials["constr_stator_deflection", wrt] = d, gamma * d / limits[0]
                 case, i = ends[np.argmax(angle)]
                 if k == case:
-                    d = np.sum(du[i, 3:], axis=0)
+                    d = axis_angle_derivative(static.disp[i], du[i], axis, daxis if wrt == "tilt" else None)
                     partials["stator_angle", wrt], partials["constr_stator_angle", wrt] = d, gamma * d / limits[1]
 
         partials["constr_stator_deflection", "stator_deflection_allowable"] = -gamma * deflection.max() / limits[0] ** 2

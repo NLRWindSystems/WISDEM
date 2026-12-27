@@ -258,6 +258,7 @@ class WindTurbineOntologyOpenMDAO(om.Group):
             ctrl_ivc.add_output("max_allowable_blade_tip_speed", val=0.0, units="m/s", desc="Maximum allowed blade tip speed.")
             ctrl_ivc.add_output("rated_TSR", val=0.0, desc="Constant tip speed ratio in region II.")
             ctrl_ivc.add_output("rated_pitch", val=0.0, units="deg", desc="Constant pitch angle in region II.")
+            ctrl_ivc.add_output("min_pitch_limit", val=0.0, units="deg", desc="Smallest pitch angle outside of region II.")
             if "ROSCO" not in modeling_options:  # If using WEIS, peak_thrust_shaving will be set there
                 ctrl_ivc.add_output(
                     "peak_thrust_shaving",

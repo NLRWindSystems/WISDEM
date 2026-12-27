@@ -246,6 +246,20 @@ largest wind and wave loads on the members are not part of the equilibrium. They
 accelerate the platform, and the inertia of all masses balances them (inertia
 relief). One node is held to take out the rigid motions of the frame, and its reaction is zero.
 
+Tower Loads
+~~~~~~~~~~~
+
+The tower leans with the platform, so that the weights of the RNA and of the tower itself bend it. The
+stresses and the buckling of the tower of a floating turbine are therefore computed after the
+equilibrium, with the angles of the platform (``towerse_heel.post``), and the constraints of the tower
+use them. The loads of the wind keep their directions, as in the equilibrium. The results in
+``towerse.post`` are those of an upright tower.
+
+The equilibrium does not depend on the loads of the leaning tower: it uses the wind loads, and the
+weights in the turned position. It leaves out that the tower bends a little more when it leans.
+In the examples with a heel of 6 to 10 degrees, the bending moment at the tower base is 30 to 70% larger
+than that of an upright tower.
+
 Tower Modes
 ~~~~~~~~~~~
 

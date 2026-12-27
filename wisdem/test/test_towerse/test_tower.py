@@ -9,6 +9,7 @@ import numpy.testing as npt
 import wisdem.commonse.cylinder_member as mem
 import wisdem.towerse.tower as tow
 from wisdem.commonse import gravity as g
+from wisdem.commonse.utilities import rotation
 from wisdem.test.test_fixed_bottomse.test_monopile import check_partials, check_reverse, run_component
 
 npts = 100
@@ -245,6 +246,63 @@ class TestTowerSE(unittest.TestCase):
                 p.set_val("comp.section_A", 1.3 * x["section_A"])
                 p.run_model()
                 check_partials(comp)
+
+    def heel_inputs(self, n, nLC):
+        rng = np.random.default_rng(4)
+        x = {"nodes_xyz": np.c_[np.zeros((n, 2)), np.linspace(15.0, 95.0, n)]}
+        for k, v in dict(A=0.6, Asx=0.3, Asy=0.31, Ixx=2.6, Iyy=2.7, J0=5.3, rho=8000.0, E=2e11, G=7.7e10).items():
+            x["section_" + k] = v * rng.uniform(0.9, 1.0, n - 1)
+        x["lumped_mass"] = rng.uniform(0.0, 1e4, n)
+        for k, v in dict(Px=-50.0, Py=30.0, Pz=-400.0).items():
+            x[k] = v * rng.uniform(0.5, 1.0, (n, nLC))
+        x["rna_mass"], x["rna_cg"], x["rna_I"] = 4e5, np.array([-3.0, 0.2, 3.0]), np.array([4e7, 3e7, 3e7, 1e4, 1e6, 1e4])
+        x["rna_F"] = np.array([[1.3e6], [3e4], [-4.1e6]]) * rng.uniform(0.9, 1.0, (3, nLC))
+        x["rna_M"] = np.array([[8e6], [3e6], [1e6]]) * rng.uniform(0.9, 1.0, (3, nLC))
+        return x
+
+    def testHeel(self):
+        """Loads at the base of a tower on a platform that has turned, and those without heel."""
+        n = 6
+        x = self.heel_inputs(n, 1)
+        upright = tow.TowerFrame(n_full=n, nLC=1, frame3dd_opt=dict(shear=True, geom=True))
+        run_component(upright, x)
+        heeled = tow.TowerFrame(n_full=n, nLC=1, frame3dd_opt=dict(shear=True, geom=True), heel=True)
+        run_component(heeled, {**x, "platform_offset": np.zeros((6, 1))})
+        for k in ("tower_Myy", "tower_Fz", "tower_deflection", "turbine_M"):
+            npt.assert_allclose(heeled._outputs[k], upright._outputs[k], rtol=1e-8, atol=1e-3)
+
+        # The sum of all loads in global directions, on the undeflected tower
+        angles = np.array([0.03, 0.14, 0.05])
+        heeled = tow.TowerFrame(n_full=n, nLC=1, frame3dd_opt=dict(shear=True, geom=False), heel=True)
+        run_component(heeled, {**x, "platform_offset": np.r_[1.0, 2.0, 3.0, angles][:, np.newaxis]})
+        R = rotation(angles)
+        arm = (x["nodes_xyz"] - x["nodes_xyz"][0]) @ R.T
+        L, down = 80.0 / (n - 1), np.array([0.0, 0.0, -g])
+        weight = x["rna_mass"] * down
+        F = x["rna_F"][:, 0].copy()
+        M = x["rna_M"][:, 0] - np.cross(x["rna_cg"], weight)  # of the wind
+        M += np.cross(arm[-1], F - weight) + np.cross(arm[-1] + R @ x["rna_cg"], weight)
+        for m, r in zip(x["lumped_mass"], arm):
+            F, M = F + m * down, M + np.cross(r, m * down)
+        P = np.stack((-x["Pz"][:, 0], x["Py"][:, 0], x["Px"][:, 0]), axis=1)
+        for i, m in enumerate(x["section_rho"] * x["section_A"] * L):
+            for load, r in ((m * down, (arm[i] + arm[i + 1]) / 2), (P[i] * L / 2, (2 * arm[i] + arm[i + 1]) / 3), (P[i + 1] * L / 2, (arm[i] + 2 * arm[i + 1]) / 3)):
+                F, M = F + load, M + np.cross(r, load)
+        npt.assert_allclose(R @ heeled._outputs["turbine_F"][:, 0], F, rtol=1e-7, atol=1.0)
+        npt.assert_allclose(R @ heeled._outputs["turbine_M"][:, 0], M, rtol=1e-7, atol=10.0)
+        # The weight of the RNA bends the tower more
+        self.assertGreater(heeled._outputs["tower_Myy"][0, 0], 1.2 * upright._outputs["tower_Myy"][0, 0])
+
+    def testHeelPartials(self):
+        for geom in (False, True):
+            with self.subTest(geom=geom):
+                x = self.heel_inputs(5, 2)
+                x["platform_offset"] = np.array([[10.0, 1.0, -0.3, 0.02, 0.12, 0.01], [20.0, -1.0, -0.4, -0.01, 0.06, -0.03]]).T
+                comp = tow.TowerFrame(n_full=5, nLC=2, frame3dd_opt=dict(shear=True, geom=geom), heel=True)
+                run_component(comp, x)
+                check_partials(comp)
+                if geom:  # otherwise the torsional stiffness only has an effect through rounding errors
+                    check_reverse(comp)
 
     def testAddedMassForces(self):
         self.modeling_options["WISDEM"]["TowerSE"]["n_height"] = 3

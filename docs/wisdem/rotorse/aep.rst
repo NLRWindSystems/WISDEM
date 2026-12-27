@@ -15,7 +15,8 @@ A conventional variable-speed variable-pitch turbine features four regions I, II
 
 WISDEM implements this regulation trajectory by running multiple instances of :ref:`ccblade`. The rotor speed follows from the wind speed, and the pitch angle from an equation:
 
-- Region II1/2, and below it wherever the minimum rotor speed prevents the optimal tip speed ratio: the pitch angle gives the maximum power, where the derivative of the power with respect to the pitch angle is zero. The maximum is first looked for in the whole range of pitch angles, because there can be more than one. The option ``fix_pitch_regI12`` keeps the pitch angle constant at the minimum rotor speed instead.
+- Region II: the pitch angle is constant, with the value of ``fine_pitch`` in the ``control`` section of the geometry file, or of ``min_pitch_limit`` if there is no ``fine_pitch``.
+- Region II1/2, and below it wherever the minimum rotor speed prevents the optimal tip speed ratio: the pitch angle gives the maximum power, where the derivative of the power with respect to the pitch angle is zero. The maximum is first looked for in the whole range of pitch angles, because there can be more than one. The range starts at ``min_pitch_limit``, the smallest pitch angle that the turbine can have. The option ``fix_pitch_regI12`` keeps the pitch angle constant at the minimum rotor speed instead.
 - Rated wind speed: the electrical power reaches rated power.
 - Region III: the pitch angle keeps the power at rated power.
 
@@ -34,4 +35,4 @@ where P is in Watts, loss is the drivetrain efficiency, and f(V) is a probabilit
 Peak shaving
 ============
 
-The thrust can be limited with the input ``peak_thrust_shaving``, a fraction of the thrust that the turbine has at rated wind speed without the limit. The geometry file sets it in the ``control`` section, and a value of 1 means no limit. Where the thrust would exceed the limit, the blades pitch until it is at the limit. The rotor then has less power at these wind speeds, and reaches rated power at a higher wind speed. An analysis stops with an error if the limit is so low that the rotor does not reach rated power.
+The thrust can be limited with the input ``peak_thrust_shaving``, a fraction of the thrust that the turbine has without the limit, where it reaches rated power with the blades at the pitch angle of region II. ROSCO uses the same reference. The geometry file sets it in the ``control`` section, and a value of 1 means no limit. Where the thrust would exceed the limit, the blades pitch until it is at the limit. The rotor then has less power at these wind speeds, and reaches rated power at a higher wind speed. Without a limit, the thrust at rated power can change suddenly in an optimization when rated power moves from below to above the wind speed at which the rotor speed reaches its limit, because only above it the blades pitch for the most power. An analysis stops with an error if the limit is so low that the rotor does not reach rated power.

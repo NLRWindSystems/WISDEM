@@ -5,11 +5,13 @@ import wisdem.commonse.utilities as util
 import wisdem.commonse.cylinder_member as mem
 from wisdem.commonse import NFREQ, gravity
 from wisdem.commonse.cylinder_member import get_nfull
-from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.component import STEP, ExplicitComponent
 from wisdem.commonse.frame import SECTION, FrameComponent, Links, ModeShapes, frame_model, linear_loads, mass_about_node
 
 # Columns of the forces at the upper end of the elements in gradframe, and their signs, for the outputs of TowerFrame
 FORCES = {"Fz": (6, 1.0), "Vx": (8, -1.0), "Vy": (7, 1.0), "Mxx": (11, -1.0), "Myy": (10, 1.0), "Mzz": (9, 1.0)}
+# Columns are the local axes of vertical elements, which Px, Py and Pz belong to, in global directions
+LOCAL = np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
 
 class PreDiscretization(ExplicitComponent):
     """
@@ -258,6 +260,7 @@ class TowerFrame(FrameComponent):
         self.options.declare("n_full")
         self.options.declare("nLC")
         self.options.declare("frame3dd_opt")
+        self.options.declare("heel", default=False, desc="the tower stands on a platform that has turned; without the modes")
 
     def setup(self):
         n_full = self.options["n_full"]
@@ -292,17 +295,20 @@ class TowerFrame(FrameComponent):
         self.add_input("Py", val=np.zeros((n_full, nLC)), units="N/m")
         self.add_input("Pz", val=np.zeros((n_full, nLC)), units="N/m")
 
-        # Frequencies
-        NFREQ2 = int(NFREQ / 2)
-        self.add_output("f1", val=0.0, units="Hz")
-        self.add_output("f2", val=0.0, units="Hz")
-        self.add_output("structural_frequencies", np.zeros(NFREQ), units="Hz")
-        self.add_output("fore_aft_modes", np.zeros((NFREQ2, 5)))
-        self.add_output("side_side_modes", np.zeros((NFREQ2, 5)))
-        self.add_output("torsion_modes", np.zeros((NFREQ2, 5)))
-        self.add_output("fore_aft_freqs", np.zeros(NFREQ2), units="Hz")
-        self.add_output("side_side_freqs", np.zeros(NFREQ2), units="Hz")
-        self.add_output("torsion_freqs", np.zeros(NFREQ2), units="Hz")
+        if self.options["heel"]:
+            self.add_input("platform_offset", np.zeros((6, nLC)))
+        else:
+            # Frequencies
+            NFREQ2 = int(NFREQ / 2)
+            self.add_output("f1", val=0.0, units="Hz")
+            self.add_output("f2", val=0.0, units="Hz")
+            self.add_output("structural_frequencies", np.zeros(NFREQ), units="Hz")
+            self.add_output("fore_aft_modes", np.zeros((NFREQ2, 5)))
+            self.add_output("side_side_modes", np.zeros((NFREQ2, 5)))
+            self.add_output("torsion_modes", np.zeros((NFREQ2, 5)))
+            self.add_output("fore_aft_freqs", np.zeros(NFREQ2), units="Hz")
+            self.add_output("side_side_freqs", np.zeros(NFREQ2), units="Hz")
+            self.add_output("torsion_freqs", np.zeros(NFREQ2), units="Hz")
         self.add_output("tower_deflection", np.zeros((n_full, nLC)), units="m")
         self.add_output("top_deflection", np.zeros(nLC), units="m")
         self.add_output("tower_Fz", val=np.zeros((n_full - 1, nLC)), units="N")
@@ -319,8 +325,19 @@ class TowerFrame(FrameComponent):
         self.declare_partials("section_L", "*", dependent=False)
         self.declare_partials("section_L", "nodes_xyz")
 
+    def _turn(self, inputs, k):
+        """Matrix from global directions to those of the tower, and its derivatives with respect to the three rotations.
+
+        The loads of the wind keep their directions, as in PlatformEquilibrium, and the weights point down.
+        """
+        if not self.options["heel"]:
+            return np.eye(3), np.zeros((3, 3, 3))
+        angles = inputs["platform_offset"][3:, k]
+        slopes = [np.imag(util.rotation(np.real(angles) + 1j * STEP * e)).T / STEP for e in np.eye(3)]
+        return util.rotation(angles).T, np.stack(slopes, axis=2)
+
     def model(self, inputs):
-        """The model of gradframe: a chain of elements with a fixed base."""
+        """The model of gradframe: a chain of elements with a fixed base, in the directions of the tower."""
         nLC = self.options["nLC"]
         xyz = inputs["nodes_xyz"]
         n = len(xyz)
@@ -336,11 +353,12 @@ class TowerFrame(FrameComponent):
 
         cases = []
         for k in range(nLC):
-            force = np.zeros((n, 6))
-            force[-1, :3] = inputs["rna_F"][:, k] + weight
-            force[-1, 3:] = inputs["rna_M"][:, k] + np.cross(inputs["rna_cg"], weight)
-            load = np.stack([inputs["P" + d][:, k] for d in "xyz"], axis=1)
-            cases.append(dict(gravity=np.array([0.0, 0.0, -gravity]), node_force=force, dist_load=(np.arange(n - 1), linear_loads(load))))
+            R = self._turn(inputs, k)[0]
+            force = np.zeros((n, 6), dtype=R.dtype)
+            force[-1, :3] = R @ (inputs["rna_F"][:, k] + weight)
+            force[-1, 3:] = R @ (inputs["rna_M"][:, k] + np.cross(inputs["rna_cg"], weight))
+            load = np.stack([inputs["P" + d][:, k] for d in "xyz"], axis=1) @ (LOCAL.T @ R @ LOCAL).T
+            cases.append(dict(gravity=-gravity * R[:, 2], node_force=force, dist_load=(np.arange(n - 1), linear_loads(load))))
 
         opt = self.options["frame3dd_opt"]
         return frame_model(
@@ -366,6 +384,8 @@ class TowerFrame(FrameComponent):
             for name, (i, sign) in FORCES.items():
                 outputs["tower_" + name][:, k] = sign * static.end_forces[:, i]
         outputs["top_deflection"] = outputs["tower_deflection"][-1, :]
+        if self.options["heel"]:
+            return
 
         modes, shapes = self.modes(model)
         freq = np.zeros(NFREQ)
@@ -392,25 +412,43 @@ class TowerFrame(FrameComponent):
         m, (x, y, _) = inputs["rna_mass"][0] * gravity, inputs["rna_cg"]
         for k in range(nLC):
             force, load = "case{}.node_force".format(k), "case{}.dist_load".format(k)
-            links.add(force, (-1, np.arange(3)), "rna_F", np.arange(3) * nLC + k)
-            links.add(force, (-1, np.arange(3, 6)), "rna_M", np.arange(3) * nLC + k)
-            links.add(force, (-1, np.arange(2, 5)), "rna_mass", 0, gravity * np.array([1.0, y, -x]))  # its weight is not a load
-            links.add(force, (-1, np.array([3, 4])), "rna_cg", np.array([1, 0]), np.array([m, -m]))
-            for i, name in enumerate(("Px", "Py", "Pz")):
-                links.add(load, (elem, 2 + i), name, elem * nLC + k)
-                links.add(load, (elem, 5 + i), name, (elem + 1) * nLC + k)
+            R, dR = self._turn(inputs, k)
+            i, j = np.arange(3)[:, np.newaxis], np.arange(3)
+            links.add(force, (-1, i), "rna_F", j * nLC + k, R)
+            links.add(force, (-1, 3 + i), "rna_M", j * nLC + k, R)
+            links.add(force, (-1, j), "rna_mass", 0, gravity * R[:, 2])  # its weight is not a load
+            links.add(force, (-1, 3 + j), "rna_mass", 0, gravity * R @ np.array([y, -x, 0.0]))
+            links.add(force, (-1, 3 + i), "rna_cg", np.array([1, 0]), m * R[:, :2] * np.array([1.0, -1.0]))
+            local = LOCAL.T @ R @ LOCAL
+            for i, j in np.ndindex(3, 3):
+                name = ("Px", "Py", "Pz")[j]
+                links.add(load, (elem, 2 + i), name, elem * nLC + k, local[i, j])
+                links.add(load, (elem, 5 + i), name, (elem + 1) * nLC + k, local[i, j])
+            if self.options["heel"]:
+                F = inputs["rna_F"][:, k] + np.array([0.0, 0.0, m])
+                M = inputs["rna_M"][:, k] + m * np.array([y, -x, 0.0])
+                P = np.stack([inputs[name][:, k] for name in ("Px", "Py", "Pz")], axis=1)
+                for i in range(3):
+                    col, turn = (3 + i) * nLC + k, dR[:, :, i]
+                    links.add("case{}.gravity".format(k), (np.arange(3),), "platform_offset", col, -gravity * turn[:, 2])
+                    links.add(force, (-1, np.arange(6)), "platform_offset", col, np.r_[turn @ F, turn @ M])
+                    dP = P @ (LOCAL.T @ turn @ LOCAL).T
+                    links.add(load, (elem, slice(2, 8)), "platform_offset", col, np.hstack((dP[:-1], dP[1:])))
         return links
 
     def linearize(self, inputs):
         nLC = self.options["nLC"]
         model = self.model(inputs)
         states = [model.static(k) for k in range(nLC)]
-        _, shapes = self.modes(model)
-        # Derivatives of the shapes are the most expensive part, so ask for no more modes than are used
-        modes = model.modes(max(NFREQ, 1 + max(np.max(v.mode) for v in shapes.values())), case=nLC - 1)
-        links = self.links(model, inputs)
         of = ["case{}.{}".format(k, v) for k in range(nLC) for v in ("disp", "reactions", "end_forces")]
-        links.linearize(of + ["freq", "shapes"], {k: inputs[k].size for k in inputs})
+        modes, shapes = None, {}
+        if not self.options["heel"]:
+            _, shapes = self.modes(model)
+            # Derivatives of the shapes are the most expensive part, so ask for no more modes than are used
+            modes = model.modes(max(NFREQ, 1 + max(np.max(v.mode) for v in shapes.values())), case=nLC - 1)
+            of += ["freq", "shapes"]
+        links = self.links(model, inputs)
+        links.linearize(of, {k: inputs[k].size for k in inputs})
         return links, states, modes, shapes
 
     def frame_product(self, state, inputs, direction):
@@ -441,6 +479,8 @@ class TowerFrame(FrameComponent):
                 out["tower_" + name][k::nLC] = sign * J[case + "end_forces"][i::12]
         out["tower_deflection"] = deflection.reshape(-1, size)
         out["top_deflection"] = deflection[-1]
+        if modes is None:
+            return out
 
         freq = np.zeros((NFREQ, size))
         freq[: len(modes.freq)] = J["freq"][:NFREQ]
@@ -746,6 +786,39 @@ class TowerSEPerf(om.Group):
         self.connect("tower.tower_Mxx", "post.cylinder_Mxx")
         self.connect("tower.tower_Myy", "post.cylinder_Myy")
         self.connect("tower.tower_Mzz", "post.cylinder_Mzz")
+
+
+class TowerHeel(om.Group):
+    """
+    Stresses and buckling of the tower of a floating turbine, which leans with its platform.
+
+    The weights of the RNA and the tower then bend the tower.  This does not change the position of the platform, which
+    PlatformEquilibrium finds from the wind loads and the weights in the turned position.  TowerSE has to run before it, with an
+    upright tower, for these loads.
+    """
+
+    def initialize(self):
+        self.options.declare("modeling_options")
+
+    def setup(self):
+        mod_opt = self.options["modeling_options"]["WISDEM"]["TowerSE"]
+        nLC = self.options["modeling_options"]["WISDEM"]["n_dlc"]
+        n_full = mem.get_nfull(mod_opt["n_height"], nref=mod_opt["n_refine"])
+        sections = ["section_" + k for k in ("A", "Asx", "Asy", "Ixx", "Iyy", "J0", "rho", "E", "G")]
+        loads = ["Px", "Py", "Pz", "rna_F", "rna_M", "rna_mass", "rna_cg", "rna_I", "lumped_mass", "platform_offset"]
+        self.add_subsystem(
+            "tower",
+            TowerFrame(n_full=n_full, frame3dd_opt=mod_opt["frame3dd"], nLC=nLC, heel=True),
+            promotes=["nodes_xyz"] + sections + loads,
+        )
+        shell = ["z_full", "outer_diameter_full", "t_full", "rho_full", "E_full", "G_full", "sigma_y_full", "qdyn"]
+        self.add_subsystem(
+            "post",
+            mem.CylinderPostFrame(modeling_options=mod_opt, n_dlc=nLC, n_full=n_full),
+            promotes=shell + sections + [("bending_height", "tower_height")],
+        )
+        for k in FORCES:
+            self.connect("tower.tower_" + k, "post.cylinder_" + k)
 
 
 class TowerSE(om.Group):

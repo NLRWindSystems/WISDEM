@@ -1041,13 +1041,15 @@ def assign_tower_values(wt_opt, modeling_options, tower):
             wt_opt["towerse.tower.rna_F"] = F
             wt_opt["towerse.tower.rna_M"] = M
 
-        if modeling_options["flags"]["monopile"]:
-            # Monopile has the option for joint tower-monopile analysis, so load it here too.  Not true for jackets
+        jacket = modeling_options["flags"]["jacket"] and modeling_options["flags"]["tower"]
+        if modeling_options["flags"]["monopile"] or jacket:
+            # The analyses of monopiles and jackets include the tower, so load it here too
             wt_opt["fixedse.rna_mass"] = modeling_options["WISDEM"]["Loading"]["mass"]
             wt_opt["fixedse.rna_cg"] = modeling_options["WISDEM"]["Loading"]["center_of_mass"]
             MoI_setter(wt_opt, "fixedse.rna_I", modeling_options["WISDEM"]["Loading"]["moment_of_inertia"])
-            wt_opt["fixedse.monopile.rna_F"] = F
-            wt_opt["fixedse.monopile.rna_M"] = M
+            frame = "fixedse." if jacket else "fixedse.monopile."
+            wt_opt[frame + "rna_F"] = F
+            wt_opt[frame + "rna_M"] = M
 
     return wt_opt
 
@@ -1370,6 +1372,11 @@ def assign_floating_values(wt_opt, modeling_options, floating, opt_options):
             wt_opt["floatingse.rna_mass"] = modeling_options["WISDEM"]["Loading"]["mass"]
             wt_opt["floatingse.rna_cg"] = modeling_options["WISDEM"]["Loading"]["center_of_mass"]
             wt_opt["floatingse.rna_I"] = modeling_options["WISDEM"]["Loading"]["moment_of_inertia"]
+            wt_opt["towerse_heel.rna_mass"] = modeling_options["WISDEM"]["Loading"]["mass"]
+            wt_opt["towerse_heel.rna_cg"] = modeling_options["WISDEM"]["Loading"]["center_of_mass"]
+            loads = modeling_options["WISDEM"]["Loading"]["loads"][: modeling_options["WISDEM"]["n_dlc"]]
+            wt_opt["towerse_heel.rna_F"] = np.array([k["force"] for k in loads]).T
+            wt_opt["towerse_heel.rna_M"] = np.array([k["moment"] for k in loads]).T
 
     return wt_opt
 
@@ -1441,7 +1448,9 @@ def assign_control_values(wt_opt, modeling_options, control, assembly):
     wt_opt["control.minOmega"] = control["min_rotor_speed"]
     wt_opt["control.maxOmega"] = control["max_rotor_speed"]
     wt_opt["control.rated_TSR"] = control["optimal_tsr"]
-    wt_opt["control.rated_pitch"] = control["min_pitch_limit"]
+    wt_opt["control.min_pitch_limit"] = control["min_pitch_limit"]
+    # The limit of the pitch angle is not the one that the turbine operates with in region II, unless there is no other value
+    wt_opt["control.rated_pitch"] = control.get("fine_pitch", control["min_pitch_limit"])
     wt_opt["control.max_allowable_blade_tip_speed"] = control["max_allowable_blade_tip_speed"]
 
     if "ROSCO" in modeling_options:  # Will only be there if called by WEIS

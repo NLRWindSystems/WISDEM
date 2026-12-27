@@ -2,7 +2,7 @@ import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
 from wisdem.rotorse.rotor import RotorAngles, RotorSE, RotorSEPerf, RotorSEProp
-from wisdem.towerse.tower import TowerSE, TowerSEPerf, TowerSEProp
+from wisdem.towerse.tower import TowerHeel, TowerSE, TowerSEPerf, TowerSEProp
 from wisdem.orbit.orbit_api import Orbit
 from wisdem.wombat.wombat_api import Wombat
 from wisdem.floatingse.floating import FloatingSE, FloatingSEPerf, FloatingSEProp
@@ -114,6 +114,8 @@ class WT_RNTA(om.Group):
 
         elif modeling_options["flags"]["floating"]:
             self.add_subsystem("floatingse", FloatingSE(modeling_options=modeling_options))
+            if modeling_options["flags"]["tower"]:
+                self.add_subsystem("towerse_heel", TowerHeel(modeling_options=modeling_options))
 
         # After the substructures, because it uses their frequencies
         if modeling_options["flags"]["blade"] and modeling_options["flags"]["tower"]:
@@ -158,6 +160,7 @@ class WT_RNTA(om.Group):
 
             if modeling_options["flags"]["control"]:
                 self.connect("control.rated_pitch", "rotorse.pitch")
+                self.connect("control.min_pitch_limit", "rotorse.min_pitch_limit")
                 if "ROSCO" not in modeling_options:  # If using WEIS, connection will happen there
                     self.connect("control.peak_thrust_shaving", "rotorse.rp.powercurve.peak_thrust_shaving")
             self.connect("control.rated_TSR", "rotorse.tsr")
@@ -643,6 +646,18 @@ class WT_RNTA(om.Group):
                 self.connect("drivese.rna_mass", "fixedse.rna_mass")
 
         if modeling_options["flags"]["jacket"]:
+            if modeling_options["flags"]["tower"]:
+                self.connect("towerse.nodes_xyz", "fixedse.tower_xyz")
+                for var in ["A", "Asx", "Asy", "Ixx", "Iyy", "J0", "rho", "E", "G"]:
+                    self.connect(f"towerse.section_{var}", f"fixedse.tower_{var}")
+                for var in ["Px", "Py", "Pz"]:
+                    self.connect(f"towerse.{var}", f"fixedse.tower_{var}")
+                if modeling_options["flags"]["drivetrain"] or modeling_options["user_elastic"]["drivetrain"]:
+                    self.connect("drivese.base_F", "fixedse.rna_F")
+                    self.connect("drivese.base_M", "fixedse.rna_M")
+                    self.connect("drivese.rna_I_TT", "fixedse.rna_I")
+                    self.connect("drivese.rna_cm", "fixedse.rna_cg")
+                    self.connect("drivese.rna_mass", "fixedse.rna_mass")
             self.connect("jacket.transition_piece_cost", "fixedse.transition_piece_cost")
             self.connect("jacket.transition_piece_mass", "fixedse.transition_piece_mass")
             self.connect("jacket.foot_head_ratio", "fixedse.foot_head_ratio")
@@ -698,10 +713,23 @@ class WT_RNTA(om.Group):
                 self.connect("towerse.nodes_xyz", "floatingse.tower_xyz")
                 for var in ["A", "Asx", "Asy", "Ixx", "Iyy", "J0", "rho", "E", "G"]:
                     self.connect(f"towerse.section_{var}", f"floatingse.tower_{var}")
+                    self.connect(f"towerse.section_{var}", f"towerse_heel.section_{var}")
+                for var in ["nodes_xyz", "lumped_mass", "Px", "Py", "Pz", "qdyn", "z_full", "outer_diameter_full", "t_full"]:
+                    self.connect(f"towerse.{var}", f"towerse_heel.{var}")
+                for var in ["rho_full", "E_full", "G_full", "sigma_y_full"]:
+                    self.connect(f"towerse.{var}", f"towerse_heel.{var}")
+                self.connect("tower_grid.height", "towerse_heel.tower_height")
+                self.connect("floatingse.platform_offset", "towerse_heel.platform_offset")
             if modeling_options["flags"]["drivetrain"] or modeling_options["user_elastic"]["drivetrain"]:
                 self.connect("drivese.rna_I_TT", "floatingse.rna_I")
                 self.connect("drivese.rna_cm", "floatingse.rna_cg")
                 self.connect("drivese.rna_mass", "floatingse.rna_mass")
+                if modeling_options["flags"]["tower"]:
+                    self.connect("drivese.rna_I_TT", "towerse_heel.rna_I")
+                    self.connect("drivese.rna_cm", "towerse_heel.rna_cg")
+                    self.connect("drivese.rna_mass", "towerse_heel.rna_mass")
+                    self.connect("drivese.base_F", "towerse_heel.rna_F")
+                    self.connect("drivese.base_M", "towerse_heel.rna_M")
 
             # Connections between the members and the platform are made in FloatingSE
             for k, kname in enumerate(modeling_options["floating"]["members"]["name"]):

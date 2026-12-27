@@ -8,8 +8,9 @@ import wisdem.commonse.utilization_eurocode as util_euro
 from wisdem.commonse import NFREQ, gravity
 from wisdem.commonse.cylinder_member import NULL, GHOST_SIZE, MemberLoads, get_nfull
 from wisdem.commonse.component import STEP, ExplicitComponent, MatrixFreeComponent
+from wisdem.commonse.utilities import rotation
 from wisdem.commonse.frame import SECTION, Links, ModeShapes, frame_model, mass_about_node
-from wisdem.floatingse.equilibrium import hydrostatic_stiffness, rotation, turbine_external, wrench
+from wisdem.floatingse.equilibrium import hydrostatic_stiffness, turbine_external, wrench
 from wisdem.floatingse.floating_system import Entries, NumberedComponent, member_names, platform_sizes
 from wisdem.floatingse.mooring import kinds
 

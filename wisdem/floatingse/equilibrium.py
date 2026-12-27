@@ -6,21 +6,10 @@ import wisdem.commonse.cnumpy as np
 import wisdem.commonse.utilities as util
 from wisdem.commonse import gravity
 from wisdem.commonse.component import MatrixFreeComponent
+from wisdem.commonse.utilities import rotation
 from wisdem.floatingse.mooring import MooringSystem, add_mooring_inputs, kinds
 
 logger = logging.getLogger("wisdem/weis")
-
-
-def rotation(angles):
-    """Matrix from directions of the platform to global ones for roll, pitch and yaw, as in MoorPy."""
-    (sx, sy, sz), (cx, cy, cz) = np.sin(angles), np.cos(angles)
-    return np.array(
-        [
-            [cz * cy, cz * sy * sx - cx * sz, sz * sx + cz * cx * sy],
-            [cy * sz, cz * cx + sz * sy * sx, cx * sz * sy - cz * sx],
-            [-sy, cy * sx, cy * cx],
-        ]
-    )
 
 
 def wrench(point, force):

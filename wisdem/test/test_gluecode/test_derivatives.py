@@ -25,6 +25,7 @@ CASES = {
     "monopile": ("05_tower_monopile", "nrel5mw_monopile.yaml", "modeling_options_monopile.yaml", "analysis_options_monopile.yaml"),
     "spar": ("09_floating", "nrel5mw-spar_oc3.yaml", "modeling_options_noRNA_spar.yaml", "analysis_options_sparopt.yaml"),
     "semi": ("09_floating", "nrel5mw-semi_oc4.yaml", "modeling_options_noRNA_semi.yaml", "analysis_options_semiopt.yaml"),
+    "jacket": ("17_jacket", "nrel5mw_jacket.yaml", "modeling_options_jacket.yaml", "analysis_options_jacket.yaml"),
     "blade": ("03_blade", "BAR_USC.yaml", "modeling_options.yaml", "analysis_options_aerostruct.yaml"),
 }
 
@@ -35,6 +36,8 @@ def problem(case, folder, complex_step=False):
     turbine, modeling, analysis = WindTurbineOntologyPython(*files).get_input_data()
     if case == "semi":
         analysis["merit_figure"] = "platform_mass"  # without costs of the plant
+        for name in ("stress", "global_buckling", "shell_buckling"):  # of the tower, which leans with the platform
+            analysis["constraints"]["tower"][name]["flag"] = True
     pose = PoseOptimization(turbine, modeling, analysis)
     p = om.Problem(model=WindPark(modeling_options=modeling, opt_options=analysis), reports=False)
     p.options["work_dir"] = folder
@@ -75,7 +78,7 @@ class TestTotalDerivatives(unittest.TestCase):
 
     def testFiniteDifferences(self):
         """Along one change of all design variables, for models with parts that only take real numbers."""
-        for case, step, tol in (("semi", 1e-5, 1e-3), ("blade", 1e-4, 2e-2)):
+        for case, step, tol in (("semi", 1e-5, 1e-3), ("jacket", 1e-5, 1e-3), ("blade", 1e-4, 2e-2)):
             with self.subTest(case=case):
                 p = problem(case, self.folder)
                 part = lambda meta: slice(None) if meta["indices"] is None else meta["indices"].as_array()
@@ -137,11 +140,11 @@ class TestTowerOnMonopile(unittest.TestCase):
 
 
 class TestFrequencyConstraint(unittest.TestCase):
-    def constraints(self, tower, monopile):
-        """Limits by name, for a tower on a monopile with these ranges of frequency_1 (None: no constraint)."""
-        files = [os.path.join(examples, CASES["monopile"][0], f) for f in CASES["monopile"][1:]]
+    def constraints(self, tower, fixed, name="monopile"):
+        """Limits by name, for a tower on a monopile or jacket with these ranges of frequency_1 (None: no constraint)."""
+        files = [os.path.join(examples, CASES[name][0], f) for f in CASES[name][1:]]
         turbine, modeling, analysis = WindTurbineOntologyPython(*files).get_input_data()
-        for part, limits in (("tower", tower), ("monopile", monopile)):
+        for part, limits in (("tower", tower), (name, fixed)):
             option = analysis["constraints"][part]["frequency_1"]
             option["flag"] = limits is not None
             if limits is not None:
@@ -151,13 +154,15 @@ class TestFrequencyConstraint(unittest.TestCase):
         return {k: (v["lower"], v["upper"]) for k, v in p.model._static_responses.items() if "frequencies" in k}
 
     def testRanges(self):
-        """The tower and the monopile have the same frequency, and one constraint with the range that satisfies both."""
+        """The tower and its substructure have the same frequency, and one constraint with the range that satisfies both."""
         name = "fixedse.structural_frequencies"
-        self.assertEqual(self.constraints((0.13, 0.4), None), {name: (0.13, 0.4)})
-        self.assertEqual(self.constraints(None, (0.1, 0.2)), {name: (0.1, 0.2)})
-        self.assertEqual(self.constraints((0.13, 0.4), (0.1, 0.2)), {name: (0.13, 0.2)})
-        with self.assertRaises(ValueError):
-            self.constraints((0.3, 0.4), (0.1, 0.2))
+        for fixed in ("monopile", "jacket"):
+            with self.subTest(fixed):
+                self.assertEqual(self.constraints((0.13, 0.4), None, fixed), {name: (0.13, 0.4)})
+                self.assertEqual(self.constraints(None, (0.1, 0.2), fixed), {name: (0.1, 0.2)})
+                self.assertEqual(self.constraints((0.13, 0.4), (0.1, 0.2), fixed), {name: (0.13, 0.2)})
+                with self.assertRaises(ValueError):
+                    self.constraints((0.3, 0.4), (0.1, 0.2), fixed)
 
 
 class TestOption(unittest.TestCase):

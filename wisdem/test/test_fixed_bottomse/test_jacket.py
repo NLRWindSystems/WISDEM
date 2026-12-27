@@ -6,7 +6,10 @@ import numpy.testing as npt
 
 from wisdem.commonse import gravity as g
 from wisdem.commonse.component import ExplicitComponent
+from wisdem.commonse.cross_sections import Tube
+from wisdem.commonse.frame import ModeShapes, frame_model, mass_about_node
 from wisdem.fixed_bottomse.jacket import JacketPost, JacketSE
+from wisdem.fixed_bottomse.monopile import SECTION_INPUTS
 from wisdem.test.test_fixed_bottomse.test_monopile import check_partials, run_component
 
 
@@ -70,6 +73,77 @@ class Test(unittest.TestCase):
         npt.assert_allclose(frame.mass - 1e5, prob["jacket_mass"][0] + 1.1e4, rtol=1e-4)  # and the ghost members
         npt.assert_allclose(prob["jacket_base_F"][:, 0], [1e5, 2e4, -1e6 - weight], rtol=1e-6)
 
+    def tower_options(self, **kwargs):
+        opt = self.options(**kwargs)
+        opt["flags"] = {"tower": True}
+        opt["WISDEM"]["TowerSE"] = {"n_height": 4, "n_refine": 3}
+        return opt
+
+    def set_steel(self, prob):
+        prob["E_mat"], prob["G_mat"], prob["rho_mat"], prob["sigma_y_mat"] = 2e11, 7.7e10, 7850.0, 3.5e8
+        prob["brace_diameters"], prob["brace_thicknesses"] = [0.8, 0.7], [0.03, 0.02]
+
+    def set_tower(self, prob):
+        """A steel tower with the base far from the origin, loads along it, and an RNA."""
+        n = len(prob["tower_xyz"])
+        tube = Tube(np.linspace(6.0, 4.0, n - 1), np.linspace(0.04, 0.02, n - 1))
+        prob["tower_xyz"][:, 2] = np.linspace(20.0, 90.0, n)
+        prob["tower_A"], prob["tower_rho"], prob["tower_E"], prob["tower_G"] = tube.Area, 8000.0, 2e11, 7.7e10
+        for k in ("Asx", "Asy", "Ixx", "Iyy", "J0"):
+            prob["tower_" + k] = getattr(tube, k)
+        n_dlc = prob["rna_F"].shape[1]
+        rng = np.random.default_rng(3)
+        for k, size in (("Px", -100.0), ("Py", 50.0), ("Pz", -300.0)):
+            prob["tower_" + k] = size * rng.uniform(0.5, 1.0, (n, n_dlc))
+        prob["rna_F"] = np.array([[1e6], [2e4], [-3.5e6]]) * rng.uniform(0.9, 1.0, (3, n_dlc))
+        prob["rna_M"] = np.array([[4e6], [3e6], [1e6]]) * rng.uniform(0.5, 1.0, (3, n_dlc))
+        prob["rna_mass"], prob["rna_cg"], prob["rna_I"] = 3.5e5, [-1.0, 0.1, 2.0], [4e7, 3e7, 2e7, 1e4, 1e5, 1e4]
+
+    def testTower(self):
+        """The jacket carries the same loads as with those of the tower at its base, but bends together with the tower."""
+        opt = self.tower_options()
+        opt["WISDEM"]["FixedBottomSE"]["frame3dd"]["geom"] = 0  # otherwise the tower also has loads due to its deflection
+        both = self.problem(opt)
+        self.set_steel(both)
+        self.set_tower(both)
+        both.run_model()
+
+        alone = self.problem(self.options())
+        alone.model.options["modeling_options"]["WISDEM"]["FixedBottomSE"]["frame3dd"]["geom"] = 0
+        self.set_steel(alone)
+        z = both["tower_xyz"][:, 2] - both["tower_xyz"][0, 2]
+        L, mid = np.diff(z), 0.5 * (z[1:] + z[:-1])
+        weight = 8000.0 * g * both["tower_A"] * L
+        F, M = both["rna_F"][:, 0].copy(), both["rna_M"][:, 0] + np.cross([0.0, 0.0, z[-1]], both["rna_F"][:, 0])
+        P = np.stack((-both["tower_Pz"][:, 0], both["tower_Py"][:, 0], both["tower_Px"][:, 0]), axis=1)  # along global axes
+        for i in range(len(L)):
+            total = 0.5 * L[i] * (P[i] + P[i + 1])
+            F += total - [0.0, 0.0, weight[i]]
+            # linear load along the element
+            arm = z[i] * total[:2] + L[i] ** 2 * (P[i, :2] / 6 + P[i + 1, :2] / 3)
+            M += [-arm[1], arm[0], 0.0]
+        alone["turbine_F"], alone["turbine_M"] = F[:, np.newaxis], M[:, np.newaxis]
+        alone.run_model()
+        for k in ("jacket_base_F", "jacket_base_M", "jacket_Fz", "jacket_Myy", "jacket_deflection", "constr_stress"):
+            npt.assert_allclose(both[k], alone[k], rtol=1e-5, atol=1e-5 * np.max(np.abs(alone[k])), err_msg=k)
+
+        # With a rigid jacket the tower has the frequencies and modes that it has with a fixed base
+        soft = both["structural_frequencies"].copy()
+        both["E_mat"], both["G_mat"], both["rho_mat"] = 2e14, 7.7e13, 1.0
+        both.run_model()
+        xyz = both["tower_xyz"]
+        section = np.stack([both["tower_" + k] for k in SECTION_INPUTS], axis=1)
+        n = len(xyz)
+        mass = mass_about_node(3.5e5, both["rna_cg"], both["rna_I"])[0]
+        ends = np.c_[np.arange(n - 1), np.arange(1, n)]
+        fixed = frame_model(xyz, ends, section, {0: "all"}, masses=([n - 1], mass[np.newaxis]), cases=[{}]).modes(6, case=0)
+        npt.assert_allclose(both["structural_frequencies"][:2], fixed.freq[:2], rtol=2e-3)
+        for i, name in enumerate(("fore_aft", "side_side")):
+            expected = ModeShapes(fixed, i, 1).coeffs[0]
+            s = np.linspace(0.0, 1.0, 21)[:, np.newaxis] ** np.arange(2, 7)
+            npt.assert_allclose(s @ both["tower_" + name + "_modes"][0], s @ expected, atol=1e-2)
+        self.assertLess(soft[0], 0.99 * fixed.freq[0])
+
     def testPaintedArea(self):
         """The cost of painting counts all braces, also those of the mud line."""
         prob = self.problem(self.options())
@@ -101,6 +175,17 @@ class Test(unittest.TestCase):
             for comp in prob.model.system_iter(recurse=True, typ=ExplicitComponent):
                 with self.subTest(comp=comp.name, m_user=m_user):
                     check_partials(comp, loose=["f1", "f2", "structural_frequencies"])  # f1 and f2 are nearly the same
+
+    def testPartialsWithTower(self):
+        prob = self.problem(self.tower_options(n_dlc=2))
+        self.set_steel(prob)
+        self.set_tower(prob)
+        prob["bay_spacing"] = [0.1, 0.55, 0.9]
+        prob["tower_base_diameter"], prob["transition_piece_mass"], prob["gravity_foundation_mass"] = 6.0, 1e4, 1e3
+        prob["leg_thickness"] = 0.05
+        prob.run_model()
+        # The weight of a tower on the axis has almost no effect on the moment, next to that of the other loads
+        check_partials(prob.model.perf.frame3dd, loose=["f1", "f2", "structural_frequencies", "jacket_base_M"])
 
     def testBucklingPartials(self):
         """The critical stress for global buckling depends on all elements, or only on their yield stress if it is at its lower bound."""

@@ -1067,6 +1067,9 @@ class PoseOptimization(object):
         # Tower and monopile contraints
         tower_constr = self.opt["constraints"]["tower"]
         monopile_constr = self.opt["constraints"]["monopile"]
+        jacket_constr = self.opt["constraints"]["jacket"]
+        fixed_constr = jacket_constr if self.modeling["flags"]["jacket"] else monopile_constr
+        on_fixed = self.modeling["flags"]["monopile"] or self.modeling["flags"]["jacket"]
 
         if tower_constr["height_constraint"]["flag"]:
             wt_opt.model.add_constraint(
@@ -1075,14 +1078,16 @@ class PoseOptimization(object):
                 upper=tower_constr["height_constraint"]["upper_bound"],
             )
 
+        # The tower of a floating turbine leans with its platform
+        tower_post = "towerse_heel.post." if self.modeling["flags"]["floating"] else "towerse.post."
         if tower_constr["stress"]["flag"] and not monopile_constr["stress"]["flag"]:
-            wt_opt.model.add_constraint("towerse.post.constr_stress", upper=1.0)
+            wt_opt.model.add_constraint(tower_post + "constr_stress", upper=1.0)
 
         if tower_constr["global_buckling"]["flag"] and not monopile_constr["global_buckling"]["flag"]:
-            wt_opt.model.add_constraint("towerse.post.constr_global_buckling", upper=1.0)
+            wt_opt.model.add_constraint(tower_post + "constr_global_buckling", upper=1.0)
 
         if tower_constr["shell_buckling"]["flag"] and not monopile_constr["shell_buckling"]["flag"]:
-            wt_opt.model.add_constraint("towerse.post.constr_shell_buckling", upper=1.0)
+            wt_opt.model.add_constraint(tower_post + "constr_shell_buckling", upper=1.0)
 
         if tower_constr["d_to_t"]["flag"]:
             wt_opt.model.add_constraint(
@@ -1104,7 +1109,7 @@ class PoseOptimization(object):
             wt_opt.model.add_constraint("tcons.constr_tower_f_1Pmargin", upper=0.0)
             wt_opt.model.add_constraint("tcons.constr_tower_f_NPmargin", upper=0.0)
 
-        elif tower_constr["frequency_1"]["flag"] and not (self.modeling["flags"]["monopile"] and monopile_constr["frequency_1"]["flag"]):
+        elif tower_constr["frequency_1"]["flag"] and not (on_fixed and fixed_constr["frequency_1"]["flag"]):
             # Cannot set both 1P/3P and hard freq values, so else-if statement here
             wt_opt.model.add_constraint(
                 tower_frequencies(self.modeling["flags"]),
@@ -1151,14 +1156,14 @@ class PoseOptimization(object):
         if monopile_constr["thickness_slope"]["flag"]:
             wt_opt.model.add_constraint("fixedse.thickness_slope", upper=1.0)
 
-        if monopile_constr["frequency_1"]["flag"]:
+        if fixed_constr["frequency_1"]["flag"]:
             # The tower constraint is for the same frequency, and OpenMDAO takes only one constraint for it
-            limits = [monopile_constr["frequency_1"]]
-            if tower_constr["frequency_1"]["flag"] and not tower_constr["frequency"]["flag"]:
+            limits = [fixed_constr["frequency_1"]]
+            if on_fixed and tower_constr["frequency_1"]["flag"] and not tower_constr["frequency"]["flag"]:
                 limits.append(tower_constr["frequency_1"])
             lower, upper = max(k["lower_bound"] for k in limits), min(k["upper_bound"] for k in limits)
             if lower > upper:
-                raise ValueError("The ranges of the constraints frequency_1 of the tower and the monopile do not overlap")
+                raise ValueError("The ranges of the constraints frequency_1 of the tower and its substructure do not overlap")
             wt_opt.model.add_constraint("fixedse.structural_frequencies", indices=[0], lower=lower, upper=upper)
 
         if monopile_constr["pile_depth"]["flag"]:
@@ -1175,8 +1180,6 @@ class PoseOptimization(object):
             wt_opt.model.add_constraint("fixedse.monopile_mass", upper = upper_value, lower = lower_value, ref = 1.e+6)
 
         # Jacket constraints
-        jacket_constr = self.opt["constraints"]["jacket"]
-
         if jacket_constr["stress"]["flag"]:
             wt_opt.model.add_constraint("fixedse.constr_stress", upper=1.0)
 
@@ -1188,14 +1191,6 @@ class PoseOptimization(object):
 
         if jacket_constr["tower_diameter_coupling"]["flag"]:
             wt_opt.model.add_constraint("fixedse.constr_diam_consistency", upper=1.0)
-
-        if jacket_constr["frequency_1"]["flag"]:
-            wt_opt.model.add_constraint(
-                "fixedse.structural_frequencies",
-                indices=[0],
-                lower=jacket_constr["frequency_1"]["lower_bound"],
-                upper=jacket_constr["frequency_1"]["upper_bound"],
-            )
 
         # Hub and drivetrain constraints
         hub_constr = self.opt["constraints"]["hub"]

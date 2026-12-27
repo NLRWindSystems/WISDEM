@@ -127,7 +127,7 @@ prob["tilt"] = 6.0
 prob["access_diameter"] = 2.0
 prob["shaft_deflection_allowable"] = 1e-4
 prob["shaft_angle_allowable"] = 1e-3
-prob["stator_deflection_allowable"] = 1e-4
+prob["stator_deflection_allowable"] = 1e-3
 prob["stator_angle_allowable"] = 1e-3
 
 myones = np.ones(2)

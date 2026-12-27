@@ -641,6 +641,18 @@ class CubicSplineSegment(object):
         return dF
 
 
+def rotation(angles):
+    """Matrix from directions of a body to global ones for roll, pitch and yaw, as in MoorPy."""
+    (sx, sy, sz), (cx, cy, cz) = np.sin(angles), np.cos(angles)
+    return np.array(
+        [
+            [cz * cy, cz * sy * sx - cx * sz, sz * sx + cz * cx * sy],
+            [cy * sz, cz * cx + sz * sy * sx, cx * sz * sy - cz * sx],
+            [-sy, cy * sx, cy * cx],
+        ]
+    )
+
+
 def rotate_by_vector(v, t):
     """Turn the vector v by the rotation vector t (radians, below about 0.5).  Smooth at t = 0."""
     s = np.dot(t, t)

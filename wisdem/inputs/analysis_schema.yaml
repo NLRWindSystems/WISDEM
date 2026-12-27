@@ -1171,7 +1171,7 @@ properties:
                             flag: *flag
                     frequency_1: &towfreq1
                         type: object
-                        description: Targeted range for tower first frequency constraint.  Since first and second frequencies are generally the same for the tower, this usually governs the second frequency as well (both fore-aft and side-side first frequency).  The frequency is that of the tower on its monopile or floating platform; with a jacket it is that of a tower with a fixed base.
+                        description: Targeted range for tower first frequency constraint.  Since first and second frequencies are generally the same for the tower, this usually governs the second frequency as well (both fore-aft and side-side first frequency).  The frequency is that of the tower on its monopile, jacket or floating platform.
                         default: {}
                         properties:
                             flag: *flag
@@ -1268,7 +1268,7 @@ properties:
                     shaft_deflection:
                         type: object
                         default: {}
-                        description: Allowable non-torque deflection of the shaft, in meters, at the generator rotor attachment for direct drive or gearbox attachment for geared drive
+                        description: Allowable non-torque deflection of the shaft, in meters, at the generator rotor attachment for direct drive or gearbox attachment for geared drive.  The limit is for the air gap of direct-drive generators; geared drivetrains usually do not need it
                         properties:
                             flag: *flag
                             upper_bound: &defl_upper
@@ -1281,23 +1281,29 @@ properties:
                     shaft_angle:
                         type: object
                         default: {}
-                        description: Allowable non-torque angular deflection of the shaft, in radians, at the generator rotor attachment for direct drive or gearbox attachment for geared drive
+                        description: Allowable non-torque angular deflection of the shaft, in degrees, at the generator rotor attachment for direct drive or gearbox attachment for geared drive
                         properties:
                             flag: *flag
                             upper_bound: &angular_upper
                                 type: number
-                                default: 1e-3
+                                default: 0.057
                                 minimum: 1e-5
                                 maximum: 30.0
                                 unit: deg
-                                description: Upper limit of angular deflection
+                                description: Upper limit of angular deflection.  The default is one milliradian
                     stator_deflection:
                         type: object
                         default: {}
-                        description: Allowable deflection of the nose or bedplate, in meters, at the generator stator attachment
+                        description: Allowable deflection of the nose or bedplate, in meters, at the generator stator attachment.  The limit is for the air gap of direct-drive generators; geared drivetrains usually do not need it.  The deflection is relative to the tower top, so that a bedplate of a multi-megawatt turbine cannot meet a limit of a tenth of a millimeter
                         properties:
                             flag: *flag
-                            upper_bound: *defl_upper
+                            upper_bound:
+                                type: number
+                                default: 1e-3
+                                minimum: 1e-6
+                                maximum: 1.0
+                                unit: meter
+                                description: Upper limit of deflection
                     stator_angle:
                         type: object
                         default: {}

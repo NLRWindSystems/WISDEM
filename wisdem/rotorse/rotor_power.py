@@ -54,6 +54,7 @@ class RotorPower(Group):
                 "max_allowable_blade_tip_speed",
                 "tsr_operational",
                 "control_pitch",
+                "min_pitch_limit",
                 "drivetrainType",
                 "r",
                 "chord",
@@ -195,6 +196,12 @@ class ComputePowerCurve(SparseJacobianComponent):
             val=0.0,
             units="deg",
             desc="pitch angle in region 2 (and region 3 for fixed pitch machines)",
+        )
+        self.add_input(
+            "min_pitch_limit",
+            val=0.0,
+            units="deg",
+            desc="smallest pitch angle in the regions where the pitch angle is searched for. No effect if larger than control_pitch",
         )
         self.add_input("peak_thrust_shaving", val=1.0, desc="Scalar applied to the max torque within RotorSE for peak thrust shaving. Only used if `peak_thrust_shaving` is True.")
 
@@ -386,6 +393,7 @@ class ComputePowerCurve(SparseJacobianComponent):
                 peak_thrust_shaving=inputs["peak_thrust_shaving"],
                 tsr_operational=inputs["tsr_operational"],
                 control_pitch=inputs["control_pitch"],
+                min_pitch_limit=inputs["min_pitch_limit"],
                 gearbox_efficiency=inputs["gearbox_efficiency"],
                 generator_efficiency=inputs["generator_efficiency"],
                 lss_rpm=inputs["lss_rpm"],
@@ -514,7 +522,7 @@ class ComputePowerCurve(SparseJacobianComponent):
 
     def setup_partials(self):
         limits = ["omega_max", "max_allowable_blade_tip_speed", "tsr_operational", "Rtip", "precone"]
-        control = ["v_min", "v_max", "rated_power", "omega_min", "control_pitch", "peak_thrust_shaving"]
+        control = ["v_min", "v_max", "rated_power", "omega_min", "control_pitch", "min_pitch_limit", "peak_thrust_shaving"]
         drivetrain = ["gearbox_efficiency", "generator_efficiency", "lss_rpm"]
         blade = ["r", "chord", "theta", "precurve", "presweep", "presweepTip"] + ROTOR_SCALARS + ROTOR_TABLES
         everything = list(dict.fromkeys(limits + control + drivetrain + blade))
@@ -565,7 +573,7 @@ class ComputePowerCurve(SparseJacobianComponent):
             gen_eff = load.map(eff.real, eff.imag / 1e-30)
         lss_rpm, driveEta = Dual(regulation[3], lss_rpm.d), Dual(regulation[4], (x["gearbox_efficiency"] * gen_eff).d)
 
-        curve = _PowerCurveDerivatives(RotorDerivatives(ccblade, x), lss_rpm, driveEta, P_rated, x["control_pitch"], speed, U_limit)
+        curve = _PowerCurveDerivatives(RotorDerivatives(ccblade, x), lss_rpm, driveEta, P_rated, x["control_pitch"], x["min_pitch_limit"], speed, U_limit)
         max_T = None
         if points["unshaved"] is not None:
             U_rated, pitch_rated = curve.rated(points["unshaved"], None)
@@ -632,7 +640,8 @@ class _PowerCurve:
 
     The pitch angle at a wind speed is of one of these kinds:
 
-    - "fixed": the minimum pitch angle, where the rotor turns with the optimal tip speed ratio
+    - "fixed": the pitch angle of region 2, where the rotor turns with the optimal tip speed ratio
+    - "lowest": the smallest pitch angle allowed, where the power would be largest below it
     - "best": maximum power, where the rotor speed is at one of its limits below rated power
     - "thrust": the thrust is at its limit
     - "power": rated power
@@ -646,7 +655,9 @@ class _PowerCurve:
 
     def __init__(self, rotor, lss_rpm, efficiency, inputs):
         self.rotor, self.lss_rpm, self.efficiency = rotor, lss_rpm, efficiency
-        self.P_rated, self.min_pitch = inputs["rated_power"][0], inputs["control_pitch"][0]
+        self.P_rated, self.fine_pitch = inputs["rated_power"][0], inputs["control_pitch"][0]
+        limit = inputs["min_pitch_limit"][0]
+        self.lowest = limit if np.real(limit) < np.real(self.fine_pitch) else self.fine_pitch
         self.shaving = inputs["peak_thrust_shaving"][0]
         self.Omega_min = inputs["omega_min"][0]
         self.tsr, self.Rtip = inputs["tsr_operational"][0], inputs["Rtip"][0] * np.cos(np.deg2rad(inputs["precone"][0]))
@@ -686,7 +697,7 @@ class _PowerCurve:
             return now, (ahead - now) / self.H
 
         if near is not None:
-            x, ok = bracketed_newton(slope, np.full(n, near), max(near - 1.0, self.min_pitch), near + 1.0, falling=True)
+            x, ok = bracketed_newton(slope, np.full(n, near), max(near - 1.0, self.lowest), near + 1.0, falling=True)
             if np.all(ok):
                 return x, np.full(n, "best", dtype=object)
         power = lambda x: self.run(np.repeat(U, x.shape[1]), np.repeat(rpm, x.shape[1]), x.ravel()).P.reshape(x.shape)
@@ -694,7 +705,7 @@ class _PowerCurve:
         # next to each other with wavy airfoil curves
         grid, P, top = np.zeros(0), np.zeros((n, 0)), np.zeros(n, dtype=int)
         while len(grid) == 0 or (np.any(top == len(grid) - 1) and len(grid) < 120):
-            more = self.min_pitch + 0.5 * (len(grid) + np.arange(20))
+            more = self.lowest + 0.5 * (len(grid) + np.arange(20))
             grid, P = np.r_[grid, more], np.c_[P, power(np.tile(more, (n, 1)))]
             top = np.argmax(P, axis=1)
         low, high = grid[np.maximum(top - 1, 0)], grid[np.minimum(top + 1, len(grid) - 1)]
@@ -703,7 +714,7 @@ class _PowerCurve:
         i, top = np.arange(n), np.argmax(P, axis=1)
         start = fine[i, top]
         x, ok = bracketed_newton(slope, start, fine[i, np.maximum(top - 1, 0)], fine[i, np.minimum(top + 1, 10)], falling=True)
-        minimum = ~ok & (np.minimum(x, start) <= self.min_pitch + 1e-6)  # the power falls from the minimum pitch angle on
+        minimum = ~ok & (np.minimum(x, start) <= self.lowest + 1e-6)  # the power falls from the smallest pitch angle on
         for k in np.flatnonzero(~ok & ~minimum):
             # The power jumps at its maximum, because the equations of CCBlade have several solutions.  The jumps are small,
             # and a smooth maximum next to it is a better choice for derivatives.
@@ -713,8 +724,9 @@ class _PowerCurve:
                 if found[0]:
                     x[k], ok[k] = root[0], True
                     break
-        x = np.where(minimum, self.min_pitch, np.where(ok, x, start))
-        return x, np.where(minimum, "fixed", np.where(ok, "best", "held")).astype(object)
+        x = np.where(minimum, self.lowest, np.where(ok, x, start))
+        lowest = "lowest" if self.lowest < self.fine_pitch else "fixed"
+        return x, np.where(minimum, lowest, np.where(ok, "best", "held")).astype(object)
 
     def _excess_power(self, U, rpm):
         """Function of the pitch angle for bracketed_newton: power above rated power."""
@@ -738,10 +750,10 @@ class _PowerCurve:
         return x
 
     def _below_rated(self, U, max_T, fix, near=None):
-        """Pitch angles and their kinds with the rotor speed of regions 1.5 to 2.5."""
+        """Pitch angles and their kinds with the rotor speed of regions 1.5 to 2.5.  With fix = "all", the pitch angle of region 2."""
         rpm = self.speed(U)
-        x, kind = np.full(len(U), float(self.min_pitch)), np.full(len(U), "fixed", dtype=object)
-        i = np.flatnonzero(~(self._optimal(U, rpm) | (fix & (rpm <= self.Omega_min))))
+        x, kind = np.full(len(U), float(self.fine_pitch)), np.full(len(U), "fixed", dtype=object)
+        i = [] if fix == "all" else np.flatnonzero(~(self._optimal(U, rpm) | (fix & (rpm <= self.Omega_min))))
         if len(i) > 0:
             x[i], kind[i] = self._best(U[i], rpm[i], near)
         if max_T is not None:
@@ -762,7 +774,7 @@ class _PowerCurve:
             return x[0], kind[0], res.P[0] - 1.0, slope
 
         if low < self.U_limit <= high:
-            # The pitch angle changes from the minimum to the best one where the rotor reaches its maximum speed
+            # The pitch angle changes from the one of region 2 to the best one where the rotor reaches its maximum speed
             before, after = at(self.U_limit * (1 - 1e-7)), at(self.U_limit * (1 + 1e-7))
             if before[2] < 0.0 <= after[2] and before[0] != after[0]:
                 # The power jumps there, and rated power is in between
@@ -800,8 +812,8 @@ class _PowerCurve:
 
     def _regions_1_and_2(self, U, max_T, fix):
         """Points below rated power, and rated conditions or None."""
-        # Power at the minimum pitch angle shows how many points are needed
-        above = np.flatnonzero(self.run(U, self.speed(U), np.full(len(U), float(self.min_pitch))).P >= 1.0)
+        # Power at the pitch angle of region 2 shows how many points are needed
+        above = np.flatnonzero(self.run(U, self.speed(U), np.full(len(U), float(self.fine_pitch))).P >= 1.0)
         n = above[0] + 1 if len(above) else len(U)
         x, kind = self._below_rated(U[:n], max_T, fix)
         while True:
@@ -823,7 +835,7 @@ class _PowerCurve:
         for Ui in U:
             one = np.array([Ui])
             guess = x + change * (Ui - u)
-            root, ok = bracketed_newton(self._excess_power(one, rpm), guess, max(self.min_pitch, x - 5.0), max(x, guess) + 45.0, falling=True)
+            root, ok = bracketed_newton(self._excess_power(one, rpm), guess, max(self.lowest, x - 5.0), max(x, guess) + 45.0, falling=True)
             kind = "power"
             if not ok[0]:  # not enough wind for rated power at this rotor speed
                 root, (kind,) = self._best(one, rpm)
@@ -838,8 +850,11 @@ class _PowerCurve:
         x, kind, rated = self._regions_1_and_2(U, None, fix)
         unshaved, max_T = None, None
         if rated is not None and self.shaving < 1.0:
-            unshaved = rated
-            max_T = self.shaving * self.run(rated["U"], self.speed(rated["U"]), rated["pitch"]).T
+            # As in ROSCO, the limit is a fraction of the thrust at rated power with the pitch angle of region 2.  The best pitch
+            # angle would give a jump: it starts where the rotor reaches its largest speed, and with a little more power it
+            # can have much less thrust.  Without rated power at the pitch angle of region 2 there is no other choice.
+            unshaved = self._regions_1_and_2(U, None, "all")[2] or rated
+            max_T = self.shaving * self.run(unshaved["U"], self.speed(unshaved["U"]), unshaved["pitch"]).T
             x, kind, rated = self._regions_1_and_2(U, max_T, fix)
             if rated is None:  # the thrust limit keeps the rotor below rated power
                 raise ValueError("The rotor does not reach rated power with the limit on thrust from peak_thrust_shaving")
@@ -888,8 +903,9 @@ class _PowerCurve:
 
     def differentiate_pitch(self, U, rpm, pitch, kind, slope, max_T):
         """Pitch angles with the imaginary parts that keep their equations at zero."""
-        out = pitch + 0.0 * self.min_pitch
-        out[kind == "fixed"] = self.min_pitch
+        out = pitch + 0.0 * self.fine_pitch
+        out[kind == "fixed"] = self.fine_pitch
+        out[kind == "lowest"] = self.lowest
         best, other = np.flatnonzero(kind == "best"), np.flatnonzero((kind == "power") | (kind == "thrust"))
         i, n = np.r_[best, best, other], len(best)
         if len(i) == 0:
@@ -909,7 +925,7 @@ class _PowerCurve:
             return self.U_limit, at(self.U_limit)
         if rated["jump"] == "pitch":  # the wind speed of the jump is taken as constant
             return rated["U"], at(rated["U"])
-        U = rated["U"] + 0.0 * self.min_pitch
+        U = rated["U"] + 0.0 * self.fine_pitch
         U = U - 1j * np.imag(self.run(U, self.speed(U), at(U)).P) / rated["slope_U"]
         return U, at(U)
 
@@ -920,9 +936,9 @@ class _PowerCurveDerivatives:
     The same steps as _PowerCurve.differentiate_pitch and differentiate_rated, which do it for one direction.
     """
 
-    def __init__(self, rotor, lss_rpm, efficiency, P_rated, min_pitch, speed, U_limit):
+    def __init__(self, rotor, lss_rpm, efficiency, P_rated, fine_pitch, lowest, speed, U_limit):
         self.rotor, self.lss_rpm, self.efficiency, self.P_rated = rotor, lss_rpm, efficiency, P_rated
-        self.min_pitch, self.speed, self.U_limit = min_pitch, speed, U_limit
+        self.fine_pitch, self.lowest, self.speed, self.U_limit = fine_pitch, lowest, speed, U_limit
 
     def run(self, U, rpm, pitch):
         """Electrical power relative to rated power, and thrust."""
@@ -934,7 +950,7 @@ class _PowerCurveDerivatives:
         """Pitch angles whose derivatives keep their equations at zero."""
         pitch, slope = np.real(pitch), np.real(slope)  # complex arrays, if they were found during a complex step
         H = _PowerCurve.H
-        out = choose(kind == "fixed", self.min_pitch, U.constant(pitch))
+        out = choose(kind == "fixed", self.fine_pitch, choose(kind == "lowest", self.lowest, U.constant(pitch)))
         best, other = np.flatnonzero(kind == "best"), np.flatnonzero((kind == "power") | (kind == "thrust"))
         i, n = np.r_[best, best, other], len(best)
         if len(i) == 0:
@@ -955,7 +971,7 @@ class _PowerCurveDerivatives:
         """Rated wind speed and its pitch angle."""
         x, kind = np.array([rated["pitch"]]), np.array([rated["kind"]])
         at = lambda u: self.pitch(u, self.speed(u), x, kind, rated["slope"], max_T)
-        U = self.min_pitch.constant(np.real(rated["U"]))
+        U = self.fine_pitch.constant(np.real(rated["U"]))
         if rated["jump"] == "limit":
             U = self.U_limit
         elif rated["jump"] is None:

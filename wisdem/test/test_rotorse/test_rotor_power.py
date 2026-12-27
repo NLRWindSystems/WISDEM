@@ -684,6 +684,33 @@ class TestServo(unittest.TestCase):
                         self.assertGreater(P[i], most * (1 - 1e-6))
                         self.assertLess(abs(curve.slopes(V[i : i + 1], rpm[i : i + 1], x[i : i + 1]).P_x[0]), 1e-8)
 
+    def testPitchLimit(self):
+        """The limit of the pitch angle has no effect in region 2, and bounds the pitch angle where it is searched for."""
+        for limit in (-6.0, 3.0):
+            prob = self.powercurve(control_pitch=5.0, min_pitch_limit=limit)
+            kind = prob.model.c._solution[1]["kind"]
+            self.assertIn("fixed", kind)
+            npt.assert_array_equal(prob["pitch"][kind == "fixed"], 5.0)
+            self.assertIn("best" if limit < 0.0 else "lowest", kind)
+            npt.assert_array_equal(prob["pitch"][kind == "lowest"], limit)
+            self.assertLess(np.min(prob["pitch"]), 5.0)
+            npt.assert_array_less(limit - 1e-12, prob["pitch"])
+        # a limit above the pitch angle of region 2 has no effect
+        low, high = (self.powercurve(control_pitch=-3.0, min_pitch_limit=x) for x in (-3.0, 0.0))
+        npt.assert_array_equal(low["pitch"], high["pitch"])
+
+    def testThrustLimitIsContinuous(self):
+        """The thrust limit has no step where rated power moves from below to above the wind speed of the tip speed limit."""
+        # The pitch angle of region 2 is far from the best one, so that the blades start to pitch once the rotor speed is limited
+        tips = np.linspace(80.0, 95.0, 31)
+        limit, limited = [], []
+        for tip in tips:
+            prob = self.powercurve(peak_thrust_shaving=0.8, control_pitch=-3.0, max_allowable_blade_tip_speed=tip)
+            limit.append(prob.model.c._solution[1]["max_T"])
+            limited.append(prob["rated_Omega"][0] * np.pi / 30 * prob["Rtip"][0] > tip * (1 - 1e-6))
+        self.assertEqual(set(limited), {True, False})
+        self.assertLess(np.max(np.abs(np.diff(limit))) / np.mean(limit), 0.01)
+
     def testDerivatives(self):
         for shaving in (1.0, 0.8):
             with self.subTest(shaving=shaving):
@@ -709,6 +736,7 @@ class TestServo(unittest.TestCase):
             "region 3": {},
             "no region 3": dict(region3=False),
             "thrust limit": dict(peak_thrust_shaving=0.8),
+            "smallest pitch angle": dict(control_pitch=5.0, min_pitch_limit=3.0),
             "table of efficiency from the power": dict(lss_rpm=np.zeros(20)),
             "no limit on the tip speed": dict(max_allowable_blade_tip_speed=0.0, omega_max=11.0),
         }
