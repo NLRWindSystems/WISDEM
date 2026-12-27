@@ -48,6 +48,10 @@ jobs:
           conda list
           which pip
           echo $CONDA_PREFIX
+          # Crashes that depend on the processor of the runner look like random failures
+          python -c "import numpy; numpy.show_runtime()"
+          if [[ "$RUNNER_OS" == "Linux" ]]; then lscpu; free -m; fi
+          if [[ "$RUNNER_OS" == "Windows" ]]; then powershell -Command "(Get-CimInstance Win32_Processor).Name"; fi
 
       # Meson finds the compiler of the conda environment by itself
       - name: Install WISDEM
@@ -62,7 +66,15 @@ jobs:
       - name: Run all tests
         if: contains( matrix.os, 'ubuntu')
         run: |
-          pytest -p no:warnings --disable-warnings --cov=wisdem
+          # with the Python code that runs, if something ends the process with SIGTERM (exit code 143)
+          python -c "import faulthandler, os, signal, sys, pytest; faulthandler.register(signal.SIGTERM, file=os.dup(2), chain=True); sys.exit(pytest.main())" -p no:warnings --disable-warnings --cov=wisdem
+
+      - name: Look for the reason of a failure
+        if: failure() && contains( matrix.os, 'ubuntu')
+        run: |
+          free -m
+          sudo dmesg | tail -n 40
+          sudo journalctl --since "15 minutes ago" --no-pager | grep -iE "oom|killed|sigterm|segfault|trap|memory" | tail -n 40 || true
 
       - name: Limited test for non Linux
         if: false == contains( matrix.os, 'ubuntu')
