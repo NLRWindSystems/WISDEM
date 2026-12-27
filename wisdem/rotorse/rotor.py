@@ -2,10 +2,57 @@ import openmdao.api as om
 
 from wisdem.rotorse.blade_cost import BladeCost, BladeSplit, TotalBladeCosts
 from wisdem.rotorse.rotor_power import RotorPower, NoStallConstraint
+from wisdem.commonse.component import ExplicitComponent
 from wisdem.commonse.turbine_class import TurbineClass
 from wisdem.rotorse.rotor_structure import RotorStructure
 from wisdem.rotorse.rotor_elasticity import RotorElasticity
 from wisdem.ccblade.ccblade_component import CCBladeTwist
+
+
+class RotorAngles(ExplicitComponent):
+    """
+    Cone and tilt with the signs of the coordinate systems of RotorSE and CCBlade.
+
+    The geometry file has positive angles for both upwind and downwind rotors: the blades lean away from the tower, and the
+    hub is at the higher end of the shaft.  In RotorSE, a positive cone leans the blades upwind, and a positive tilt lifts
+    the upwind end of the shaft, so that both angles are negative for a downwind rotor.
+
+    Parameters
+    ----------
+    upwind : boolean
+        Flag whether the design is upwind or downwind
+    cone : float, [deg]
+        Cone angle, positive away from the tower
+    uptilt : float, [deg]
+        Shaft tilt, positive with the hub at the higher end
+
+    Returns
+    -------
+    precone : float, [deg]
+        Cone angle, positive in upwind direction
+    tilt : float, [deg]
+        Rotation about the y-axis of the yaw-aligned coordinate system
+    """
+
+    def setup(self):
+        self.add_discrete_input("upwind", True)
+        self.add_input("cone", 0.0, units="deg")
+        self.add_input("uptilt", 0.0, units="deg")
+        self.add_output("precone", 0.0, units="deg")
+        self.add_output("tilt", 0.0, units="deg")
+
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
+        side = 1.0 if discrete_inputs["upwind"] else -1.0
+        outputs["precone"] = side * inputs["cone"]
+        outputs["tilt"] = side * inputs["uptilt"]
+
+    def setup_partials(self):
+        self.declare_partials("precone", "cone")
+        self.declare_partials("tilt", "uptilt")
+
+    def compute_partials(self, inputs, partials, discrete_inputs):
+        side = 1.0 if discrete_inputs["upwind"] else -1.0
+        partials["precone", "cone"] = partials["tilt", "uptilt"] = side
 
 
 class RotorSEProp(om.Group):

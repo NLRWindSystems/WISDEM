@@ -40,7 +40,8 @@ class BladeCurvature(ExplicitComponent):
         self.add_input("r", val=np.zeros(n_span), units="m", desc="location in blade z-coordinate")
         self.add_input("precurve", val=np.zeros(n_span), units="m", desc="location in blade x-coordinate")
         self.add_input("presweep", val=np.zeros(n_span), units="m", desc="location in blade y-coordinate")
-        self.add_input("precone", val=0.0, units="deg", desc="precone angle")
+        self.add_discrete_input("upwind", val=True, desc="Flag whether the design is upwind or downwind")
+        self.add_input("precone", val=0.0, units="deg", desc="precone angle, positive in upwind direction")
         self.add_input("blade_cg_hubcs", val=0.0, units="m", desc="Position of the blade center of gravity in the hub coordinate system.")
 
         # Outputs
@@ -57,9 +58,9 @@ class BladeCurvature(ExplicitComponent):
             "z_az", val=np.zeros(n_span), units="m", desc="location of blade in azimuth z-coordinate system"
         )
         self.add_output("s", val=np.zeros(n_span), units="m", desc="cumulative path length along blade")
-        self.add_output("blades_cg_hubcc", val=0.0, units="m", desc="cg of all blades relative to hub along shaft axis. Distance is should be interpreted as negative for upwind and positive for downwind turbines")
+        self.add_output("blades_cg_hubcc", val=0.0, units="m", desc="cg of all blades relative to the center of the hub along the shaft axis, positive away from the nacelle for upwind and downwind turbines")
 
-    def compute(self, inputs, outputs):
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         # Note that r[0]=Rhub here
         r = inputs["r"]
         precurve = inputs["precurve"]
@@ -89,7 +90,7 @@ class BladeCurvature(ExplicitComponent):
         # Compute cg location of all blades in hub coordinates
         cone_cg = np.interp(r_cg, r, totalCone)
         cg = r_cg * np.sin(np.deg2rad(cone_cg))
-        outputs["blades_cg_hubcc"] = cg
+        outputs["blades_cg_hubcc"] = cg if discrete_inputs["upwind"] else -cg
 
     def setup_partials(self):
         n = self.options["modeling_options"]["WISDEM"]["RotorSE"]["n_span"]
@@ -101,7 +102,7 @@ class BladeCurvature(ExplicitComponent):
         self.declare_partials("s", ["r", "precurve", "presweep"])
         self.declare_partials("blades_cg_hubcc", ["r", "precurve", "precone", "blade_cg_hubcs"])
 
-    def compute_partials(self, inputs, partials):
+    def compute_partials(self, inputs, partials, discrete_inputs):
         r = inputs["r"]
         n = len(r)
         diff = np.eye(n)[1:] - np.eye(n)[:-1]  # differences between consecutive stations
@@ -128,8 +129,9 @@ class BladeCurvature(ExplicitComponent):
         r_cg = inputs["blade_cg_hubcs"]
         W, D = util.interp_weights(r_cg, r)
         angle, slope = np.deg2rad(W @ cone), np.deg2rad(D @ cone)
-        c = r_cg * np.cos(angle)
-        partials["blades_cg_hubcc", "blade_cg_hubcs"] = np.sin(angle) + c * slope
+        side = 1.0 if discrete_inputs["upwind"] else -1.0
+        c = side * r_cg * np.cos(angle)
+        partials["blades_cg_hubcc", "blade_cg_hubcs"] = side * np.sin(angle) + c * slope
         partials["blades_cg_hubcc", "precone"] = np.deg2rad(c)
         partials["blades_cg_hubcc", "precurve"] = c * np.deg2rad(W @ dcone["precurve"])
         partials["blades_cg_hubcc", "r"] = c * (np.deg2rad(W @ dcone["r"]) - slope * W)

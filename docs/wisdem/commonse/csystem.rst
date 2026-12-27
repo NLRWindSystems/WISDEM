@@ -289,7 +289,9 @@ Azimuth-aligned and Blade-aligned
 :numref:`Figure %s <azimuth-blade-fig>` defines the transformation between the azimuth-aligned and blade-aligned coordinate systems.
 The :math:`y_b` and :math:`y_z` axes are in the same direction.
 The two coordinate systems rotate together such that the :math:`x_b` - :math:`z_b` plane is always coplanar with the :math:`x_z` - :math:`z_z` plane.
-The precone angle :math:`\Phi` is positive when rotating about the -:math:`y_z` axis, and causes the blades to tilt away from the nacelle/tower for a downwind machine (tilts toward tower for upwind machine).
+The precone angle :math:`\Phi` is positive when rotating about the -:math:`y_z` axis, and causes the blades to tilt away from the nacelle/tower for an upwind machine (tilts toward tower for downwind machine).
+The geometry yaml file has positive values of cone and tilt for both upwind and downwind machines, which point the blades and the hub away from the tower.  WISDEM changes both signs for downwind machines before the analysis of the rotor.
+The prebend of the blades keeps its sign: positive values are downwind, away from the tower of a downwind machine.
 The blade can employ a variable precone angle along the blade axis.
 The blade-aligned coordinate system is considered local to a section of the blade.
 

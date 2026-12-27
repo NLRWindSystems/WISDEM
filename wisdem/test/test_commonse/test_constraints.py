@@ -35,10 +35,27 @@ class TestPartials(unittest.TestCase):
         options = {"WISDEM": {"RotorSE": {"n_span": 4}, "TowerSE": {"n_height_tower": 5}}}
         blade, tower = np.zeros((4, 3)), np.zeros((5, 3))
         blade[:, 0], blade[:, 1], tower[:, 2] = [0.0, -0.1, -0.8, -3.0], [0.0, 0.1, 0.2, 0.5], np.linspace(0.0, 90.0, 5)
-        inputs = dict(tip_deflection=5.0, Rtip=63.0, ref_axis_blade=blade, precone=2.5, tilt=5.0, overhang=5.0, ref_axis_tower=tower)
+        inputs = dict(tip_deflection=5.0, Rtip=63.0, ref_axis_blade=blade, precone=2.5, tilt=5.0, overhang=5.0, distance_tt_hub=2.4, ref_axis_tower=tower)
         for orientation in ("upwind", "downwind"):
             for d in (np.linspace(6.0, 3.8, 5), np.zeros(5)):
                 self.check(TipDeflectionConstraint(modeling_options=options), rotor_orientation=orientation, outer_diameter_full=d, **inputs)
+
+    def testTipDeflectionSide(self):
+        """A mirrored rotor has the same clearance, and only blades that bend toward the tower use it up."""
+        options = {"WISDEM": {"RotorSE": {"n_span": 2}, "TowerSE": {"n_height_tower": 2}}}
+        tower = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 90.0]])
+        inputs = dict(Rtip=60.0, precone=2.0, tilt=5.0, overhang=5.0, distance_tt_hub=2.4, max_allowable_td_ratio=1.5)
+        inputs.update(ref_axis_tower=tower, outer_diameter_full=[8.0, 4.0])
+        a = np.deg2rad(7.0)
+        height = 92.4 - 60.0 * np.cos(a) - 3.0 * np.sin(a) * -1.0
+        clearance = 5.0 + 60.0 * np.sin(a) + 3.0 * np.cos(a) - (4.0 - 2.0 * height / 90.0)
+        for orientation, side in (("upwind", 1.0), ("downwind", -1.0)):
+            blade = np.array([[0.0, 0.0, 0.0], [-3.0 * side, 0.0, 58.0]])
+            for deflection in (4.0, -4.0):
+                prob = self.check(TipDeflectionConstraint(modeling_options=options), rotor_orientation=orientation,
+                                  ref_axis_blade=blade, tip_deflection=deflection, **inputs)
+                npt.assert_allclose(prob["blade_tip_tower_clearance"], clearance)
+                npt.assert_allclose(prob["tip_deflection_ratio"], 1.5 * side * deflection / clearance)
 
     def testGeometry(self):
         for flag in (True, False):

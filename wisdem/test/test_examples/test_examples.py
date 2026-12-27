@@ -20,6 +20,7 @@ all_scripts = [
     "02_reference_turbines/nrel5mw_driver",
     "02_reference_turbines/iea10mw_driver",
     "02_reference_turbines/iea15mw_driver",
+    "02_reference_turbines/iea15mw_downwind_driver",
     "02_reference_turbines/iea22mw_driver",
     "02_reference_turbines/iea3p4mw_driver",
     "03_blade/blade_driver",
