@@ -23,7 +23,7 @@ examples = os.path.join(
 
 def load(design, folder):
     """Turbine with a generator of the design, where every input has a value of its own."""
-    turbine, options = ("nrel5mw", "nrel5") if design in ("dfig", "scig") else ("IEA-15-240-RWT", "iea15")
+    turbine, options = ("nrel5mw", "nrel5") if design in ("dfig", "scig", "ms_pmsg") else ("IEA-15-240-RWT", "iea15")
     geometry = load_yaml(os.path.join(examples, turbine + ".yaml"))
     generator = geometry["components"]["drivetrain"]["generator"]
     generator.pop("tau_p", None)
@@ -67,6 +67,8 @@ class TestGenerator(unittest.TestCase):
                 # Each input of the design has a source
                 for name in Generator.find_design(design).INPUTS:
                     self.assertNotIn("_auto_ivc", sources[name], name)
+                if design == "ms_pmsg":
+                    self.assertEqual(sources["D_shaft"].split(".")[-1], "hss_diameter")
 
                 for (name, value), (key, *_) in zip(expected.items(), Generator.file_inputs(design).values()):
                     prob["generator." + name] = 2 * value

@@ -91,28 +91,40 @@ class Constraints(ExplicitComponent):
         "K_rad_U": ("K_rad", "K_rad_UL"),
         "D_ratio_L": ("D_ratio", "D_ratio_LL"),
         "D_ratio_U": ("D_ratio", "D_ratio_UL"),
+        # What the cooling allows, at the rated speed
+        "con_current_density": ("current_density_allow", "current_density_stator"),
+        "con_electrical_loading": ("electrical_loading_allow", "electrical_loading"),
     }
+    LIMITS = ("twist_allow", "current_density_allow", "electrical_loading_allow")  # inputs that no other component has
+    CURVES = ("current_density_stator", "electrical_loading")  # with one value for each speed
+
+    def initialize(self):
+        self.options.declare("n_pc", default=20)
 
     @staticmethod
     def units(name):
         if "ratio" in name or "K_rad" in name:
             return None
+        if "current_density" in name or "electrical_loading" in name:
+            return "A/mm**2" if "density" in name else "A/m"
         return "deg" if "twist" in name else "m**3" if "torque" in name else "T" if "B_" in name or "Bs" in name else "m"
 
     def setup(self):
         for name in dict.fromkeys(k for pair in self.DIFFERENCES.values() for k in pair):
-            self.add_input(name, val=0.0, units=self.units(name))
+            value = gm.GENERATOR_INPUTS[name][1] if name in self.LIMITS else 0.0
+            self.add_input(name, val=np.full(self.options["n_pc"] if name in self.CURVES else 1, value), units=self.units(name))
         for name in self.DIFFERENCES:
             self.add_output(name, val=0.0, units=self.units(name))
 
     def compute(self, inputs, outputs):
         for of, (a, b) in self.DIFFERENCES.items():
-            outputs[of] = inputs[a] - inputs[b]
+            outputs[of] = inputs[a] - inputs[b][-1]
 
     def setup_partials(self):
         for of, (a, b) in self.DIFFERENCES.items():
             self.declare_partials(of, a, val=1.0)
-            self.declare_partials(of, b, val=-1.0)
+            last = self.options["n_pc"] - 1 if b in self.CURVES else 0
+            self.declare_partials(of, b, rows=[0], cols=[last], val=-1.0)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -434,7 +446,7 @@ class Generator(om.Group):
         """
         design = cls.find_design(design)
         result = {}
-        for name in design.INPUTS + ["twist_allow"]:
+        for name in design.INPUTS + list(Constraints.LIMITS):
             key, value, units, desc = gm.GENERATOR_INPUTS[name]
             if key is None:
                 continue
@@ -489,7 +501,7 @@ class Generator(om.Group):
             self.add_subsystem(name, component(n_pc=n_pc), promotes=["*"])
         self.add_subsystem("mofi", MofI(), promotes=["*"])
         self.add_subsystem("gen_cost", Cost(), promotes=["*"])
-        self.add_subsystem("constr", Constraints(), promotes=["*"])
+        self.add_subsystem("constr", Constraints(n_pc=n_pc), promotes=["*"])
         self.add_subsystem("eff", PowerElectronicsEff(n_pc=n_pc), promotes=["*"])
         performance = design.components["performance"]
         self.add_subsystem(

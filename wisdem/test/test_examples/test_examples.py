@@ -35,6 +35,7 @@ all_scripts = [
     "06_drivetrain/drivetrain_geared",
     "07_generator/dfig",
     "07_generator/eesg",
+    "07_generator/ms_pmsg",
     "07_generator/pmsg_arms",
     "07_generator/pmsg_disc",
     "07_generator/pmsg_outer",

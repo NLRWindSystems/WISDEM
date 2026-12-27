@@ -54,6 +54,7 @@ GENERATOR_INPUTS = {
     "k_fillr": ("k_fillr", 0.7, None, "Share of copper in the rotor slots"),
     "current_density_design": ("J_s", 6.0, "A/mm**2", "Current density in the stator conductors at rated power, which sets their size"),
     "turns_per_coil": ("N_c", 1.0, None, "Turns of each stator coil"),
+    "parallel_paths": ("a", 1, "discrete", "Parallel paths of each stator phase, a divisor of the number of poles"),
     "magnetizing_current": ("I_0", 0.0, "A", "Magnetizing current"),
     "field_current": ("I_f", 0.0, "A", "Excitation current"),
     "field_turns": ("N_f", 0.0, None, "Turns of the field winding per pole"),
@@ -63,6 +64,7 @@ GENERATOR_INPUTS = {
     # Dimensions
     "rad_ag": ("rad_ag", 0.0, "m", "Air gap radius"),
     "len_s": ("len_s", 0.0, "m", "Length of the stator core"),
+    "len_ag": ("g", 0.0, "m", "Length of the air gap"),
     "h_m": ("h_m", 0.0, "m", "Height of the magnets"),
     "ratio_mw2pp": ("ratio_mw2pp", 0.7, None, "Magnet width relative to the pole pitch"),
     "h_yr": ("h_yr", 0.0, "m", "Height of the rotor yoke"),
@@ -86,6 +88,8 @@ GENERATOR_INPUTS = {
     "G": (None, 0.0, "Pa", "Shear modulus of the structural steel"),
     "poisson_ratio": (None, 0.3, None, "Poisson's ratio of the structural steel"),
     "shear_stress_allow": ("sigma", 40e3, "Pa", "Allowable shear stress in the air gap, from the cooling"),
+    "current_density_allow": ("J_allow", 6.0, "A/mm**2", "Allowable current density in the stator conductors, from the cooling"),
+    "electrical_loading_allow": ("A_allow", 65e3, "A/m", "Allowable electrical loading of the stator, from the cooling"),
     "tilt_transport": ("phi", np.pi / 2.0, "rad", "Angle of the axis to the horizontal for the deflections by weight"),
     "shaft_deflection": (None, 0.0, "m", "Radial deflection of the shaft at the rotor"),
     "shaft_angle": (None, 0.0, "rad", "Slope of the shaft at the rotor"),
@@ -573,6 +577,9 @@ class InnerRotorElectromagnetics(GeneratorComponent):
     ]  # fmt: skip
     OUTPUTS = ACTIVE_OUTPUTS + ["B_tmax", "B_symax", "tau_p", "tau_s", "len_ag", "magnetic_pressure", "rotor_yoke_radius", "R_out"]
 
+    def air_gap(self, x):
+        return 0.002 * x.rad_ag
+
     def stator(self, x):
         """Adds slots and winding to x, and returns the results that follow from them."""
         r, m, q, p = x.rad_ag, x.n_phases, x.slots_per_pole_phase_stator, x.pole_pairs
@@ -627,7 +634,7 @@ class PMSG_Inner_Electromagnetics(InnerRotorElectromagnetics):
         omega = speed(x.rated_rpm)
 
         # ---- Flux densities
-        gap = 0.002 * r
+        gap = self.air_gap(x)
         gap_magnets = gap + x.h_m / x.mu_r
         k_C = eq.carter_factor(gap_magnets, x.slot_opening_stator, x.tau_s)
         g_eff = k_C * gap_magnets
@@ -677,6 +684,26 @@ class PMSG_Inner_Electromagnetics(InnerRotorElectromagnetics):
             "rotor_active_inertia": (M_magnets + M_yoke) * eq.ring_gyration(r_y - x.h_yr, r_m),
             "rotor_yoke_radius": r_y - 0.5 * x.h_yr,
         }
+
+
+class MS_PMSG_Electromagnetics(PMSG_Inner_Electromagnetics):
+    """Winding, magnetic circuit and active parts of a geared, medium-speed permanent magnet generator with an inner rotor.
+
+    The voltage of such a machine only needs a few turns in series, fewer than there are pairs of poles.  The phases have
+    parallel paths for this, and the results are for all paths together.
+    """
+
+    INPUTS = PMSG_Inner_Electromagnetics.INPUTS + ["len_ag", "parallel_paths"]
+    OUTPUTS = [k for k in PMSG_Inner_Electromagnetics.OUTPUTS if k not in ("len_ag", "R_out")]
+
+    def air_gap(self, x):
+        return x.len_ag
+
+    def evaluate(self, x):
+        # Two paths with half of the current each are the same as one path with half of the turns and all of the current
+        x.turns_per_coil = x.turns_per_coil / x.parallel_paths
+        y = super().evaluate(x)
+        return {name: y[name] for name in self.OUTPUTS}
 
 
 class EESG_Electromagnetics(InnerRotorElectromagnetics):
@@ -826,6 +853,42 @@ class DiscStructure(ArmsStructure):
         }
 
 
+class MS_PMSG_Structure(ArmsStructure):
+    """Inner rotor on one plane of arms and stator on two planes of arms, each with a cylinder that stiffens its yoke.
+
+    The torque is that of the shaft of the generator, behind the gearbox.  The cylinder of the stator, its frame, also covers
+    the end windings.  The masses do not have the shaft, the bearings and the cooling system.
+    """
+
+    INPUTS = [k for k in ArmsStructure.INPUTS if k != "rated_torque"] + [
+        "machine_rating", "rated_rpm", "cylinder_thickness_rotor", "cylinder_thickness_stator", "len_ag", "tau_p",
+        "radial_allow_percent", "axial_allow_percent",
+    ]  # fmt: skip
+    OUTPUTS = ArmsStructure.OUTPUTS + ["R_out"]
+
+    def evaluate(self, x):
+        x.rated_torque = x.machine_rating / speed(x.rated_rpm)
+        # Inner and outer radius of the cylinders, and those of the cylinders with their yokes
+        r_yoke = x.rotor_yoke_radius - 0.5 * x.h_yr
+        r_frame = x.rad_ag + x.h_s + x.h_ys
+        parts = {
+            "rotor": (r_yoke - x.cylinder_thickness_rotor, r_yoke, r_yoke - x.cylinder_thickness_rotor, r_yoke + x.h_yr, 1),
+            "stator": (r_frame, r_frame + x.cylinder_thickness_stator, r_frame - x.h_ys, r_frame + x.cylinder_thickness_stator, 2),
+        }
+        y = {"R_out": parts["stator"][1]}
+        for part, (r_in, r_out, R_in, R_out, planes) in parts.items():
+            length = x.len_s + (2 * x.tau_p if part == "stator" else 0.0)
+            mass = x.rho_Fes * np.pi * (r_out**2 - r_in**2) * length
+            R = 0.5 * (R_in + R_out)
+            y.update(self.arms(x, part, R, R_out - R_in, getattr(x, part + "_active_mass") + mass, planes))
+            y[part + "_structural_mass"] = y[part + "_structural_mass"] + mass
+            y[part + "_structural_inertia"] = y[part + "_structural_inertia"] + mass * eq.ring_gyration(r_in, r_out)
+            y["radial_allow_" + part] = x.len_ag * x.radial_allow_percent / 100
+            y["axial_allow_" + part] = x.len_s * x.axial_allow_percent / 100
+            y["tangential_allow_" + part] = np.deg2rad(0.05) * R
+        return y
+
+
 class PMSG_Inner_Performance(Performance):
     """Currents, losses and efficiency of the permanent magnet generators with an inner rotor at any speed and power.
 
@@ -839,6 +902,16 @@ class PMSG_Inner_Performance(Performance):
         reactance = 2 * np.pi * x.frequency * x.stator_inductance
         I_s, ratio = eq.stator_current(x.power, x.n_phases, x.E_p, reactance)
         return I_s, 0.0, {"reactance_ratio": ratio}
+
+
+class MS_PMSG_Performance(PMSG_Inner_Performance):
+    """Currents, losses and efficiency of the geared permanent magnet generator at any speed and power.
+
+    The converter keeps the terminal voltage as high as the no-load voltage.  As for the other geared generators, 0.5% of the
+    rated power are stray losses.
+    """
+
+    STRAY_LOSS = 0.005
 
 
 class EESG_Performance(Performance):
@@ -1148,5 +1221,6 @@ DESIGNS = {
     "pmsg_disc": GeneratorDesign(
         PMSG_Inner_Electromagnetics, DiscStructure, PMSG_Inner_Performance, file_keys={"disc_thickness_rotor": "t_d"}
     ),
+    "ms_pmsg": GeneratorDesign(MS_PMSG_Electromagnetics, MS_PMSG_Structure, MS_PMSG_Performance, GearedTotals),
     "pmsg_outer": GeneratorDesign(PMSG_Outer_Electromagnetics, PMSG_Outer_Structure, PMSG_Outer_Performance),
 }

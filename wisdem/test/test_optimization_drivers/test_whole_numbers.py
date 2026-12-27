@@ -41,6 +41,14 @@ class TestWholeNumbers(unittest.TestCase):
         self.assertLess(relaxed, best)
         npt.assert_array_less(6.7 - 1e-6, prob["g"])
 
+    def testBounds(self):
+        """No number is outside of the bounds of its variable, also if that is not a whole number."""
+        prob = problem()
+        prob.model.set_design_var_options("n", lower=1.0, upper=3.5)
+        prob.model.set_design_var_options("k", lower=0.0, upper=33.0)
+        optimize_whole_numbers(prob, {"n": 1, "k": 5})
+        npt.assert_array_less([prob["n"][0], prob["k"][0]], [3.1, 30.1])
+
     def testNoDesign(self):
         with self.assertRaises(RuntimeError):
             optimize_whole_numbers(problem(50.0), {"n": 1})

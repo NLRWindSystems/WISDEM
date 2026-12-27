@@ -7,7 +7,7 @@ def optimize_whole_numbers(prob, steps):
     """Optimize with fractions first, and then make one design variable after the other whole.
 
     Each variable is fixed at the whole numbers below and above its optimum, the others are optimized again for both, and the
-    better design stays.  This takes about two short optimizations for each variable, and all of them use gradients.  The
+    better design stays.  The bounds of the variables still apply.  This takes about two short optimizations for each variable, and all of them use gradients.  The
     result is close to the best design with whole numbers if the objective does not change much from one number to the next,
     as for numbers of poles or turns.  Choices without a meaning in between, such as the type of a winding, need one
     optimization each.
@@ -41,6 +41,7 @@ def optimize_whole_numbers(prob, steps):
 
     prob.final_setup()
     variables = model.get_design_vars(recurse=True, use_prom_ivc=True)
+    bounds = {meta["name"]: [float(np.ravel(meta[k])[0]) for k in ("lower", "upper")] for meta in variables.values()}
     success, relaxed = optimize()
     if not success:
         raise RuntimeError("The optimization with fractions did not converge")
@@ -49,6 +50,8 @@ def optimize_whole_numbers(prob, steps):
     for name, step in steps.items():
         x = float(np.ravel(design[name])[0]) / step
         candidates = {np.round(x)} if abs(x - np.round(x)) < 1e-6 else {np.floor(x), np.ceil(x)}
+        lower, upper = bounds[name]
+        candidates = {c for c in candidates if lower - 1e-6 <= c * step <= upper + 1e-6}
         results = []
         for value in sorted(candidates):
             restore(design)

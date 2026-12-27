@@ -43,6 +43,15 @@ VALUES = {
         **DIRECT_5MW, **ARMS_ROTOR, "rad_ag": 3.2, "len_s": 1.4, "h_s": 0.06, "pole_pairs": 59.0, "field_current": 69.0,
         "field_turns": 100.0, "h_ys": 0.13, "h_yr": 0.12, "slots_per_pole_phase_stator": 2,
     },
+    "ms_pmsg": {
+        **COMMON, "machine_rating": 15e6, "shaft_rpm": np.linspace(600.0, 898.8, 5), "rad_ag": 0.9, "len_s": 0.74, "len_ag": 0.006,
+        "h_s": 0.05, "slot_width_ratio_stator": 0.375, "slots_per_pole_phase_stator": 2, "coil_span_stator": 5.0 / 6.0,
+        "turns_per_coil": 2.0, "parallel_paths": 4, "pole_pairs": 10.0, "h_m": 0.017, "B_r": 1.279, "k_fes": 0.95, "h_yr": 0.07,
+        "h_ys": 0.07, "D_shaft": 0.6, "cylinder_thickness_rotor": 0.045, "cylinder_thickness_stator": 0.045,
+        "n_arms_rotor": 6.0, "arm_width_rotor": 0.2, "arm_depth_rotor": 0.4, "arm_thickness_rotor": 0.02, "n_arms_stator": 5.0,
+        "arm_width_stator": 0.2, "arm_depth_stator": 0.3, "arm_thickness_stator": 0.02, "radial_allow_percent": 10.0,
+        "axial_allow_percent": 2.0, "shear_stress_allow": 50e3,
+    },
     "dfig": {
         **GEARED_5MW, "rad_ag": 0.61, "len_s": 0.49, "h_s": 0.08, "slot_height_rotor": 0.1, "magnetizing_current": 40.0,
         "B_symax": 1.3, "slip_max": -0.2, "slots_per_pole_phase_stator": 5, "slots_per_pole_phase_rotor": 4,
@@ -268,6 +277,55 @@ class TestElectromagnetics(unittest.TestCase):
         npt.assert_allclose(prob["torque_volume_required"], 4.143289e6 / (2 * np.pi * 48.373e3))
         # The current and the field give the torque: P = 3 E I_q
         npt.assert_array_less(5e6 / 3 / prob["E_p"][-1], prob["stator_current"][-1])
+
+    def testMediumSpeed(self):
+        prob = run("ms_pmsg")
+        omega = 898.8 * np.pi / 30
+        turns = 2 * 10 * 2 * 2 / 4  # in series, with 40 coils of 2 turns for each phase in 4 paths
+        npt.assert_allclose(prob["turns_per_phase_stator"], turns)
+        k_w = np.sin(np.deg2rad(75)) * np.cos(np.deg2rad(15))
+        npt.assert_allclose(prob["E_p"][-1], np.sqrt(2) * turns * k_w * 0.74 * 0.9 * omega * prob["B_g"][0])
+        # The torque by the shear stress in the air gap is that of the shaft, for the part of the current in phase with E
+        active = 15e6 / 3 / prob["E_p"][-1]
+        loading = active / prob["stator_current"][-1] * prob["electrical_loading"][-1]
+        shear = k_w * prob["B_g"][0] * loading / np.sqrt(2)
+        npt.assert_allclose(2 * np.pi * 0.9**2 * 0.74 * shear, 15e6 / omega)
+
+        # Twice the paths with twice the turns are the same machine
+        same = run("ms_pmsg", parallel_paths=8, turns_per_coil=4.0)
+        for name in ("E_p", "stator_current", "current_density_stator", "Losses", "generator_mass", "stator_inductance"):
+            npt.assert_allclose(prob[name], same[name], err_msg=name)
+
+        # The cylinders, of which that of the stator covers the end windings
+        thin = run("ms_pmsg", cylinder_thickness_stator=1e-9)
+        r = 0.9 + 0.05 + 0.07
+        frame = 7850 * np.pi * ((r + 0.045) ** 2 - r**2) * (0.74 + 2 * np.pi * 0.9 / 10)
+        npt.assert_allclose(prob["stator_mass"] - thin["stator_mass"], frame, rtol=5e-3)
+        npt.assert_allclose(prob["R_out"], r + 0.045)
+        npt.assert_allclose(prob["radial_allow_rotor"], 0.0006)
+
+    def testMediumSpeedLimits(self):
+        """The limits show that a very small machine with a very high current is not possible."""
+        prob = run("ms_pmsg")
+        for name in ("con_current_density", "con_electrical_loading", "con_torque", "con_Bsmax", "con_radial_rotor",
+                     "con_radial_stator", "con_tangential_rotor", "con_tangential_stator"):  # fmt: skip
+            npt.assert_array_less(0.0, prob[name], err_msg=name)
+        npt.assert_allclose(prob["con_current_density"], 6.0 - prob["current_density_stator"][-1])
+        npt.assert_allclose(prob["con_electrical_loading"], 65e3 - prob["electrical_loading"][-1])
+        npt.assert_array_less(prob["reactance_ratio"], 0.6)
+        npt.assert_array_less(prob["B_tmax"], 1.8)
+        npt.assert_array_less(prob["B_symax"], 1.7)
+
+        # Main dimensions for 15 MW in table 9 of Barter et al., Applied Energy 344 (2023) 121272
+        small = run(
+            "ms_pmsg", rad_ag=0.5, len_s=0.585, len_ag=0.00894, h_s=0.025, h_m=0.0122, h_ys=0.0263, h_yr=0.0962,
+            slots_per_pole_phase_stator=1, coil_span_stator=1.0, parallel_paths=1, slot_width_ratio_stator=0.45,
+            ratio_mw2pp=0.831,
+        )  # fmt: skip
+        for name in ("con_current_density", "con_electrical_loading", "con_torque"):
+            npt.assert_array_less(small[name], 0.0, err_msg=name)
+        npt.assert_array_less(40.0, small["current_density_stator"][-1])
+        npt.assert_array_less(1.0, small["reactance_ratio"][-1])
 
     def testPMSGOuter(self):
         prob = run("pmsg_outer")

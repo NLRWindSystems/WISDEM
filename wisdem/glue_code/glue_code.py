@@ -443,7 +443,11 @@ class WT_RNTA(om.Group):
                 if "D_nose" in gen_inputs:
                     self.connect("drivetrain.nose_diameter", "drivese.generator.D_nose", src_indices=[-1])
                 if "D_shaft" in gen_inputs:
-                    self.connect("drivetrain.lss_diameter", "drivese.generator.D_shaft", src_indices=[0])
+                    # The shaft that carries the rotor of the generator, at the side of the generator
+                    if modeling_options["WISDEM"]["DriveSE"]["direct"]:
+                        self.connect("drivetrain.lss_diameter", "drivese.generator.D_shaft", src_indices=[0])
+                    else:
+                        self.connect("drivetrain.hss_diameter", "drivese.generator.D_shaft", src_indices=[-1])
 
         # The user gives the mass properties of the hub and the drivetrain
         if elastic_drivetrain:
