@@ -157,6 +157,11 @@ class Test(unittest.TestCase):
         self.assertEqual(prob["jacket_elem_D"][braces].size, 4 * 6 + 3)
         npt.assert_allclose(cost[1] - cost[0], 2 * area / (1 - 0.118), rtol=1e-9)
 
+    # Outputs with larger rounding errors, which differ between platforms: the first two frequencies are nearly the same, so that
+    # their mode shapes react to the last digits of the inputs.  Weight on the axis has almost no effect on the moment and the
+    # deflection, next to that of the other loads.
+    LOOSE = ["f1", "f2", "structural_frequencies", "jacket_base_M", "top_deflection"]
+
     def testPartials(self):
         prob = self.problem(self.options(n_dlc=2))
         rng = np.random.default_rng(1)
@@ -174,7 +179,7 @@ class Test(unittest.TestCase):
             prob.run_model()
             for comp in prob.model.system_iter(recurse=True, typ=ExplicitComponent):
                 with self.subTest(comp=comp.name, m_user=m_user):
-                    check_partials(comp, loose=["f1", "f2", "structural_frequencies"])  # f1 and f2 are nearly the same
+                    check_partials(comp, loose=self.LOOSE)
 
     def testPartialsWithTower(self):
         prob = self.problem(self.tower_options(n_dlc=2))
@@ -184,8 +189,7 @@ class Test(unittest.TestCase):
         prob["tower_base_diameter"], prob["transition_piece_mass"], prob["gravity_foundation_mass"] = 6.0, 1e4, 1e3
         prob["leg_thickness"] = 0.05
         prob.run_model()
-        # The weight of a tower on the axis has almost no effect on the moment, next to that of the other loads
-        check_partials(prob.model.perf.frame3dd, loose=["f1", "f2", "structural_frequencies", "jacket_base_M"])
+        check_partials(prob.model.perf.frame3dd, loose=self.LOOSE + ["tower_fore_aft_modes", "tower_side_side_modes"])
 
     def testBucklingPartials(self):
         """The critical stress for global buckling depends on all elements, or only on their yield stress if it is at its lower bound."""

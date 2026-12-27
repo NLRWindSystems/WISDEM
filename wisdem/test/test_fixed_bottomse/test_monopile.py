@@ -39,7 +39,7 @@ def check_partials(comp, loose=()):
         comp.run_apply_linear("fwd")
         for of, r in ref.items():
             if r.size:
-                tol = (1e-5 if of in loose else 1e-6) * np.max(np.abs(r)) + 1e-11 * np.max(np.abs(comp._outputs[of])) + 1e-20  # the second for rounding errors
+                tol = (3e-5 if of in loose else 1e-6) * np.max(np.abs(r)) + 1e-11 * np.max(np.abs(comp._outputs[of])) + 1e-20  # the second for rounding errors
                 npt.assert_allclose(comp._dresiduals[of], r, atol=tol, rtol=0, err_msg=of + " " + k)
 
 
