@@ -109,11 +109,11 @@ Where :math:`R_{disc}` is assumed to be 1% of the blade length
 Generator
 ==================
 
-The user has the option to select a simplified sizing of the generator, consistent with the level of fidelity of other components described here.  However, a far more detailed and rigorous generator design approach is available through the GeneratorSE set of codes.  The description of this methodology is beyond the scope of this document, and is best described in the original `GeneratorSE report <https://www.nrel.gov/docs/fy17osti/66462.pdf>`_.  Suffice to say here that this approach includes electromagnetic sizing and performance estimation, structural analysis and sizing through optimization constraints, basic thermal design, and more granular mass and cost roll-up.  In this way the user can direct the optimizer to trade magnet, copper, and structural mass against one another to achieve the optimal generator design for a specific implementation and set of constraints.  The user can choose from a number of different generator technologies:
+The user has the option to select a simplified sizing of the generator, consistent with the level of fidelity of other components described here.  However, a far more detailed and rigorous generator design approach is available through the GeneratorSE set of codes.  It is described in :ref:`generator_models`.  Suffice to say here that this approach includes electromagnetic sizing and performance estimation, structural analysis and sizing through optimization constraints, and more granular mass and cost roll-up.  In this way the user can direct the optimizer to trade magnet, copper, and structural mass against one another to achieve the optimal generator design for a specific implementation and set of constraints.  The user can choose from a number of different generator technologies:
 
-* *PMSG-Outer*: Permanent magnet synchronous generator (outer generator - inner stator)
-* *PMSG-Disc*: Permanent magnet synchronous generator (inner generator - outer stator) with solid disc stator support
-* *PMSG-Arms*: Permanent magnet synchronous generator (inner generator - outer stator) with arm/spoke stator support
+* *PMSG-Outer*: Permanent magnet synchronous generator (outer rotor - inner stator)
+* *PMSG-Disc*: Permanent magnet synchronous generator (inner rotor - outer stator) with solid disc rotor support
+* *PMSG-Arms*: Permanent magnet synchronous generator (inner rotor - outer stator) with arm/spoke support
 * *EESG*: Electrically excited synchronous generator
 * *DFIG*: Doubly fed induction generator
 * *SCIG*: Squirrel-cage induction generator
@@ -142,7 +142,7 @@ Where :math:`\eta` is the efficiency and the constants are:
 | Geared | 0.01289 | 0.0     | 0.0851 |
 +--------+---------+---------+--------+
 
-Whether doing detailed or simplified modeling of the generator, the moment of inertia is estimated in the same way.  Like the gearbox, for the purposes of estimating the moment of inertia, the generator is assumed to be a solid cylinder, so the axial and transverse values are:
+The detailed models calculate the moments of inertia from the radii of their parts.  For the simplified model, like the gearbox, for the purposes of estimating the moment of inertia, the generator is assumed to be a solid cylinder, so the axial and transverse values are:
 
 .. math::
    I_0 &= m_{generator} R_{generator}^2 / 2\\

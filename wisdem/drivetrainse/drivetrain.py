@@ -218,7 +218,8 @@ class DrivetrainSE(om.Group):
         def add_generator():
             self.add_subsystem("rpm", dc.RPM_Input(n_pc=n_pc), promotes=["*"])
             if dogen:
-                gentype = self.options["modeling_options"]["WISDEM"]["DriveSE"]["generator"]["type"]
+                gentype = opt["generator"]["type"]
+                torque = ["rated_torque"] if "rated_torque" in Generator.find_design(gentype).INPUTS else []
                 self.add_subsystem(
                     "generator",
                     Generator(design=gentype, n_pc=n_pc),
@@ -229,12 +230,12 @@ class DrivetrainSE(om.Group):
                         "generator_I",
                         "machine_rating",
                         "generator_efficiency",
-                        "rated_torque",
                         ("rotor_mass", "generator_rotor_mass"),
                         ("rotor_I", "generator_rotor_I"),
                         ("stator_mass", "generator_stator_mass"),
                         ("stator_I", "generator_stator_I"),
-                    ],
+                    ]
+                    + torque,
                 )
             else:
                 self.add_subsystem("gensimp", dc.GeneratorSimple(direct_drive=direct, n_pc=n_pc), promotes=["*"])
@@ -320,10 +321,15 @@ class DrivetrainSE(om.Group):
 
             if direct:
                 self.connect("lss_rpm", "generator.shaft_rpm")
-                self.connect("torq_deflection", "generator.y_sh")
-                self.connect("torq_angle", "generator.theta_sh")
-                self.connect("stator_deflection", "generator.y_bd")
-                self.connect("stator_angle", "generator.theta_bd")
+                # Only some designs use the deflections of the shaft and the nose
+                deflections = {
+                    "shaft_deflection": "torq_deflection",
+                    "shaft_angle": "torq_angle",
+                    "bedplate_deflection": "stator_deflection",
+                    "bedplate_angle": "stator_angle",
+                }
+                for name in set(deflections) & set(Generator.find_design(opt["generator"]["type"]).INPUTS):
+                    self.connect(deflections[name], "generator." + name)
 
                 self.linear_solver = lbgs = om.LinearBlockGS()
                 self.nonlinear_solver = nlbgs = om.NonlinearBlockGS()

@@ -220,7 +220,7 @@ properties:
                         properties:
                             type:
                                 type: string
-                                enum: [dfig, eesg, scig, pmsg_outer, pmsg_arms, pmsg_disc, DFIG, EESG, SCIG, PMSG_Outer, PMSG_Arms, PMSG_Disc]
+                                enum: [dfig, eesg, scig, ms_pmsg, pmsg_outer, pmsg_arms, pmsg_disc, DFIG, EESG, SCIG, MS_PMSG, PMSG_Outer, PMSG_Arms, PMSG_Disc]
                                 default: pmsg_outer
                                 description: Type of generator architecture for detailed property, performance, and cost modeling
             TowerSE:

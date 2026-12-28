@@ -211,353 +211,523 @@ properties:
                     generator:
                         type: object
                         properties:
+                            type:
+                                type: string
+                                enum: [DFIG, dfig, EESG, eesg, SCIG, scig, MS_PMSG, ms_pmsg, PMSG_Arms, PMSG_ARMS, pmsg_arms, PMSG_Disc, PMSG_Disk, PMSG_DISC, PMSG_DISK, pmsg_disk, pmsg_disc, PMSG_Outer, PMSG_OUTER, pmsg_outer]
+                                description: "Design of the generator"
                             generator_type:
                                 type: string
                                 default: DFIG
-                                enum: [DFIG, dfig, EESG, eesg, SCIG, scig, PMSG_Arms, PMSG_ARMS, pmsg_arms, PMSG_Disc, PMSG_Disk, PMSG_DISC, PMSG_DISK, pmsg_disk, pmsg_disc, PMSG_Outer, PMSG_OUTER, pmsg_outer]
+                                enum: [DFIG, dfig, EESG, eesg, SCIG, scig, MS_PMSG, ms_pmsg, PMSG_Arms, PMSG_ARMS, pmsg_arms, PMSG_Disc, PMSG_Disk, PMSG_DISC, PMSG_DISK, pmsg_disk, pmsg_disc, PMSG_Outer, PMSG_OUTER, pmsg_outer]
+                                description: "Older name of type, which takes precedence"
                             B_r:
                                 type: number
                                 default: 1.2
                                 units: T
-                                description: Words
                                 minimum: 0.0
+                                maximum: 5.0
+                                description: "Remanent flux density of the magnets (pmsg_arms, pmsg_disc, ms_pmsg, pmsg_outer)"
                             P_Fe0e:
                                 type: number
                                 default: 1.0
                                 units: W/kg
                                 minimum: 0.0
                                 maximum: 1000.0
-                                description: Words
+                                description: "Specific eddy current loss of the iron at 1.5 T and 60 Hz (all designs)"
                             P_Fe0h:
                                 type: number
                                 default: 4.0
                                 units: W/kg
                                 minimum: 0.0
                                 maximum: 1000.0
-                                description: Words
+                                description: "Specific hysteresis loss of the iron at 1.5 T and 60 Hz (all designs)"
                             S_N:
                                 type: number
-                                default: -0.002
                                 minimum: -100.0
                                 maximum: 0.0
-                                description: Words
+                                description: "No longer used"
                             S_Nmax:
                                 type: number
                                 default: -0.2
                                 minimum: -100.0
                                 maximum: 0.0
-                                description: Words
+                                description: "Slip at the highest speed, which sets the turns ratio of rotor and stator (dfig)"
                             alpha_p:
                                 type: number
-                                default: 1.0995574287564276
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "No longer used"
                             b_r_tau_r:
                                 type: number
                                 default: 0.45
                                 minimum: 0.0
-                                maximum: 100.0
-                                description: Words
+                                maximum: 1.0
+                                description: "Rotor slot width relative to the slot pitch (scig, dfig)"
                             b_ro:
                                 type: number
                                 default: 0.004
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Width of the opening of the rotor slots (scig, dfig)"
                             b_s_tau_s:
                                 type: number
                                 default: 0.45
                                 minimum: 0.0
-                                maximum: 100.0
-                                description: Words
+                                maximum: 1.0
+                                description: "Stator slot width relative to the slot pitch (scig, dfig, eesg, pmsg_arms, pmsg_disc, ms_pmsg)"
                             b_so:
                                 type: number
                                 default: 0.004
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Width of the opening of the stator slots (scig, dfig, eesg, pmsg_arms, pmsg_disc, ms_pmsg)"
                             cofi:
                                 type: number
                                 default: 0.85
                                 minimum: 0.0
-                                maximum: 100.0
-                                description: Words
+                                maximum: 1.0
+                                description: "Power factor (scig, eesg)"
                             freq:
                                 type: number
                                 default: 60.0
                                 units: Hz
                                 minimum: 1.0
                                 maximum: 1000.0
-                                description: Words
+                                description: "Grid frequency, that of the stator of the DFIG (dfig)"
                             h_i:
                                 type: number
-                                default: 0.001
                                 units: m
                                 minimum: 0.0
                                 maximum: 1.0
-                                description: Words
+                                description: "No longer used"
                             h_sy0:
                                 type: number
-                                default: 0.0
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "No longer used"
                             h_w:
                                 type: number
                                 default: 0.005
                                 units: m
                                 minimum: 0.0
                                 maximum: 1.0
-                                description: Words
+                                description: "Height of the slot wedge (all designs)"
                             k_fes:
                                 type: number
                                 default: 0.9
                                 minimum: 0.0
-                                maximum: 100.0
-                                description: Words
+                                maximum: 1.0
+                                description: "Share of iron in the length of the stator laminations (pmsg_arms, pmsg_disc, ms_pmsg, pmsg_outer)"
                             k_fillr:
                                 type: number
                                 default: 0.7
                                 minimum: 0.0
-                                maximum: 100.0
-                                description: Words
+                                maximum: 1.0
+                                description: "Share of copper in the rotor slots (dfig, eesg)"
                             k_fills:
                                 type: number
                                 default: 0.65
                                 minimum: 0.0
-                                maximum: 100.0
-                                description: Words
+                                maximum: 1.0
+                                description: "Share of copper in the stator slots (all designs)"
                             k_s:
                                 type: number
                                 default: 0.2
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Share of the magnetomotive force lost in saturated iron (eesg)"
                             m:
                                 type: integer
                                 default: 3
-                                minimum: 0
+                                minimum: 1
                                 maximum: 100
-                                description: Words
+                                description: "Number of phases (all designs)"
                             mu_0:
                                 type: number
-                                default: 1.2566370614359173e-06
-                                units: m*kg/s^2/A^2
+                                default: 1.2566370614e-6
+                                units: H/m
                                 minimum: 0.0
                                 maximum: 1.0
-                                description: Permittivity of free space
+                                description: "Permeability of free space (all designs)"
                             mu_r:
                                 type: number
                                 default: 1.06
-                                units: m*kg/s^2/A^2
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Relative permeability of the magnets (pmsg_arms, pmsg_disc, ms_pmsg, pmsg_outer)"
                             p:
                                 type: number
-                                default: 3.0
                                 minimum: 0.0
-                                maximum: 100.0
-                                description: Words
+                                maximum: 1000.0
+                                description: "Number of pole pairs (all designs)"
                             phi:
                                 type: number
-                                default: 90
+                                default: 90.0
                                 units: deg
                                 minimum: 0.0
                                 maximum: 180.0
-                                description: Words
+                                description: "Angle of the axis to the horizontal for the deflections by weight (eesg, pmsg_arms, pmsg_disc, ms_pmsg, pmsg_outer)"
                             q1:
                                 type: integer
                                 default: 6
-                                minimum: 0
+                                minimum: 1
                                 maximum: 100
-                                description: Words
-                            q3:
+                                description: "Stator slots per pole and phase (scig, dfig, eesg, pmsg_arms, pmsg_disc, ms_pmsg)"
+                            q2:
                                 type: integer
                                 default: 4
-                                minimum: 0
+                                minimum: 1
                                 maximum: 100
-                                description: Words
+                                description: "Rotor slots per pole and phase (scig, dfig)"
                             ratio_mw2pp:
                                 type: number
                                 default: 0.7
                                 minimum: 0.0
-                                maximum: 100.0
-                                description: Words
+                                maximum: 1.0
+                                description: "Magnet width relative to the pole pitch (pmsg_arms, pmsg_disc, ms_pmsg, pmsg_outer)"
                             resist_Cu:
                                 type: number
-                                default: 2.52
-                                units: ohm/m
+                                default: 2.52e-8
+                                units: ohm*m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Resistiity of copper
+                                description: "Resistivity of copper at the operating temperature (all designs)"
                             sigma:
                                 type: number
-                                default: 40.e+3
-                                units: kg/s^2/m
+                                default: 40000.0
+                                units: Pa
                                 minimum: 0.0
-                                maximum: 100.e+6
-                                description: Maximum allowable shear stress
+                                maximum: 1.0e+8
+                                description: "Allowable shear stress in the air gap, from the cooling (all designs)"
                             y_tau_p:
                                 type: number
                                 default: 1.0
                                 minimum: 0.0
-                                maximum: 100.0
-                                description: Words
+                                maximum: 1.0
+                                description: "Coil span of the stator relative to the pole pitch (scig, dfig, eesg, pmsg_arms, pmsg_disc, ms_pmsg)"
                             y_tau_pr:
                                 type: number
-                                default: 0.83333333
+                                default: 0.8333333333333334
                                 minimum: 0.0
-                                maximum: 100.0
-                                description: Words
+                                maximum: 1.0
+                                description: "Coil span of the rotor relative to the pole pitch (dfig)"
                             I_0:
                                 type: number
                                 default: 0.0
                                 units: A
                                 minimum: 0.0
-                                maximum: 100.0
-                                description: Words
+                                maximum: 1.0e+5
+                                description: "Magnetizing current (scig, dfig)"
                             d_r:
                                 type: number
                                 default: 0.0
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Axial depth of the rotor arms (eesg, pmsg_arms, ms_pmsg)"
                             h_m:
                                 type: number
                                 default: 0.0
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Height of the magnets (pmsg_arms, pmsg_disc, ms_pmsg, pmsg_outer)"
                             h_0:
                                 type: number
-                                default: 0.0
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Height of the opening of the stator slots (pmsg_outer)"
+                            h_r:
+                                type: number
+                                units: m
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Height of the rotor slots (scig, dfig)"
                             h_s:
                                 type: number
                                 default: 0.0
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Height of the stator slots (all designs)"
                             len_s:
                                 type: number
                                 default: 0.0
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Length of the stator core (all designs)"
                             n_r:
                                 type: number
-                                default: 0.0
+                                default: 5.0
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Number of rotor arms (eesg, pmsg_arms, ms_pmsg)"
                             rad_ag:
                                 type: number
                                 default: 0.0
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Air gap radius (all designs)"
                             t_wr:
                                 type: number
                                 default: 0.0
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Wall thickness of the rotor arms (eesg, pmsg_arms, ms_pmsg)"
                             n_s:
                                 type: number
-                                default: 0.0
+                                default: 5.0
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Number of stator arms in each of the two planes (eesg, pmsg_arms, pmsg_disc, ms_pmsg)"
                             b_st:
                                 type: number
                                 default: 0.0
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Circumferential width of the stator arms (eesg, pmsg_arms, pmsg_disc, ms_pmsg)"
                             d_s:
                                 type: number
                                 default: 0.0
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Axial depth of the stator arms (eesg, pmsg_arms, pmsg_disc, ms_pmsg)"
                             t_ws:
                                 type: number
                                 default: 0.0
                                 units: m
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Words
+                                description: "Wall thickness of the stator arms (eesg, pmsg_arms, pmsg_disc, ms_pmsg)"
                             rho_Copper:
                                 type: number
                                 default: 8900.0
                                 units: kg/m^3
                                 minimum: 0.0
-                                maximum: 1.e+5
-                                description: Copper ensity
+                                maximum: 1.0e+5
+                                description: "Density of copper (all designs)"
                             rho_Fe:
                                 type: number
                                 default: 7700.0
                                 units: kg/m^3
                                 minimum: 0.0
-                                maximum: 1.e+5
-                                description: Structural steel density
+                                maximum: 1.0e+5
+                                description: "Density of the magnetic steel (all designs)"
                             rho_Fes:
                                 type: number
                                 default: 7850.0
                                 units: kg/m^3
                                 minimum: 0.0
-                                maximum: 1.e+5
-                                description: Electrical steel density
+                                maximum: 1.0e+5
+                                description: "Density of the structural steel (eesg, pmsg_arms, pmsg_disc, ms_pmsg, pmsg_outer)"
                             rho_PM:
                                 type: number
                                 default: 7450.0
                                 units: kg/m^3
                                 minimum: 0.0
-                                maximum: 1.e+5
-                                description: Permanent magnet density
+                                maximum: 1.0e+5
+                                description: "Density of the magnets (pmsg_arms, pmsg_disc, ms_pmsg, pmsg_outer)"
                             C_Cu:
                                 type: number
                                 default: 4.786
                                 units: USD/kg
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Copper cost
+                                description: "Specific cost of copper (all designs)"
                             C_Fe:
                                 type: number
                                 default: 0.556
                                 units: USD/kg
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Structural steel cost
+                                description: "Specific cost of the magnetic steel (all designs)"
                             C_Fes:
                                 type: number
                                 default: 0.50139
                                 units: USD/kg
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Electrical steel cost
+                                description: "Specific cost of the structural steel (all designs)"
                             C_PM:
                                 type: number
                                 default: 50.0
                                 units: USD/kg
                                 minimum: 0.0
                                 maximum: 100.0
-                                description: Permanent magnet cost
+                                description: "Specific cost of the magnets (all designs)"
+                            B_symax:
+                                type: number
+                                default: 0.0
+                                units: T
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Peak flux density in the yokes, which sets their heights (scig, dfig)"
+                            z_allow_deg:
+                                type: number
+                                default: 0.0
+                                units: deg
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Allowable twist of rotor and stator (all designs)"
+                            tau_p:
+                                type: number
+                                units: m
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "No longer used; p takes its place"
+                            h_yr:
+                                type: number
+                                default: 0.0
+                                units: m
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Height of the rotor yoke (eesg, pmsg_arms, pmsg_disc, ms_pmsg, pmsg_outer)"
+                            h_ys:
+                                type: number
+                                default: 0.0
+                                units: m
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Height of the stator yoke (eesg, pmsg_arms, pmsg_disc, ms_pmsg, pmsg_outer)"
+                            b_arm:
+                                type: number
+                                default: 0.0
+                                units: m
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Circumferential width of the rotor arms (eesg, pmsg_arms, ms_pmsg)"
+                            I_f:
+                                type: number
+                                default: 0.0
+                                units: A
+                                minimum: 0.0
+                                maximum: 1.0e+5
+                                description: "Excitation current (eesg)"
+                            N_f:
+                                type: number
+                                default: 0.0
+                                minimum: 0.0
+                                maximum: 10000.0
+                                description: "Turns of the field winding per pole (eesg)"
+                            t_d:
+                                type: number
+                                default: 0.0
+                                units: m
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Thickness of the rotor disc (pmsg_disc)"
+                            b:
+                                type: integer
+                                default: 2
+                                minimum: 1
+                                maximum: 100
+                                description: "Slots per pole and phase of a fractional slot winding, numerator (pmsg_outer)"
+                            c:
+                                type: integer
+                                default: 5
+                                minimum: 1
+                                maximum: 100
+                                description: "Slots per pole and phase of a fractional slot winding, denominator (pmsg_outer)"
+                            J_s:
+                                type: number
+                                default: 6.0
+                                units: A/mm^2
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Current density in the stator conductors at rated power, which sets their size (pmsg_outer)"
+                            E_p:
+                                type: number
+                                units: V
+                                minimum: 0.0
+                                maximum: 1.0e+5
+                                description: "No longer used; the voltage follows from the number of turns N_c"
+                            B_tmax:
+                                type: number
+                                default: 0.0
+                                units: T
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Peak flux density in the stator teeth, which sets their width (pmsg_outer)"
+                            t_r:
+                                type: number
+                                default: 0.0
+                                units: m
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Thickness of the rotor disc (pmsg_outer)"
+                            t_s:
+                                type: number
+                                default: 0.0
+                                units: m
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Thickness of the stator disc (pmsg_outer)"
+                            h_sr:
+                                type: number
+                                default: 0.0
+                                units: m
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Thickness of the structural cylinder of the rotor (ms_pmsg, pmsg_outer)"
+                            h_ss:
+                                type: number
+                                default: 0.0
+                                units: m
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Thickness of the structural cylinder of the stator (ms_pmsg, pmsg_outer)"
+                            u_allow_pcent:
+                                type: number
+                                default: 0.0
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Allowable radial deflection in percent of the air gap (ms_pmsg, pmsg_outer)"
+                            y_allow_pcent:
+                                type: number
+                                default: 0.0
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Allowable axial deflection in percent of the length (ms_pmsg, pmsg_outer)"
+                            N_c:
+                                type: number
+                                default: 1.0
+                                minimum: 0.0
+                                maximum: 1000.0
+                                description: "Turns of each stator coil (eesg, pmsg_arms, pmsg_disc, ms_pmsg, pmsg_outer)"
+                            J_allow:
+                                type: number
+                                default: 6.0
+                                units: A/mm^2
+                                minimum: 0.0
+                                maximum: 100.0
+                                description: "Allowable current density in the stator conductors, from the cooling (all designs)"
+                            A_allow:
+                                type: number
+                                default: 65000.0
+                                units: A/m
+                                minimum: 0.0
+                                maximum: 1.0e+6
+                                description: "Allowable electrical loading of the stator, from the cooling (all designs)"
+                            g:
+                                type: number
+                                units: m
+                                minimum: 0.0
+                                maximum: 1.0
+                                description: "Length of the air gap (ms_pmsg)"
+                            a:
+                                type: integer
+                                default: 1
+                                minimum: 1
+                                maximum: 100
+                                description: "Parallel paths of each stator phase, a divisor of the number of poles (ms_pmsg)"
             yaw:
                 type: object
                 default: {}

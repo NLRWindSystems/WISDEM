@@ -4,6 +4,7 @@ import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 import wisdem.commonse.utilities as util
+from wisdem.drivetrainse.generator import Generator as GeneratorDesign
 from wisdem.rotorse.geometry_tools.geometry import AirfoilShape
 
 logger = logging.getLogger("wisdem/weis")
@@ -880,85 +881,10 @@ def assign_generator_values(wt_opt, modeling_options, drivetrain, flags, user_el
                 wt_opt["generator.generator_efficiency_user"] = myeff
 
         else:
-            wt_opt["generator.B_r"] = drivetrain["generator"]["B_r"]
-            wt_opt["generator.P_Fe0e"] = drivetrain["generator"]["P_Fe0e"]
-            wt_opt["generator.P_Fe0h"] = drivetrain["generator"]["P_Fe0h"]
-            wt_opt["generator.S_N"] = drivetrain["generator"]["S_N"]
-            wt_opt["generator.alpha_p"] = drivetrain["generator"]["alpha_p"]
-            wt_opt["generator.b_r_tau_r"] = drivetrain["generator"]["b_r_tau_r"]
-            wt_opt["generator.b_ro"] = drivetrain["generator"]["b_ro"]
-            wt_opt["generator.b_s_tau_s"] = drivetrain["generator"]["b_s_tau_s"]
-            wt_opt["generator.b_so"] = drivetrain["generator"]["b_so"]
-            wt_opt["generator.cofi"] = drivetrain["generator"]["cofi"]
-            wt_opt["generator.freq"] = drivetrain["generator"]["freq"]
-            wt_opt["generator.h_i"] = drivetrain["generator"]["h_i"]
-            wt_opt["generator.h_sy0"] = drivetrain["generator"]["h_sy0"]
-            wt_opt["generator.h_w"] = drivetrain["generator"]["h_w"]
-            wt_opt["generator.k_fes"] = drivetrain["generator"]["k_fes"]
-            wt_opt["generator.k_fillr"] = drivetrain["generator"]["k_fillr"]
-            wt_opt["generator.k_fills"] = drivetrain["generator"]["k_fills"]
-            wt_opt["generator.k_s"] = drivetrain["generator"]["k_s"]
-            wt_opt["generator.m"] = drivetrain["generator"]["m"]
-            wt_opt["generator.mu_0"] = drivetrain["generator"]["mu_0"]
-            wt_opt["generator.mu_r"] = drivetrain["generator"]["mu_r"]
-            wt_opt["generator.p"] = drivetrain["generator"]["p"]
-            wt_opt["generator.phi"] = drivetrain["generator"]["phi"]
-            wt_opt["generator.q1"] = drivetrain["generator"]["q1"]
-            wt_opt["generator.q2"] = drivetrain["generator"]["q2"]
-            wt_opt["generator.ratio_mw2pp"] = drivetrain["generator"]["ratio_mw2pp"]
-            wt_opt["generator.resist_Cu"] = drivetrain["generator"]["resist_Cu"]
-            wt_opt["generator.sigma"] = drivetrain["generator"]["sigma"]
-            wt_opt["generator.y_tau_p"] = drivetrain["generator"]["y_tau_p"]
-            wt_opt["generator.y_tau_pr"] = drivetrain["generator"]["y_tau_pr"]
-
-            wt_opt["generator.I_0"] = drivetrain["generator"]["I_0"]
-            wt_opt["generator.h_m"] = drivetrain["generator"]["h_m"]
-            wt_opt["generator.h_0"] = drivetrain["generator"]["h_0"]
-            wt_opt["generator.h_s"] = drivetrain["generator"]["h_s"]
-            wt_opt["generator.len_s"] = drivetrain["generator"]["len_s"]
-            wt_opt["generator.rad_ag"] = drivetrain["generator"]["rad_ag"]
-
-            # These inputs were not set in windIO v1.0
-            wt_opt["generator.b_st"] = 0.0
-            wt_opt["generator.d_s"] = 0.0
-            wt_opt["generator.t_ws"] = 0.0
-
-            wt_opt["generator.rho_Copper"] = drivetrain["generator"]["rho_Copper"]
-            wt_opt["generator.rho_Fe"] = drivetrain["generator"]["rho_Fe"]
-            wt_opt["generator.rho_Fes"] = drivetrain["generator"]["rho_Fes"]
-            wt_opt["generator.rho_PM"] = drivetrain["generator"]["rho_PM"]
-
-            wt_opt["generator.C_Cu"] = drivetrain["generator"]["C_Cu"]
-            wt_opt["generator.C_Fe"] = drivetrain["generator"]["C_Fe"]
-            wt_opt["generator.C_Fes"] = drivetrain["generator"]["C_Fes"]
-            wt_opt["generator.C_PM"] = drivetrain["generator"]["C_PM"]
-
-            if modeling_options["WISDEM"]["DriveSE"]["generator"]["type"] in ["pmsg_outer"]:
-                wt_opt["generator.N_c"] = drivetrain["generator"]["N_c"]
-                wt_opt["generator.b"] = drivetrain["generator"]["b"]
-                wt_opt["generator.c"] = drivetrain["generator"]["c"]
-                wt_opt["generator.E_p"] = drivetrain["generator"]["E_p"]
-                wt_opt["generator.h_yr"] = drivetrain["generator"]["h_yr"]
-                wt_opt["generator.h_ys"] = drivetrain["generator"]["h_ys"]
-                wt_opt["generator.h_sr"] = drivetrain["generator"]["h_sr"]
-                wt_opt["generator.h_ss"] = drivetrain["generator"]["h_ss"]
-                wt_opt["generator.t_r"] = drivetrain["generator"]["t_r"]
-                wt_opt["generator.t_s"] = drivetrain["generator"]["t_s"]
-
-                wt_opt["generator.u_allow_pcent"] = drivetrain["generator"]["u_allow_pcent"]
-                wt_opt["generator.y_allow_pcent"] = drivetrain["generator"]["y_allow_pcent"]
-                wt_opt["generator.z_allow_deg"] = drivetrain["generator"]["z_allow_deg"]
-                wt_opt["generator.B_tmax"] = drivetrain["generator"]["B_tmax"]
-
-            if modeling_options["WISDEM"]["DriveSE"]["generator"]["type"] in ["eesg", "pmsg_arms", "pmsg_disc"]:
-                wt_opt["generator.tau_p"] = drivetrain["generator"]["tau_p"]
-                wt_opt["generator.h_ys"] = drivetrain["generator"]["h_ys"]
-                wt_opt["generator.h_yr"] = drivetrain["generator"]["h_yr"]
-                wt_opt["generator.b_arm"] = drivetrain["generator"]["b_arm"]
-
-            elif modeling_options["WISDEM"]["DriveSE"]["generator"]["type"] in ["scig", "dfig"]:
-                wt_opt["generator.B_symax"] = drivetrain["generator"]["B_symax"]
-                wt_opt["generator.S_Nmax"] = drivetrain["generator"]["S_Nmax"]
+            gentype = modeling_options["WISDEM"]["DriveSE"]["generator"]["type"]
+            for name, (key, *_) in GeneratorDesign.file_inputs(gentype).items():
+                if key in drivetrain["generator"]:
+                    wt_opt["generator." + name] = drivetrain["generator"][key]
 
     return wt_opt
 

@@ -3,11 +3,12 @@
 7. Generator Model Examples
 ------------------------------------
 
-Understanding the generator examples is most easily done with the companion report for `GeneratorSE <https://www.nrel.gov/docs/fy17osti/66462.pdf>`__.  The design variables in the examples relate to both the electromagnetic and structural design.  The five generator example files relate to the five different generator architectures available:
+The theory of the generators and their inputs are in :ref:`generator_models`, with more background in the report for `GeneratorSE <https://www.nrel.gov/docs/fy17osti/66462.pdf>`__.  The design variables in the examples relate to both the electromagnetic and structural design.  The seven generator example files relate to the seven different generator architectures available:
 
-- **PMSG-Outer**: Permanent magnet synchronous generator (outer generator - inner stator)
-- **PMSG-Disc**: Permanent magnet synchronous generator (inner generator - outer stator) with solid disc stator support
-- **PMSG-Arms**: Permanent magnet synchronous generator (inner generator - outer stator) with arm/spoke stator support
+- **PMSG-Outer**: Permanent magnet synchronous generator (outer rotor - inner stator)
+- **PMSG-Disc**: Permanent magnet synchronous generator (inner rotor - outer stator) with solid disc rotor support
+- **PMSG-Arms**: Permanent magnet synchronous generator (inner rotor - outer stator) with arm/spoke support
+- **MS-PMSG**: Geared, medium-speed permanent magnet synchronous generator (inner rotor - outer stator)
 - **EESG**: Electrically excited synchronous generator
 - **DFIG**: Doubly fed induction generator
 - **SCIG**: Squirrel-cage induction generator
@@ -28,7 +29,7 @@ Next, we initialize the problem and set some script parameters,
     :start-after: # Problem
     :end-before: # --
 
-If running an optimization, we set the design variables, constraints, and objectives.  These are most easily understood with the report linked above.  Note that the optimization driver in the script is SLSQP from the OpenMDAO Scipy Driver, as that is available in the regular Conda-based installation of WISDEM.  However, we have had some better experience using the CONMIN driver available in the pyOptSparse library.
+If running an optimization, we set the design variables, constraints, and objectives.  Note that the optimization driver in the script is SLSQP from the OpenMDAO Scipy Driver, as that is available in the regular Conda-based installation of WISDEM.
 
 .. literalinclude:: /../examples/07_generator/pmsg_outer.py
     :language: python
@@ -42,7 +43,7 @@ Now, the long list of electromechanical and structural inputs are set prior to e
     :start-after: # Input
     :end-before: # --
 
-The script can now be executed.  If running an optimization, this script uses finite differencing of the whole model with :code:`approx_totals()` instead of the derivatives of the components, see :ref:`derivatives`,
+The script can now be executed.  An optimization uses the derivatives of the components, see :ref:`derivatives`, and takes a few seconds,
 
 .. literalinclude:: /../examples/07_generator/pmsg_outer.py
     :language: python

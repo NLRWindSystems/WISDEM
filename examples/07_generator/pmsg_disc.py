@@ -1,8 +1,8 @@
 import numpy as np
 import openmdao.api as om
 
-import wisdem.commonse.fileIO as fio
 from wisdem.drivetrainse.generator import Generator
+from wisdem.optimization_drivers.whole_numbers import optimize_whole_numbers
 
 opt_flag = False
 n_pc = 20
@@ -12,51 +12,50 @@ prob = om.Problem(reports=False)
 prob.model = Generator(design="pmsg_disc", n_pc=n_pc)
 
 if opt_flag:
-    # add optimizer and set-up problem (using user defined input on objective function)
+    # add optimizer and set-up problem.  Numbers of poles, turns and arms may be fractions at first.
     prob.driver = om.ScipyOptimizeDriver()
     prob.driver.options["optimizer"] = "SLSQP"
 
-    # Specificiency target efficiency(%)
+    # Target efficiency
     Eta_Target = 0.930
 
     eps = 1e-6
 
     # Set up design variables and bounds for a SCIG designed for a 5MW turbine
     # Design variables
-    prob.model.add_design_var("r_s", lower=0.5, upper=9.0)
+    prob.model.add_design_var("rad_ag", lower=0.5, upper=9.0)
     prob.model.add_design_var("len_s", lower=0.5, upper=2.5)
-    prob.model.add_design_var("h_s", lower=0.04, upper=0.1)
-    prob.model.add_design_var("tau_p", lower=0.04, upper=0.1)
-    prob.model.add_design_var("h_m", lower=0.005, upper=0.1)
-    prob.model.add_design_var("n_r", lower=5.0, upper=15.0)
-    prob.model.add_design_var("h_yr", lower=0.045, upper=0.25)
-    prob.model.add_design_var("h_ys", lower=0.045, upper=0.25)
-    prob.model.add_design_var("n_s", lower=5.0, upper=15.0)
-    prob.model.add_design_var("b_st", lower=0.1, upper=1.5)
-    prob.model.add_design_var("d_s", lower=0.1, upper=1.5)
-    prob.model.add_design_var("t_ws", lower=0.001, upper=0.2)
-    prob.model.add_design_var("t_d", lower=0.1, upper=0.25)
+    prob.model.add_design_var("h_s", lower=0.04, upper=0.1, ref=1e-1)
+    prob.model.add_design_var("pole_pairs", lower=40.0, upper=300.0, ref=1e2)
+    prob.model.add_design_var("h_m", lower=0.005, upper=0.1, ref=1e-1)
+    prob.model.add_design_var("h_yr", lower=0.045, upper=0.25, ref=1e-1)
+    prob.model.add_design_var("h_ys", lower=0.045, upper=0.25, ref=1e-1)
+    prob.model.add_design_var("n_arms_stator", lower=5.0, upper=15.0, ref=1e1)
+    prob.model.add_design_var("arm_width_stator", lower=0.1, upper=1.5)
+    prob.model.add_design_var("arm_depth_stator", lower=0.1, upper=1.5)
+    prob.model.add_design_var("arm_thickness_stator", lower=0.001, upper=0.2, ref=1e-1)
+    prob.model.add_design_var("disc_thickness_rotor", lower=0.1, upper=0.25, ref=1e-1)
 
     prob.model.add_constraint("con_Bsmax", lower=0.0 + eps)
-    prob.model.add_constraint("E_p", lower=500.0, upper=5000.0, ref=1e3)
+    prob.model.add_constraint("E_p", lower=500.0, upper=5000.0, ref=1e3, indices=[-1])
+    prob.model.add_constraint("tau_p", lower=0.04, upper=0.1, ref=1e-1)
     prob.model.add_constraint("B_symax", upper=2.0 - eps)
     prob.model.add_constraint("B_rymax", upper=2.0 - eps)
     prob.model.add_constraint("B_tmax", upper=2.0 - eps)
     prob.model.add_constraint("B_g", lower=0.7, upper=1.2)
-    prob.model.add_constraint("con_uas", lower=0.0 + eps)
-    prob.model.add_constraint("con_zas", lower=0.0 + eps)
-    prob.model.add_constraint("con_yas", lower=0.0 + eps)
-    prob.model.add_constraint("con_uar", lower=0.0 + eps)
-    prob.model.add_constraint("con_yar", lower=0.0 + eps)
-    prob.model.add_constraint("con_TC2r", lower=0.0 + eps)
-    prob.model.add_constraint("con_TC2s", lower=0.0 + eps)
-    prob.model.add_constraint("con_bst", lower=0.0 - eps)
-    prob.model.add_constraint("A_1", upper=60000.0 - eps, ref=1e5, indices=[-1])
-    prob.model.add_constraint("J_s", upper=6.0)
-    prob.model.add_constraint("A_Cuscalc", lower=5.0, upper=300, ref=1e2)
+    prob.model.add_constraint("con_radial_stator", lower=0.0 + eps, ref=1e-4)
+    prob.model.add_constraint("con_tangential_stator", lower=0.0 + eps, ref=1e-3)
+    prob.model.add_constraint("con_axial_stator", lower=0.0 + eps, ref=1e-2)
+    prob.model.add_constraint("con_radial_rotor", lower=0.0 + eps, ref=1e-4)
+    prob.model.add_constraint("con_axial_rotor", lower=0.0 + eps, ref=1e-2)
+    prob.model.add_constraint("con_torque", lower=0.0 + eps, ref=1e1)
+    prob.model.add_constraint("con_arm_width_stator", lower=0.0 - eps, ref=1e-2)
+    prob.model.add_constraint("electrical_loading", upper=60000.0 - eps, ref=1e5, indices=[-1])
+    prob.model.add_constraint("current_density_stator", upper=6.0)
+    prob.model.add_constraint("conductor_area_stator", lower=5.0, upper=300, ref=1e2)
     prob.model.add_constraint("K_rad", lower=0.2 + eps, upper=0.27)
-    prob.model.add_constraint("Slot_aspect_ratio", lower=4.0, upper=10.0)
-    prob.model.add_constraint("generator_efficiency", lower=Eta_Target, indices=[-1])
+    prob.model.add_constraint("slot_aspect_ratio_stator", lower=4.0, upper=10.0)
+    prob.model.add_constraint("generator_efficiency", lower=Eta_Target, ref=1e-1, indices=[-1])
 
     Objective_function = "generator_cost"
     prob.model.add_objective(Objective_function, scaler=1e-5)
@@ -69,22 +68,21 @@ prob.setup()
 prob["machine_rating"] = 5000000.0
 prob["rated_torque"] = 4.143289e6
 prob["shaft_rpm"] = np.linspace(2, 12.1, n_pc)
-prob["sigma"] = 48.373e3
-# prob['r_s']     = 3.49 #3.494618182
+prob["shear_stress_allow"] = 48.373e3
 prob["rad_ag"] = 3.49  # 3.494618182
 prob["len_s"] = 1.5  # 1.506103927
 prob["h_s"] = 0.06  # 0.06034976
-prob["tau_p"] = 0.07  # 0.07541515
+prob["pole_pairs"] = 146.0
 prob["h_m"] = 0.0105  # 0.0090100202
 prob["h_ys"] = 0.085  # 0.084247994 #
 prob["h_yr"] = 0.055  # 0.0545789687
-prob["n_s"] = 5.0  # 5.0
-prob["b_st"] = 0.460  # 0.46381
-prob["t_d"] = 0.105  # 0.10
-prob["d_s"] = 0.350  # 0.35031 #
-prob["t_ws"] = 0.150  # =0.14720 #
+prob["n_arms_stator"] = 5.0  # 5.0
+prob["arm_width_stator"] = 0.460  # 0.46381
+prob["disc_thickness_rotor"] = 0.105  # 0.10
+prob["arm_depth_stator"] = 0.350  # 0.35031 #
+prob["arm_thickness_stator"] = 0.150  # =0.14720 #
 prob["D_shaft"] = 2 * 0.43  # 0.43
-prob["q1"] = 1
+prob["slots_per_pole_phase_stator"] = 1
 # ---------------------------------------------------
 prob["E"] = 2e11
 prob["G"] = 79.3e9
@@ -103,14 +101,14 @@ prob["rho_PM"] = 7450.0  # typical density Kg/m3 of neodymium magnets (added 201
 
 # Run optimization
 if opt_flag:
-    prob.model.approx_totals()
-    prob.run_driver()
+    # Whole numbers of poles, turns and arms: each one is fixed at the better one of its neighbors, with all else optimized again
+    relaxed, best = optimize_whole_numbers(prob, {"pole_pairs": 1, "n_arms_stator": 1})
+    print("Objective with fractions {:.4f}, and with whole numbers {:.4f}".format(relaxed, best))
 else:
     prob.run_model()
 
 prob.model.list_inputs(units=True)
 prob.model.list_outputs(units=True)
-# fio.save_data('PMSG_DISC', prob, npz_file=False, mat_file=False, xls_file=True)
 print("Efficiency table:")
 print(" rpm     converter  transformer  generator   ")
 print("-------------------------------------------")
