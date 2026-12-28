@@ -74,7 +74,7 @@ dependencies = [
 # projects.
 [project.optional-dependencies] # Optional
 dev = ["meson-python", "meson", "ninja", "nanobind", "black", "pre-commit", "isort"]
-test = ["coveralls", "pytest", "pytest-cov"]
+test = ["coveralls", "pytest", "pytest-cov", "pytest-xdist"]
 gui = ["dearpygui"]
 docs = [
   "sphinx",
@@ -167,7 +167,8 @@ cache_dir = ".cache"
 
 [tool.coverage.run]
 source = ["wisdem"]
-omit = ["wisdem/test/*", "wisdem/floating/visualize.py"]
+patch = ["subprocess"]  # the examples run in their own processes
+omit = ["*/wisdem/test/*", "*/wisdem/floating/visualize.py"]  # from any folder
 
 [tool.cibuildwheel]
 skip = ["pp*", "cp36-*", "cp37-*", "cp38-*", "*-win32", "*-win_arm64"] #, "*-musllinux*"]

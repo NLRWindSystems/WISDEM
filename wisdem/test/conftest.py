@@ -5,6 +5,12 @@ import pytest
 TEST_ROOT = Path(__file__).parent
 
 
+@pytest.fixture(autouse=True)
+def own_folder(tmp_path, monkeypatch):
+    """Output such as the folders of OpenMDAO goes to a temporary folder, so that parallel tests do not share files."""
+    monkeypatch.chdir(tmp_path)
+
+
 def pytest_addoption(parser):  # noqa: D103
     parser.addoption(
         "--unit",

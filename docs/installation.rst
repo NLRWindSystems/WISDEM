@@ -153,6 +153,12 @@ These can be run in batch with the following command
 Users can add either the ``--unit`` or ``--integration`` flags if they would like to skip running
 the examples or just run the examples. Otherwise, all tests will be run.
 
+With ``pytest-xdist`` installed, ``pytest -n auto`` runs the tests in parallel. Set ``OMP_NUM_THREADS=1`` for it, so that
+each process uses one core.
+
+Most examples run without the simulation of operations and maintenance in WOMBAT here, because it takes most of the time.
+To run them in full, as in the weekly tests on GitHub, set ``WISDEM_TEST_FULL=1``.
+
 .. note::
     Legacy users can continue to run ``python test/test_all.py`` to run the scripts, though it is recommended to adopt the
     simpler ``pytest`` call. In a future version, ``test_all.py`` will be removed.
