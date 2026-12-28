@@ -9,6 +9,11 @@ jobs:
     name: Conda Build-Test (${{ matrix.os }} Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
 
+    # OpenMDAO loads PETSc and with it MPI (MPICH with UCX).  Some runners have a network card (mana) that offers RDMA but
+    # refuses the connection, and MPI_Init then ends Python without a message and with exit code 143.
+    env:
+      UCX_TLS: tcp,self,sm
+
     defaults:
         run:
             shell: bash -el {0}
@@ -66,15 +71,13 @@ jobs:
       - name: Run all tests
         if: contains( matrix.os, 'ubuntu')
         run: |
-          # with the Python code that runs, if something ends the process with SIGTERM (exit code 143)
-          python -c "import faulthandler, os, signal, sys, pytest; faulthandler.register(signal.SIGTERM, file=os.dup(2), chain=True); sys.exit(pytest.main())" -p no:warnings --disable-warnings --cov=wisdem
+          pytest -p no:warnings --disable-warnings --cov=wisdem
 
       - name: Look for the reason of a failure
         if: failure() && contains( matrix.os, 'ubuntu')
         run: |
           free -m
           sudo dmesg | tail -n 40
-          sudo journalctl --since "15 minutes ago" --no-pager | grep -iE "oom|killed|sigterm|segfault|trap|memory" | tail -n 40 || true
 
       - name: Limited test for non Linux
         if: false == contains( matrix.os, 'ubuntu')
