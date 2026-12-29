@@ -78,7 +78,7 @@ class PlatformLoads(om.ExplicitComponent):
                 elem_qdyn = np.vstack((elem_qdyn, mem_qdyn))
 
         # Store outputs
-        nelem = elem_qdyn.size
+        nelem = elem_qdyn.shape[0]
         outputs["platform_elem_Px1"] = NULL * np.ones((NELEM_MAX, n_dlc))
         outputs["platform_elem_Px2"] = NULL * np.ones((NELEM_MAX, n_dlc))
         outputs["platform_elem_Py1"] = NULL * np.ones((NELEM_MAX, n_dlc))
@@ -264,7 +264,7 @@ class FrameAnalysis(om.ExplicitComponent):
 
             # trapezoidally distributed loads
             xx1 = xy1 = xz1 = np.zeros(ielem.size)
-            xx2 = xy2 = xz2 = 0.99 * L  # multiply slightly less than unity b.c. of precision
+            xx2 = xy2 = xz2 = (1.0 - 1e-5) * L  # multiply slightly less than unity b.c. of precision
             wx1 = inputs["platform_elem_Px1"][:nelem, k]
             wx2 = inputs["platform_elem_Px2"][:nelem, k]
             wy1 = inputs["platform_elem_Py1"][:nelem, k]
@@ -527,6 +527,8 @@ class FloatingPost(om.ExplicitComponent):
         self.options.declare("options")
         self.options.declare("shape")
         self.options.declare("n_dlc")
+        # Options of the members, in which PlatformFrame puts the member of each element.  By default each element is a member
+        self.options.declare("members", default=None)
 
     def setup(self):
         n_dlc = self.options["n_dlc"]
@@ -609,52 +611,63 @@ class FloatingPost(om.ExplicitComponent):
         outputs["constr_platform_global_buckling"] = NULL * np.ones((NELEM_MAX, n_dlc))
 
         # See http://svn.code.sourceforge.net/p/frame3dd/code/trunk/doc/Frame3DD-manual.html#structuralmodeling
-        # print(Fz.shape, Az.shape, M.shape, r.shape, Iyy.shape)
-                # Change to element-wise calculation
-        # Get indices for circular member
-        circ_idx = np.nonzero(d)[0]
-        rect_idx = np.nonzero(a)[0]
+        # Element-wise calculation, without the ghost sections at the joints, which are rigid and only 1 cm wide
+        circ_idx = np.flatnonzero(d > 1.5e-2)
+        rect_idx = np.flatnonzero(a > 1.5e-2)
+        column = lambda x: x[:, np.newaxis]
+        gamma = gamma_f * gamma_m * gamma_n
+        for k in ("stress", "shell_buckling", "global_buckling"):
+            outputs["constr_platform_" + k][:nelem, :] = 0.0
 
-        if circ_idx.any():
-            # First do caculation for circular members
-            circ_axial_stress = Fz[circ_idx] / Az[circ_idx].reshape(-1,1) + M[circ_idx] * (r[circ_idx] / Iyy[circ_idx]).reshape(-1,1)
-            circ_shear_stress = np.abs(Mzz[circ_idx]) / (Jz[circ_idx] * r[circ_idx]).reshape(-1,1) + V[circ_idx] / Asx[circ_idx].reshape(-1,1)
-            hoop_stress = -qdyn[circ_idx] * ((r[circ_idx] - 0.5 * t[circ_idx]) / t[circ_idx]).reshape(-1,1)  # util_con.hoopStress(d, t, qdyn)
-            outputs["constr_platform_stress"][[circ_idx], :] = util_con.TubevonMisesStressUtilization(
-                circ_axial_stress, hoop_stress, circ_shear_stress, gamma_f * gamma_m * gamma_n, sigy[circ_idx].reshape((-1, 1))
+        i = circ_idx
+        if i.size > 0:
+            # First do calculation for circular members
+            axial_stress = np.abs(Fz[i]) / column(Az[i]) + M[i] * column(r[i] / Iyy[i])
+            shear_stress = np.abs(Mzz[i]) * column(r[i] / Jz[i]) + V[i] / column(Asx[i])
+            hoop_stress = -qdyn[i] * column((r[i] - 0.5 * t[i]) / t[i])  # util_con.hoopStress(d, t, qdyn)
+            outputs["constr_platform_stress"][i, :] = util_con.TubevonMisesStressUtilization(
+                axial_stress, hoop_stress, shear_stress, gamma, column(sigy[i])
             )
 
             # Use DNV-GL CP202 Method
-            circ_check = util_dnvgl.CylinderBuckling(h[circ_idx], d[circ_idx], t[circ_idx], E=E[circ_idx], G=G[circ_idx],
-                                            sigma_y=sigy[circ_idx], gamma=gamma_f * gamma_b,
-                                            A=Az[circ_idx], I=Iyy[circ_idx])
+            check = util_dnvgl.CylinderBuckling(
+                h[i], d[i], t[i], E=E[i], G=G[i], sigma_y=sigy[i], gamma=gamma_f * gamma_b, A=Az[i], I=Iyy[i]
+            )
             for k in range(n_dlc):
-                results = circ_check.run_buckling_checks(Fz[k, :], M[k, :], hoop_stress[k, :], circ_shear_stress[k, :])
+                results = check.run_buckling_checks(Fz[i, k], M[i, k], hoop_stress[:, k], shear_stress[:, k])
+                outputs["constr_platform_shell_buckling"][i, k] = results["Shell"]
+                outputs["constr_platform_global_buckling"][i, k] = results["Global"]
 
-                outputs["constr_platform_shell_buckling"][[circ_idx], k] = results["Shell"]
-                outputs["constr_platform_global_buckling"][[circ_idx], k] = results["Global"]
-
-        # Do calculation for rectangular members
+        # Do calculation for rectangular members, with side a along x and side b along y
         # Assuming a linear summation of bending on axial stress
-        if rect_idx.any():
-            rect_axial_stress = Fz[rect_idx] / Az[rect_idx, np.newaxis] + np.abs(Mxx[rect_idx]) * (a[rect_idx] / Ixx[rect_idx])[:, np.newaxis] + np.abs(Myy[rect_idx]) * (b[rect_idx] / Iyy[rect_idx])[:, np.newaxis]
-            rect_shear_stress_x = np.abs(Mzz[rect_idx]) / TorsC[rect_idx][:, np.newaxis] + Vx[rect_idx] / Asx[rect_idx, np.newaxis]
-            rect_shear_stress_y = np.abs(Mzz[rect_idx]) / TorsC[rect_idx][:, np.newaxis] + Vy[rect_idx] / Asy[rect_idx, np.newaxis]
-            rect_shear_stress = np.sqrt(rect_shear_stress_x**2+rect_shear_stress_y**2)
+        i = rect_idx
+        if i.size > 0:
+            axial_stress = (
+                np.abs(Fz[i]) / column(Az[i])
+                + np.abs(Mxx[i]) * column(0.5 * b[i] / Ixx[i])
+                + np.abs(Myy[i]) * column(0.5 * a[i] / Iyy[i])
+            )
+            torsion = np.abs(Mzz[i]) / column(TorsC[i])
+            shear_x = torsion + np.abs(Vx[i]) / column(Asx[i])
+            shear_y = torsion + np.abs(Vy[i]) / column(Asy[i])
+            shear_stress = np.sqrt(shear_x**2 + shear_y**2)
             # Pick the maximum from sigma_y and sigma_z as the transverse sigma
-            rect_transverse_stress = np.minimum(-qdyn[rect_idx,0]*a[rect_idx]/2*t[rect_idx], -qdyn[rect_idx,0]*b[rect_idx]/2*t[rect_idx]).reshape(-1,1)
-            outputs["constr_platform_stress"][rect_idx, :] = util_euro.YieldCriterionEurocode(
-                rect_axial_stress, rect_transverse_stress, rect_shear_stress, gamma_f * gamma_m * gamma_n, sigy[rect_idx].reshape((-1, 1))
+            transverse_stress = -qdyn[i] * column(0.5 * np.maximum(a[i], b[i]) / t[i])
+            outputs["constr_platform_stress"][i, :] = util_euro.YieldCriterionEurocode(
+                axial_stress, transverse_stress, shear_stress, gamma, column(sigy[i])
             )
 
-            # Use Eurocode Method
-            rect_check = util_euro.memberBuckling(a[rect_idx], b[rect_idx], h[rect_idx], Az[rect_idx], Ixx[rect_idx], Iyy[rect_idx], Fz[rect_idx,0],
-                                                Mxx[rect_idx,0], Myy[rect_idx,0], I_T=TorsC[rect_idx], E=E[rect_idx], G=G[rect_idx], sigma_y=sigy[rect_idx], gamma_m=gamma_m)
+            # Use Eurocode Method.  No shell buckling for rectangular members
+            members = self.options["members"]
+            memid = members["platform_elem_memid"][i] if members is not None else np.arange(i.size)
+            length = np.array([h[i][memid == m].sum() for m in memid])
+            check = util_euro.memberBuckling(
+                a[i], b[i], t[i], length, Az[i], Ixx[i], Iyy[i], E=E[i], G=G[i], sigma_y=sigy[i], gamma_m=gamma_m
+            )
             for k in range(n_dlc):
-                results = rect_check.run_buckling_checks(
-                    Fz[k, :], Mxx[k, :], Myy[k, :])
-                # No shell buckling for rectangular members
-                outputs["constr_platform_global_buckling"][[rect_idx], k] = results        
+                outputs["constr_platform_global_buckling"][i, k] = check.utilization(
+                    gamma_f * Fz[i, k], gamma_f * Mxx[i, k], gamma_f * Myy[i, k]
+                )
 
 
 class FloatingFrame(om.Group):
@@ -723,7 +736,7 @@ class FloatingFrame(om.Group):
                 promotes=["*"],
             )
 
-        self.add_subsystem("post", FloatingPost(options=opt["WISDEM"]["FloatingSE"], shape = opt["floating"]["members"]["outer_shape"], n_dlc=nLC), promotes=["*"])
+        self.add_subsystem("post", FloatingPost(options=opt["WISDEM"]["FloatingSE"], shape = opt["floating"]["members"]["outer_shape"], n_dlc=nLC, members=opt["floating"]["members"]), promotes=["*"])
 
         for k in range(n_member):
             kname = opt['floating']['members']['name'][k]

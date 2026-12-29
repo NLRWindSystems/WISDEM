@@ -6,6 +6,7 @@ import numpy.testing as npt
 
 import wisdem.commonse.utilities as util
 import wisdem.commonse.cylinder_member as member
+import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
 from wisdem.commonse import gravity as g
 
 NULL = member.NULL
@@ -133,6 +134,17 @@ class TestInputs(unittest.TestCase):
         myobj.compute(self.inputs, outputs, self.discrete_inputs, self.discrete_outputs)
 
         npt.assert_equal(outputs["s"], np.array([0.0, 0.1, 0.5, 0.75, 1.0]))
+
+        # A constant section at the other end, without repeated points
+        self.inputs["s_const1"] = 0.0
+        self.inputs["s_const2"] = 0.9
+        myobj.compute(self.inputs, outputs, self.discrete_inputs, self.discrete_outputs)
+        npt.assert_equal(outputs["s"], np.array([0.0, 0.25, 0.5, 0.9, 1.0]))
+
+    def test_mixture(self):
+        f = np.array([[0.25, 0.25], [0.75, 0.75]])
+        y = member.mixture(np.array([[2.0, 0.0], [4.0, 4.0]]), f)
+        npt.assert_allclose(y, [0.5 * (3.5 + 3.2), 0.5 * 3.0])
 
 
 class TestFullDiscretization(unittest.TestCase):
@@ -696,6 +708,20 @@ class TestMemberComponent(unittest.TestCase):
         npt.assert_almost_equal(self.outputs["variable_ballast_Vpts"], area * 32 / 9.0 * np.arange(10))
         npt.assert_almost_equal(self.outputs["variable_ballast_spts"], np.linspace(0.16, 0.48, 10))
 
+    def testTwoVariableTanks(self):
+        """Tanks fill up one after the other."""
+        self.inputs["ballast_volume"] = np.array([10 * np.pi, 0.0, 0.0])
+        self.mem.add_main_sections(self.inputs, self.outputs)
+        self.mem.add_circular_ballast_sections(self.inputs, self.outputs)
+        area = 0.25 * np.pi * 9.9**2
+        s = self.inputs["ballast_grid"]
+        first, second = 100 * area * np.diff(s[1:], axis=1).flatten()
+        self.assertGreater(s[2, 0], s[1, 0])
+        self.assertAlmostEqual(self.outputs["variable_ballast_capacity"], first + second)
+        V, spts = self.outputs["variable_ballast_Vpts"], self.outputs["variable_ballast_spts"]
+        npt.assert_allclose(V[:20], np.r_[np.linspace(0, first, 10), first + np.linspace(0, second, 10)])
+        npt.assert_allclose(spts[:20], np.r_[np.linspace(*s[1], 10), np.linspace(*s[2], 10)])
+
     def testBallastWithGhost(self):
         self.inputs["s_ghost1"] = 0.1
         self.inputs["s_ghost2"] = 1.0
@@ -946,6 +972,28 @@ class TestHydro(unittest.TestCase):
             self.assertAlmostEqual(self.outputs["added_mass"][k], m_a[k], -5)
 
 
+class TestRectangularHydro(unittest.TestCase):
+    def testAddedMass(self):
+        """The added mass of a square member is the same in both directions, and that of the wide side is larger."""
+        n = 5
+        x = dict(s_full=np.linspace(0, 1, n), z_full=np.linspace(-20.0, 10.0, n), rho_water=np.array([1025.0]))
+        x.update(joint1=np.array([0.0, 0.0, -20.0]), joint2=np.array([0.0, 0.0, 10.0]))
+        x.update(s_all=np.r_[np.linspace(0, 1, n), NULL * np.ones(member.MEMMAX - n)])
+        x["nodes_xyz"] = np.c_[np.zeros((n, 2)), x["z_full"]]
+        x.update(s_ghost1=np.zeros(1), s_ghost2=np.ones(1))
+        y = {}
+        for a, b in ((6.0, 6.0), (4.0, 8.0)):
+            x.update(side_length_a_full=np.full(n, a), side_length_b_full=np.full(n, b))
+            out = {}
+            member.RectangularMemberHydro(n_full=n).compute(x, out)
+            y[a] = out["added_mass"]
+        self.assertAlmostEqual(y[6.0][0] / (1.51 * np.pi / 4 * 36 * 1025 * 20), 1.0, 1)
+        npt.assert_allclose(y[6.0][0], y[6.0][1])
+        self.assertAlmostEqual(y[6.0][5], 0.0)
+        self.assertGreater(y[4.0][0], 2 * y[4.0][1])
+        npt.assert_allclose(y[4.0][5], 1025 * 20 * np.pi / 128 * (64 - 16) ** 2, rtol=1e-6)
+
+
 class TestGlobal2Member(unittest.TestCase):
     def testMemax(self):
         n_height = 4
@@ -1029,6 +1077,34 @@ class TestGlobal2Member(unittest.TestCase):
         npt.assert_almost_equal(outputs["Py"], Py)
         npt.assert_almost_equal(outputs["Pz"], Pz)
         npt.assert_almost_equal(outputs["qdyn"], qdyn)
+
+
+    def testInclined(self):
+        """Frame3DD gets the same total load from the local components as from the global ones."""
+        load, L = np.array([100.0, -250.0, 400.0]), 10.0
+        for d in ((0, 0, 1), (0, 0, -1), (1, 0, 0), (0, 1, 0), (1, 1, 0), (1, 2, 3), (-2, 1, 1), (-1, -1, -4)):
+            d = np.array(d) / np.linalg.norm(d)
+            myobj = member.Global2MemberLoads(n_full=2, memmax=False)
+            x = dict(s_full=np.array([0.0, 1.0]), joint1=np.zeros(3), joint2=L * d, qdyn_global=np.zeros(2))
+            x.update({f"P{k}_global": np.full(2, v) for k, v in zip("xyz", load)})
+            y = {}
+            myobj.compute(x, y)
+
+            xyz = np.array([0 * d, L * d])
+            nodes = pyframe3dd.NodeData(np.array([1, 2]), *xyz.T, np.zeros(2))
+            fixed = [np.array([1.0])] * 6
+            reactions = pyframe3dd.ReactionData(np.array([1]), *fixed, rigid=1)
+            one = np.array([1.0])
+            section = (one, one, one, one, one, one, 2e11 * one, 8e10 * one, 0 * one, 1e-9 * one)
+            elements = pyframe3dd.ElementData(np.array([1]), np.array([1]), np.array([2]), *section)
+            frame = pyframe3dd.Frame(nodes, reactions, elements, pyframe3dd.Options(False, False, -1.0))
+            case = pyframe3dd.StaticLoadCase(0.0, 0.0, 0.0)
+            ends = [v for k in "xyz" for v in (0 * one, one * L * (1 - 1e-6), y[f"P{k}"][:1], y[f"P{k}"][1:])]
+            case.changeTrapezoidalLoads(np.array([1]), *ends)
+            frame.addLoadCase(case)
+            _, _, reaction, _, _, _ = frame.run()
+            total = -np.array([reaction.Fx[0, 0], reaction.Fy[0, 0], reaction.Fz[0, 0]])
+            npt.assert_allclose(total, L * load, rtol=1e-4)
 
 
 class TestGroup(unittest.TestCase):
