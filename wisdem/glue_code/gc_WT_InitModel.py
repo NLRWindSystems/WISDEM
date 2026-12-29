@@ -1460,7 +1460,9 @@ def assign_control_values(wt_opt, modeling_options, control, assembly):
     wt_opt["control.minOmega"] = control["min_rotor_speed"]
     wt_opt["control.maxOmega"] = control["max_rotor_speed"]
     wt_opt["control.rated_TSR"] = control["optimal_tsr"]
-    wt_opt["control.rated_pitch"] = control["min_pitch_limit"]
+    wt_opt["control.min_pitch_limit"] = control["min_pitch_limit"]
+    # The limit of the pitch angle is not the one that the turbine operates with in region II, unless there is no other value
+    wt_opt["control.rated_pitch"] = control.get("fine_pitch", control["min_pitch_limit"])
     wt_opt["control.max_allowable_blade_tip_speed"] = control["max_allowable_blade_tip_speed"]
 
     if "ROSCO" in modeling_options:  # Will only be there if called by WEIS

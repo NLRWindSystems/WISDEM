@@ -201,7 +201,7 @@ class RotorSEPerf(om.Group):
         self.add_subsystem(
             "rp",
             RotorPower(modeling_options=modeling_options),
-            promotes=promoteCC + ["precurveTip", "presweepTip", ("tsr_operational", "tsr"), ("control_pitch", "pitch")],
+            promotes=promoteCC + ["precurveTip", "presweepTip", ("tsr_operational", "tsr"), ("control_pitch", "pitch"), "min_pitch_limit"],
         )
 
         self.add_subsystem(

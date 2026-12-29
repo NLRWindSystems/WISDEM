@@ -649,6 +649,47 @@ class TestServo(unittest.TestCase):
         self.assertTrue(np.any(prob["P"][reg3] < 0.99 * 5e6))
         npt.assert_array_less(prob["T"][reg3], 1.01 * 0.5 * T_peak)
 
+    def powercurve(self, **inputs):
+        prob = om.Problem(reports=False)
+        n_span, n_aoa, n_Re = NPZFILE["airfoils_cl"].shape
+        n_pc = 22
+        options = dict(n_span=n_span, n_aoa=n_aoa, n_Re=n_Re, regulation_reg_III=True, fix_pitch_regI12=False, n_pc=n_pc, n_pc_spline=n_pc)
+        curve = rp.RegulatedPowerCurve(modeling_options={"WISDEM": {"RotorSE": options}})
+        prob.model.add_subsystem("powercurve", curve, promotes=["*"])
+        prob = fillprob(prob, n_pc, n_span)
+        for k, v in inputs.items():
+            prob[k] = v
+        prob.run_model()
+        return prob
+
+    def testPitchLimit(self):
+        """The limit of the pitch angle has no effect in region 2, and bounds the pitch angle where it is searched for."""
+        for limit in (-6.0, 3.0):
+            prob = self.powercurve(control_pitch=5.0, min_pitch_limit=limit, omega_min=4.0, max_allowable_blade_tip_speed=60.0)
+            pitch, V = prob["pitch"], prob["V"]
+            rpm = V * prob["tsr_operational"] / prob["Rtip"] * 30.0 / np.pi
+            region2 = np.isclose(prob["Omega"], rpm) & (V < prob["rated_V"])
+            self.assertTrue(np.any(region2))
+            npt.assert_array_equal(pitch[region2], 5.0)
+            self.assertLess(np.min(pitch), 5.0)
+            npt.assert_array_less(limit - 1e-8, pitch)
+        # a limit above the pitch angle of region 2 has no effect
+        low, high = (self.powercurve(control_pitch=-3.0, min_pitch_limit=x) for x in (-3.0, 0.0))
+        npt.assert_array_equal(low["pitch"], high["pitch"])
+
+    def testFinePitch(self):
+        """The rotor reaches rated power at the rated wind speed with a pitch angle of region 2 that is not zero."""
+        prob = self.powercurve(
+            control_pitch=3.0,
+            min_pitch_limit=3.0,
+            peak_thrust_shaving=1.0,
+            max_allowable_blade_tip_speed=200.0,
+        )
+        i = np.argmin(np.abs(prob["V"] - prob["rated_V"]))
+        self.assertEqual(prob["pitch"][i], 3.0)
+        npt.assert_allclose(prob["P"][i], prob["rated_power"][0], rtol=1e-4)
+        self.assertAlmostEqual(prob["P"][-1] / prob["rated_power"][0], 1.0, 4)
+
     def testRegulationTrajectory_reindex(self):
         prob = om.Problem(reports=False)
 

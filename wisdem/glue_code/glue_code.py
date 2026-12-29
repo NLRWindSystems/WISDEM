@@ -157,6 +157,7 @@ class WT_RNTA(om.Group):
 
             if modeling_options["flags"]["control"]:
                 self.connect("control.rated_pitch", "rotorse.pitch")
+                self.connect("control.min_pitch_limit", "rotorse.min_pitch_limit")
                 if "ROSCO" not in modeling_options:  # If using WEIS, connection will happen there
                     self.connect("control.peak_thrust_shaving", "rotorse.rp.powercurve.peak_thrust_shaving")
             self.connect("control.rated_TSR", "rotorse.tsr")
