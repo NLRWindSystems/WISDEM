@@ -1,3 +1,4 @@
+import os
 import numpy as np
 
 import wisdem.inputs as sch
@@ -103,6 +104,8 @@ class WindTurbineOntologyPython(object):
             flags["hub"] or flags["drivetrain"]
         )  # Hub and drivetrain have to go together
         flags["bos"] = self.modeling_options["WISDEM"]["BOS"]["flag"]
+        if os.environ.get("WISDEM_SKIP_OPEX"):  # for tests, because the simulation of WOMBAT takes long
+            self.modeling_options["WISDEM"]["OpEx"]["flag"] = False
         flags["opex"] = self.modeling_options["WISDEM"]["OpEx"]["flag"]
         flags["environment"] = "Environment" in self.modeling_options["WISDEM"]
         flags["costs"] = self.modeling_options["WISDEM"]["LCOE"]["flag"]
