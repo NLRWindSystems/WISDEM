@@ -239,10 +239,10 @@ class ComputeFrame3DD(om.ExplicitComponent):
                 n3 = bay_nodes[(idx + 1) % n_legs, jdx]
                 n4 = bay_nodes[idx, (jdx + 1) % (n_bays + 1)]
 
-                # Filter out division by 0 warnings
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    alpha = (n4 - n2) / ((n1 - n2) - (n3 - n4))
-                alpha = alpha[0]
+                # n4 + alpha * (n3 - n4) = n2 + alpha * (n1 - n2) in all three directions.  Not every direction can give alpha:
+                # the nodes of a face can all have the same x or y
+                across = (n1 - n2) - (n3 - n4)
+                alpha = np.dot(n4 - n2, across) / np.dot(across, across)
                 new_node = n4 + alpha * (n3 - n4)
                 x_nodes[idx, jdx, :] = new_node
 
@@ -459,7 +459,7 @@ class ComputeFrame3DD(om.ExplicitComponent):
                 np.array([n], dtype=np.int_),  # -1 b/c same reason as above
                 np.array([turb_F[0]]).flatten(),
                 np.array([turb_F[1]]).flatten(),
-                np.array([turb_F[2]]).flatten(),
+                np.array([turb_F[2] - gravity * inputs["transition_piece_mass"][0]]).flatten(),
                 np.array([turb_M[0]]).flatten(),
                 np.array([turb_M[1]]).flatten(),
                 np.array([turb_M[2]]).flatten(),
@@ -489,12 +489,13 @@ class ComputeFrame3DD(om.ExplicitComponent):
         m_turb = float(inputs["turbine_mass"][0])
         cg_turb = inputs["turbine_cg"].flatten()
         I_turb = inputs["turbine_I"].flatten()
-        # Note, need len()-1 because Frame3DD crashes if mass add at end
-        midx = np.array([n, n - 1, 1], dtype=np.int_)
-        m_add = np.array([m_turb, m_trans, m_grav])
-        mI = np.c_[I_turb, I_trans, I_grav]
-        mrho = np.c_[cg_turb, np.zeros(3), np.zeros(3)]
-        add_gravity = [False, True, True]
+        # Frame3DD keeps one mass per node, so that the transition piece is added to the turbine at the ghost node.  Its weight
+        # is in the point loads
+        midx = np.array([n, 1], dtype=np.int_)
+        m_add = np.array([m_turb + m_trans, m_grav])
+        mI = np.c_[I_turb + I_trans, I_grav]
+        mrho = np.c_[cg_turb * m_turb / max(m_turb + m_trans, 1e-16), np.zeros(3)]
+        add_gravity = [False, True]
         self.frame.changeExtraNodeMass(
             midx,
             m_add,
@@ -745,7 +746,7 @@ class JacketCost(om.ExplicitComponent):
         
         # Cost step 5) Painting by surface area
         theta_p = 2
-        K_p = k_p * theta_p * np.pi * np.sum(D[:-n_legs] * L[:-n_legs])
+        K_p = k_p * theta_p * np.pi * np.sum(D * L)  # without the ghost members already
 
         # Material cost with waste fraction, but without outfitting,
         K_m = 1.21 * np.sum(k_m * m_total)
