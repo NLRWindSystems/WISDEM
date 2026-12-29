@@ -5,6 +5,7 @@ import numpy as np
 import numpy.testing as npt
 
 import wisdem.rotorse.rotor_structure as rs
+from wisdem.rotorse.rotor import RotorAngles
 from wisdem.commonse import gravity
 
 ARCHIVE1 = os.path.dirname(os.path.abspath(__file__)) + os.path.sep + "nrel5mw_test.npz"
@@ -15,6 +16,7 @@ class TestRS(unittest.TestCase):
     def testBladeCurvature(self):
         inputs = {}
         outputs = {}
+        discrete_inputs = {"upwind": True}
         npts = 101
         myzero = np.zeros(npts)
         myone = np.ones(npts)
@@ -31,7 +33,7 @@ class TestRS(unittest.TestCase):
         inputs["presweep"] = myzero
         inputs["precone"] = 0.0
         inputs["blade_cg_hubcs"] = inputs["r"].mean()
-        myobj.compute(inputs, outputs)
+        myobj.compute(inputs, outputs, discrete_inputs, {})
         npt.assert_equal(outputs["3d_curv"], myzero)
         npt.assert_equal(outputs["x_az"], myzero)
         npt.assert_equal(outputs["y_az"], myzero)
@@ -40,7 +42,7 @@ class TestRS(unittest.TestCase):
 
         # Some coning: Z is 'r'
         inputs["precone"] = 3.0
-        myobj.compute(inputs, outputs)
+        myobj.compute(inputs, outputs, discrete_inputs, {})
         npt.assert_equal(outputs["3d_curv"], 3 * myone)
         npt.assert_equal(outputs["x_az"], myzero)
         npt.assert_equal(outputs["y_az"], myzero)
@@ -50,7 +52,7 @@ class TestRS(unittest.TestCase):
         # Some curve: X is 'flap'
         inputs["precurve"] = np.linspace(0, 1, npts)
         inputs["precone"] = 0.0
-        myobj.compute(inputs, outputs)
+        myobj.compute(inputs, outputs, discrete_inputs, {})
         cone = -np.rad2deg(np.arctan(inputs["precurve"] / (inputs["r"] - 1.0 + 1e-20)))
         cone[0] = cone[1]
         npt.assert_almost_equal(outputs["3d_curv"], cone)
@@ -62,7 +64,7 @@ class TestRS(unittest.TestCase):
         # Some curve: Y is 'edge'
         inputs["precurve"] = myzero
         inputs["presweep"] = np.linspace(0, 1, npts)
-        myobj.compute(inputs, outputs)
+        myobj.compute(inputs, outputs, discrete_inputs, {})
         npt.assert_almost_equal(outputs["3d_curv"], myzero)
         npt.assert_equal(outputs["x_az"], myzero)
         npt.assert_equal(outputs["y_az"], inputs["presweep"])
@@ -73,7 +75,7 @@ class TestRS(unittest.TestCase):
         inputs["precurve"] = np.linspace(0, 2, npts)
         inputs["presweep"] = np.linspace(0, 1, npts)
         inputs["precone"] = 0.0
-        myobj.compute(inputs, outputs)
+        myobj.compute(inputs, outputs, discrete_inputs, {})
         cone = -np.rad2deg(np.arctan(inputs["precurve"] / (inputs["r"] - 1.0 + 1e-20)))
         cone[0] = cone[1]
         npt.assert_almost_equal(outputs["3d_curv"], cone)
@@ -81,6 +83,13 @@ class TestRS(unittest.TestCase):
         npt.assert_equal(outputs["y_az"], inputs["presweep"])
         npt.assert_equal(outputs["z_az"], inputs["r"])
         npt.assert_almost_equal(outputs["blades_cg_hubcc"], 51*np.sin(np.deg2rad(cone[50])))
+
+        # The rotor on the other side of the tower: only the direction away from the nacelle changes
+        upwind = {k: np.array(v) for k, v in outputs.items()}
+        discrete_inputs["upwind"] = False
+        myobj.compute(inputs, outputs, discrete_inputs, {})
+        npt.assert_equal(outputs["blades_cg_hubcc"], -upwind["blades_cg_hubcc"])
+        npt.assert_equal(outputs["3d_curv"], upwind["3d_curv"])
 
     def testTotalBladeLoads(self):
         inputs = {}

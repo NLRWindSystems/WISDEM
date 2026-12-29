@@ -8,6 +8,44 @@ from wisdem.rotorse.rotor_elasticity import RotorElasticity
 from wisdem.ccblade.ccblade_component import CCBladeTwist
 
 
+class RotorAngles(om.ExplicitComponent):
+    """
+    Cone and tilt with the signs of the coordinate systems of RotorSE and CCBlade.
+
+    The geometry file has positive angles for both upwind and downwind rotors: the blades lean away from the tower, and the
+    hub is at the higher end of the shaft.  In RotorSE, a positive cone leans the blades upwind, and a positive tilt lifts
+    the upwind end of the shaft, so that both angles are negative for a downwind rotor.
+
+    Parameters
+    ----------
+    upwind : boolean
+        Flag whether the design is upwind or downwind
+    cone : float, [deg]
+        Cone angle, positive away from the tower
+    uptilt : float, [deg]
+        Shaft tilt, positive with the hub at the higher end
+
+    Returns
+    -------
+    precone : float, [deg]
+        Cone angle, positive in upwind direction
+    tilt : float, [deg]
+        Rotation about the y-axis of the yaw-aligned coordinate system
+    """
+
+    def setup(self):
+        self.add_discrete_input("upwind", True)
+        self.add_input("cone", 0.0, units="deg")
+        self.add_input("uptilt", 0.0, units="deg")
+        self.add_output("precone", 0.0, units="deg")
+        self.add_output("tilt", 0.0, units="deg")
+
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
+        side = 1.0 if discrete_inputs["upwind"] else -1.0
+        outputs["precone"] = side * inputs["cone"]
+        outputs["tilt"] = side * inputs["uptilt"]
+
+
 class RotorSEProp(om.Group):
     def initialize(self):
         self.options.declare("modeling_options")

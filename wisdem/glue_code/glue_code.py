@@ -1,7 +1,7 @@
 import numpy as np
 import openmdao.api as om
 
-from wisdem.rotorse.rotor import RotorSE, RotorSEPerf, RotorSEProp
+from wisdem.rotorse.rotor import RotorAngles, RotorSE, RotorSEPerf, RotorSEProp
 from wisdem.towerse.tower import TowerSE, TowerSEPerf, TowerSEProp
 from wisdem.orbit.orbit_api import Orbit
 from wisdem.wombat.wombat_api import Wombat
@@ -37,6 +37,7 @@ class WT_RNTA_Prop(om.Group):
         )
 
         if modeling_options["flags"]["blade"]:
+            self.add_subsystem("rotor_angles", RotorAngles())
             self.add_subsystem("rotorse", RotorSEProp(modeling_options=modeling_options, opt_options=opt_options))
 
         if modeling_options["flags"]["tower"]:
@@ -143,8 +144,11 @@ class WT_RNTA(om.Group):
             self.connect("af_3d.cd_corrected", "rotorse.airfoils_cd")
             self.connect("af_3d.cm_corrected", "rotorse.airfoils_cm")
             self.connect("high_level_tower_props.hub_height", "rotorse.hub_height")
-            self.connect("hub.cone", "rotorse.precone")
-            self.connect("drivetrain.uptilt", "rotorse.tilt")
+            self.connect("configuration.upwind", ["rotor_angles.upwind", "rotorse.rs.curvature.upwind"])
+            self.connect("hub.cone", "rotor_angles.cone")
+            self.connect("drivetrain.uptilt", "rotor_angles.uptilt")
+            self.connect("rotor_angles.precone", "rotorse.precone")
+            self.connect("rotor_angles.tilt", "rotorse.tilt")
 
             self.connect("blade.high_level_blade_props.prebend", "rotorse.precurve")
             self.connect("blade.high_level_blade_props.prebendTip", "rotorse.precurveTip")
@@ -780,6 +784,7 @@ class WT_RNTA(om.Group):
             self.connect("hub.cone", "tcons.precone")
             self.connect("drivetrain.uptilt", "tcons.tilt")
             self.connect("drivetrain.overhang", "tcons.overhang")
+            self.connect("drivetrain.distance_tt_hub", "tcons.distance_tt_hub")
             self.connect("high_level_tower_props.tower_ref_axis", "tcons.ref_axis_tower")
             self.connect("tower.diameter", "tcons.outer_diameter_full")
             self.connect(tower_frequencies(modeling_options["flags"]), "tcons.tower_freq", src_indices=[0])

@@ -86,7 +86,8 @@ class TipDeflectionConstraint(om.ExplicitComponent):
     rotor_orientation : string
         Rotor orientation, either upwind or downwind.
     tip_deflection : float, [m]
-        Blade tip deflection in yaw x-direction
+        Blade tip deflection in yaw x-direction (downwind).  Only the part toward the tower counts for the constraint, which
+        is a positive deflection for an upwind rotor and a negative one for a downwind rotor
     Rtip : float, [m]
         Blade tip location in z_b
     ref_axis_blade : numpy array[n_span, 3], [m]
@@ -96,11 +97,13 @@ class TipDeflectionConstraint(om.ExplicitComponent):
         and z along the blade span. A standard configuration will have negative x values
         (prebend), if swept positive y values, and positive z values.
     precone : float, [deg]
-        Rotor precone angle
+        Rotor precone angle, positive away from the tower for upwind and downwind rotors
     tilt : float, [deg]
-        Nacelle uptilt angle
+        Nacelle uptilt angle, positive for upwind and downwind rotors
     overhang : float, [m]
         Horizontal distance between hub and tower-top axis
+    distance_tt_hub : float, [m]
+        Height of the center of the hub above the tower top
     ref_axis_tower : numpy array[n_height_tow, 3], [m]
         2D array of the coordinates (x,y,z) of the tower reference axis. The coordinate
         system is the global coordinate system of OpenFAST: it is placed at tower base
@@ -116,7 +119,7 @@ class TipDeflectionConstraint(om.ExplicitComponent):
     -------
     tip_deflection_ratio : float
         Ratio of blade tip deflection towards the tower and clearance between
-        undeflected blade tip and tower
+        undeflected blade tip and tower.  Negative if the blade bends away from the tower
     blade_tip_tower_clearance : float, [m]
         Clearance between undeflected blade tip and tower in x-direction of yaw c.s.
 
@@ -137,6 +140,7 @@ class TipDeflectionConstraint(om.ExplicitComponent):
         self.add_input("precone", val=0.0, units="deg")
         self.add_input("tilt", val=0.0, units="deg")
         self.add_input("overhang", val=0.0, units="m")
+        self.add_input("distance_tt_hub", val=0.0, units="m")
         self.add_input("ref_axis_tower", val=np.zeros((n_height_tow, 3)), units="m")
         self.add_input("outer_diameter_full", val=np.zeros(n_height_tow), units="m")
         self.add_input("max_allowable_td_ratio", val=1.35 * 1.05)
@@ -149,7 +153,6 @@ class TipDeflectionConstraint(om.ExplicitComponent):
         z_tower = inputs["ref_axis_tower"][:, 2]
         d_tower = inputs["outer_diameter_full"]
         overhang = inputs["overhang"]
-        tt2hub = overhang * np.sin(inputs["tilt"] / 180.0 * np.pi)
         precone = inputs["precone"]
         tilt = inputs["tilt"]
         delta = inputs["tip_deflection"]
@@ -172,7 +175,7 @@ class TipDeflectionConstraint(om.ExplicitComponent):
             )
 
         # Find the radius of tower where blade passes
-        z_interp = z_tower[-1] + tt2hub + blade_yaw.z
+        z_interp = z_tower[-1] + inputs["distance_tt_hub"] + blade_yaw.z
 
         if np.mean(d_tower) == 0.0:
             print(
@@ -191,10 +194,12 @@ class TipDeflectionConstraint(om.ExplicitComponent):
         # Max deflection before strike
         if discrete_inputs["rotor_orientation"] == "upwind":
             parked_margin = overhang - blade_yaw.x - r_interp
+            toward_tower = delta
         else:
             parked_margin = overhang + blade_yaw.x - r_interp
+            toward_tower = -delta
         outputs["blade_tip_tower_clearance"] = parked_margin
-        outputs["tip_deflection_ratio"] = delta * inputs["max_allowable_td_ratio"] / parked_margin
+        outputs["tip_deflection_ratio"] = toward_tower * inputs["max_allowable_td_ratio"] / parked_margin
 
 
 class TurbineConstraints(om.Group):
