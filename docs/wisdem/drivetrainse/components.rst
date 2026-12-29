@@ -202,12 +202,14 @@ Where :math:`w_f` and :math:`t_f` are the flange width and thickness and :math:`
 The moment of inertia for the geared bedplate is taken from standard expressions for I-beam of a finite length with a coordinate system of :math:`x` along the axial length, :math:`y` consistent with a right-hand coordinate system when :math:`z` is pointed up (from the base flange to the top flange),
 
 .. math::
-   I_{xx} &= \rho L_{bedplate} (2 w_f t_f^3 + H t_w^3) + m_{bedplate} y_{off}^2 \\
-   I_{yy} &= \rho L_{bedplate} (w_f H^3 - (w_f-t_w)h_w^3)/12 + m_{bedplate} L_{bedplate}^2/12\\
-   I_{zz} &= \rho L_{bedplate} (2 t_w w_f^3 - h_w t_w^3)/12  + m_{bedplate} L_{bedplate}^2/12 + m_{bedplate} y_{off}^2 \\
+   I_{xx} &= \rho L_{bedplate} I_{area,yy} + \rho L_{bedplate} I_{area,zz} + m_{bedplate} y_{off}^2 \\
+   I_{yy} &= \rho L_{bedplate} I_{area,yy} + m_{bedplate} L_{bedplate}^2/12\\
+   I_{zz} &= \rho L_{bedplate} I_{area,zz} + m_{bedplate} L_{bedplate}^2/12 + m_{bedplate} y_{off}^2 \\
+   I_{area,yy} &= (w_f H^3 - (w_f-t_w)h_w^3)/12\\
+   I_{area,zz} &= (2 t_f w_f^3 + h_w t_w^3)/12\\
    y_{off} &= D_{tt}/4
 
-Where :math:`\rho` is the density of steel, :math:`y_{off}` is the offset of the bedplate from the tower centerline, and :math:`D_{tt}` is the diameter of the tower-top.
+These are the values of one I-beam, about the center of mass of the pair.  Where :math:`\rho` is the density of steel, :math:`H = h_w + 2 t_f`, :math:`y_{off}` is the offset of the bedplate from the tower centerline, and :math:`D_{tt}` is the diameter of the tower-top.
 
 Direct-Drive
 -------------
@@ -237,29 +239,33 @@ The moment of inertia calculation for the elliptical bedplate could likely be ap
 Nacelle Platform
 ==================
 
-The nacelle platform that attaches to the bedplate to provide a floor for the nacelle is currently assumed to have a mass and moment of inertia of 1/8 of the bedplate.
+The nacelle platform that attaches to the bedplate to provide a floor for the nacelle is a cast iron plate with a thickness of 4cm.  For the geared configuration, it has the length and width of the nacelle cover and lies on top of the I-beams.  For the direct-drive configuration, it is a square with sides of two tower top diameters at the height of the tower top.
 
 
 Nacelle Cover
 ==============
-The nacelle cover dimensions are calculated by assuming the biggest element or component in each direction and adding 10% margin.  Imagine a box that extends from one end of the bedplate to the hub flange and goes around the generator.  The cover is assumed to be made of fiberglass that is 4cm thick. With these assumptions, the cover mass in kilograms can be calculated as,
+The nacelle cover dimensions are calculated by assuming the biggest element or component in each direction and adding 10% margin.  Imagine a box that extends from the rear end of the nacelle to the hub flange and goes around the generator.  The cover is assumed to be made of fiberglass that is 2cm thick. With these assumptions, the cover mass in kilograms can be calculated as,
 
 .. math::
-   L_{cover}  &= 1.1 ( overhang + 0.5*L_{bedplate})\\
+   L_{cover}  &= 1.1 \left( L_{overhang} - \frac{D_{hub}}{2} \cos \gamma + \frac{D_{tt}}{2} \right) \quad \textrm{(direct-drive)}\\
+   L_{cover}  &= 1.1 ( L_{overhang} + D_{tt}) \quad \textrm{(geared)}\\
    W_{cover}  &= 1.1 D_{generator}\\
-   H_{cover}  &= 1.1 0.5 D_{generator} + max[0.5 D_{generator}, H_{bedplate}]\\
+   H_{cover}  &= 1.1 (0.5 D_{generator} + max[0.5 D_{generator}, H_{bedplate}]) \quad \textrm{(direct-drive)}\\
+   H_{cover}  &= 1.1 (D_{generator} + H_{bedplate}) \quad \textrm{(geared)}\\
    A_{cover}  &= 2 (L_{cover} W_{cover} + L_{cover} H_{cover} + H_{cover} W_{cover})\\
    m_{cover}  &= \rho t A_{cover}\\
-   t          &= 0.04
+   t          &= 0.02
 
 Where :math:`D_{generator}` is the outer diameter of the generator and the terms, :math:`\rho` is the density of fiberglass, and :math:`L, W, H, A` refer to the length, width, height, and area.
 
-The moment of inertia of the nacelle cover is determined by assuming a hollow, rectangular box.  The principal moments of inertia are then,
+For the direct-drive configuration, the box starts at the rear side of the tower top, with the margin split evenly between both ends, and :math:`\gamma` is the shaft tilt.  For the geared configuration, the rear end of the cover is at the end of the bedplate behind the generator.
+
+The moment of inertia of the nacelle cover is determined by assuming a hollow, rectangular box with thin walls.  With the subscripts of the dimensions left out, the principal moments of inertia are then,
 
 .. math::
-   I_1 &= m_{cover} (H_{cover}^2 + W_{cover}^2 - (H_{cover}-t)^2 - (W_{cover}-t)^2) / 12\\
-   I_2 &= m_{cover} (H_{cover}^2 + L_{cover}^2 - (H_{cover}-t)^2 - (L_{cover}-t)^2) / 12\\
-   I_3 &= m_{cover} (L_{cover}^2 + W_{cover}^2 - (L_{cover}-t)^2 - (W_{cover}-t)^2) / 12
+   I_1 &= \frac{m_{cover}}{A_{cover}} \left[ \frac{W H (W^2 + H^2)}{6} + L H \left( \frac{H^2}{6} + \frac{W^2}{2} \right) + L W \left( \frac{W^2}{6} + \frac{H^2}{2} \right) \right]\\
+   I_2 &= \frac{m_{cover}}{A_{cover}} \left[ \frac{L H (L^2 + H^2)}{6} + W H \left( \frac{H^2}{6} + \frac{L^2}{2} \right) + W L \left( \frac{L^2}{6} + \frac{H^2}{2} \right) \right]\\
+   I_3 &= \frac{m_{cover}}{A_{cover}} \left[ \frac{L W (L^2 + W^2)}{6} + H W \left( \frac{W^2}{6} + \frac{L^2}{2} \right) + H L \left( \frac{L^2}{6} + \frac{W^2}{2} \right) \right]
 
 
 Yaw System

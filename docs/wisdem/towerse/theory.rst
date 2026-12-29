@@ -23,6 +23,7 @@ Fatigue uses supplied damage equivalent moments, which are converted to stress f
 Using the stress, and inputs for the number of cycles and slope of the S-N curve allows for a damage calculation.
 
 Computation of drag loads is done assuming drag over a smooth circular cylinder as a function of Reynolds number :cite:`Roshko`.
+With a geometry yaml file, the tower uses the drag coefficients of the file (``cd`` in the ``outer_shape`` of the tower) instead.  Negative values select the coefficients that depend on the Reynolds number.
 Wave drag loads are computed using Morrison's equation.
 Morrison's equation predicts the hydrodynamic loads on a cylinder with three terms.
 These terms correspond to a drag force and the inertial forces due to wave motion and cylinder motion.

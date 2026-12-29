@@ -146,7 +146,7 @@ class Gearbox(om.ExplicitComponent):
             return
 
         # Unpack inputs
-        config = discrete_inputs["gear_configuration"]
+        config = discrete_inputs["gear_configuration"].lower()
         # shaft_factor = discrete_inputs['shaft_factor']
         n_planets = np.maximum(1.0, np.array(discrete_inputs["planet_numbers"]))
         gear_ratio = float(inputs["gear_ratio"][0])

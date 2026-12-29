@@ -5,6 +5,7 @@ import numpy as np
 import openmdao.api as om
 import numpy.testing as npt
 
+import wisdem.commonse.cylinder_member as mem
 import wisdem.towerse.tower as tow
 from wisdem.commonse import gravity as g
 
@@ -51,6 +52,38 @@ class TestMass(unittest.TestCase):
         # npt.assert_array_less(5e4, np.abs(outputs["turbine_I_base"]))
 
         
+class TestDrag(unittest.TestCase):
+    def testRefine(self):
+        for given, expect in (([0.4, 0.6, 1.0], [0.4, 0.5, 0.6, 0.8, 1.0]), (-np.ones(3), -np.ones(5))):
+            p = om.Problem(reports=False)
+            comp = tow.RefineDrag(modeling_options=dict(n_height=3, n_refine=2))
+            p.model.add_subsystem("drag", comp, promotes=["*"])
+            p.setup()
+            p["cd_in"] = given
+            p.run_model()
+            npt.assert_allclose(p["cd_usr"], expect)
+            J = p.compute_totals(of=["cd_usr"], wrt=["cd_in"])["cd_usr", "cd_in"]
+            npt.assert_allclose(J @ np.array(given), expect)
+
+    def testWind(self):
+        """The wind load is in proportion to the drag coefficients along the tower."""
+        load = {}
+        for cd in (0.5, 0.75):
+            p = om.Problem(reports=False)
+            p.model.add_subsystem("drag", tow.RefineDrag(modeling_options=dict(n_height=3, n_refine=2)), promotes=["*"])
+            p.model.add_subsystem("loads", mem.MemberLoads(n_full=5, n_lc=1, wind="PowerWind", hydro=False), promotes=["*"])
+            p.setup()
+            p["cd_in"] = cd
+            p["z_global"], p["outer_diameter_full"] = np.linspace(0.0, 100.0, 5), 5.0
+            p["s_all"] = p["s_full"] = np.linspace(0.0, 1.0, 5)
+            p["joint2"] = [0.0, 0.0, 100.0]
+            p["env.Uref"], p["wind_reference_height"], p["shearExp"], p["rho_air"], p["mu_air"] = 20.0, 100.0, 0.2, 1.2, 1.8e-5
+            p.run_model()
+            load[cd] = np.r_[p["Px"], p["Py"], p["Pz"]]  # local axes of the elements
+        self.assertGreater(np.abs(load[0.5]).max(), 0.0)
+        npt.assert_allclose(load[0.75], 1.5 * load[0.5])
+
+
 class TestTowerSE(unittest.TestCase):
     def setUp(self):
         self.inputs = {}

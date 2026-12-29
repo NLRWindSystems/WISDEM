@@ -63,6 +63,12 @@ class Mooring(om.ExplicitComponent):
     -------
     line_mass : float, [kg]
         mass of single mooring line
+    line_cost : float, [USD]
+        cost of single mooring line
+    mooring_anchor_mass : float, [kg]
+        mass of single anchor
+    mooring_anchor_cost : float, [USD]
+        cost of single anchor
     mooring_mass : float, [kg]
         total mass of mooring
     mooring_cost : float, [USD]
@@ -127,6 +133,9 @@ class Mooring(om.ExplicitComponent):
         self.add_input("survival_heel", 0.0, units="rad")
 
         self.add_output("line_mass", 0.0, units="kg")
+        self.add_output("line_cost", 0.0, units="USD")
+        self.add_output("mooring_anchor_mass", 0.0, units="kg")
+        self.add_output("mooring_anchor_cost", 0.0, units="USD")
         self.add_output("mooring_mass", 0.0, units="kg")
         self.add_output("mooring_cost", 0.0, units="USD")
         self.add_output("mooring_stiffness", np.zeros((6, 6)), units="N/m")
@@ -359,5 +368,8 @@ class Mooring(om.ExplicitComponent):
 
         # Total summations
         outputs["mooring_cost"] = legs_total + anchor_total
+        outputs["mooring_anchor_cost"] = anchor_rate
+        outputs["mooring_anchor_mass"] = anchor_mass
+        outputs["line_cost"] = cost_rate * L_mooring
         outputs["line_mass"] = mass_den * L_mooring
         outputs["mooring_mass"] = (outputs["line_mass"] + anchor_mass) * n_lines

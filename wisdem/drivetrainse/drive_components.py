@@ -5,6 +5,23 @@ import pandas as pd
 import openmdao.api as om
 
 import wisdem.commonse.utilities as util
+from wisdem.commonse import gravity
+
+def point_inertia(r):
+    """Inertia [xx yy zz xy xz yz] about the origin of a unit mass at r."""
+    x, y, z = r
+    return np.array([y**2 + z**2, x**2 + z**2, x**2 + y**2, -x * y, -x * z, -y * z])
+
+
+def box_inertia(L, W, H):
+    """Inertia [xx yy zz] for unit mass of a closed box of thin walls with lengths L, W and H along x, y and z."""
+
+    def about(a, b, c):  # around the direction of a, multiplied by the area of the walls
+        return b * c * (b**2 + c**2) / 6.0 + a * c * (c**2 / 6.0 + b**2 / 2.0) + a * b * (b**2 / 6.0 + c**2 / 2.0)
+
+    area = 2.0 * (L * W + L * H + W * H)
+    return np.array([about(L, W, H), about(W, L, H), about(H, L, W)]) / area
+
 
 # -------------------------------------------------------------------------
 
@@ -539,13 +556,13 @@ class MiscNacelleComponents(om.ExplicitComponent):
         component mass
     hvac_cm : float, [m]
         component center of mass
-    hvac_I : numpy array[3], [m]
+    hvac_I : numpy array[3], [kg*m**2]
         component mass moments of inertia
     platform_mass : float, [kg]
         component mass
     platform_cm : numpy array[3], [m]
         component center of mass
-    platform_I : numpy array[3], [m]
+    platform_I : numpy array[3], [kg*m**2]
         component mass moments of inertia
     cover_length : float, [m]
         length of cover and outer nacelle
@@ -557,7 +574,7 @@ class MiscNacelleComponents(om.ExplicitComponent):
         component mass
     cover_cm : numpy array[3], [m]
         component center of mass
-    cover_I : numpy array[3], [m]
+    cover_I : numpy array[3], [kg*m**2]
         component mass moments of inertia
 
     """
@@ -574,6 +591,9 @@ class MiscNacelleComponents(om.ExplicitComponent):
         self.add_input("L_bedplate", 0.0, units="m")
         self.add_input("R_generator", 0.0, units="m")
         self.add_input("overhang", 0.0, units="m")
+        self.add_input("bedplate_cm", np.zeros(3), units="m")
+        self.add_input("hub_diameter", 0.0, units="m")
+        self.add_input("tilt", 0.0, units="deg")
         self.add_input("generator_cm", 0.0, units="m")
         self.add_input("rho_fiberglass", 0.0, units="kg/m**3")
         self.add_input("rho_castiron", 0.0, units="kg/m**3")
@@ -582,16 +602,16 @@ class MiscNacelleComponents(om.ExplicitComponent):
 
         self.add_output("hvac_mass", 0.0, units="kg")
         self.add_output("hvac_cm", 0.0, units="m")
-        self.add_output("hvac_I", np.zeros(3), units="m")
+        self.add_output("hvac_I", np.zeros(3), units="kg*m**2")
         self.add_output("platform_mass", 0.0, units="kg")
         self.add_output("platform_cm", np.zeros(3), units="m")
-        self.add_output("platform_I", np.zeros(3), units="m")
+        self.add_output("platform_I", np.zeros(3), units="kg*m**2")
         self.add_output("cover_length", 0.0, units="m")
         self.add_output("cover_height", 0.0, units="m")
         self.add_output("cover_width", 0.0, units="m")
         self.add_output("cover_mass", 0.0, units="kg")
         self.add_output("cover_cm", np.zeros(3), units="m")
-        self.add_output("cover_I", np.zeros(3), units="m")
+        self.add_output("cover_I", np.zeros(3), units="kg*m**2")
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         # Unpack inputs
@@ -611,26 +631,23 @@ class MiscNacelleComponents(om.ExplicitComponent):
         cover_mass_user = float(inputs["cover_mass_user"][0])
 
         # For the nacelle cover, imagine a box from the bedplate to the hub in length and around the generator in width, height, with 10% margin in each dim
-        L_cover = 1.1 * L_bedplate if direct else 1.1 * (overhang + D_top)
+        # With direct drive it starts at the back of the tower top
+        flange = overhang - 0.5 * inputs["hub_diameter"][0] * np.cos(np.deg2rad(inputs["tilt"][0]))
+        L_cover = 1.1 * (flange + 0.5 * D_top) if direct else 1.1 * (overhang + D_top)
         W_cover = 1.1 * 2 * R_generator
-        H_cover = 1.1 * (R_generator + np.maximum(R_generator, H_bedplate))
+        # A geared generator is above the bedplate
+        H_cover = 1.1 * (R_generator + np.maximum(R_generator, H_bedplate) if direct else 2 * R_generator + H_bedplate)
         A_cover = 2 * (L_cover * W_cover + L_cover * H_cover + H_cover * W_cover)
         t_cover = 0.02
         m_cover = cover_mass_user if cover_mass_user > 0.0 else A_cover * t_cover * rho_fiberglass
-        cm_cover = np.array([0.5 * L_cover - 0.5 * L_bedplate, 0.0, 0.5 * H_cover])
-        I_cover = (
-            m_cover
-            * np.array(
-                [
-                    H_cover**2 + W_cover**2 - (H_cover - t_cover) ** 2 - (W_cover - t_cover) ** 2,
-                    H_cover**2 + L_cover**2 - (H_cover - t_cover) ** 2 - (L_cover - t_cover) ** 2,
-                    W_cover**2 + L_cover**2 - (W_cover - t_cover) ** 2 - (L_cover - t_cover) ** 2,
-                ]
-            )
-            / 12.0
-        )
+        # The bedplate of a geared machine ends behind the tower, at the generator, and so does the cover
+        x_cover = 0.5 * (flange - 0.5 * D_top) if direct else 0.5 * (L_cover - L_bedplate)
+        cm_cover = np.array([x_cover, 0.0, 0.5 * H_cover])
+        I_cover = m_cover * box_inertia(L_cover, W_cover, H_cover)
         if upwind:
             cm_cover[0] *= -1.0
+        if not direct:
+            cm_cover[0] += inputs["bedplate_cm"][0]
         outputs["cover_length"] = L_cover
         outputs["cover_height"] = H_cover
         outputs["cover_width"] = W_cover
@@ -663,7 +680,8 @@ class MiscNacelleComponents(om.ExplicitComponent):
             / 12.0
         )
         outputs["platform_mass"] = m_platform
-        outputs["platform_cm"] = np.zeros(3)
+        # The platform of a geared machine is on top of the I-beams, inside of the cover
+        outputs["platform_cm"] = np.zeros(3) if direct else np.array([cm_cover[0], 0.0, H_bedplate])
         outputs["platform_I"] = I_platform
 
 
@@ -756,19 +774,19 @@ class NacelleSystemAdder(om.ExplicitComponent):  # added to drive to include ele
         component mass
     hvac_cm : float, [m]
         component center of mass
-    hvac_I : numpy array[3], [m]
+    hvac_I : numpy array[3], [kg*m**2]
         component mass moments of inertia
     platform_mass : float, [kg]
         component mass
     platform_cm : numpy array[3], [m]
         component center of mass
-    platform_I : numpy array[3], [m]
+    platform_I : numpy array[3], [kg*m**2]
         component mass moments of inertia
     cover_mass : float, [kg]
         component mass
     cover_cm : numpy array[3], [m]
         component center of mass
-    cover_I : numpy array[3], [m]
+    cover_I : numpy array[3], [kg*m**2]
         component mass moments of inertia
 
     Returns
@@ -848,18 +866,18 @@ class NacelleSystemAdder(om.ExplicitComponent):  # added to drive to include ele
         self.add_input("bedplate_I", np.zeros(6), units="kg*m**2")
         self.add_input("hvac_mass", 0.0, units="kg")
         self.add_input("hvac_cm", 0.0, units="m")
-        self.add_input("hvac_I", np.zeros(3), units="m")
+        self.add_input("hvac_I", np.zeros(3), units="kg*m**2")
         self.add_input("platform_mass", 0.0, units="kg")
         self.add_input("platform_cm", np.zeros(3), units="m")
-        self.add_input("platform_I", np.zeros(3), units="m")
+        self.add_input("platform_I", np.zeros(3), units="kg*m**2")
         self.add_input("cover_mass", 0.0, units="kg")
         self.add_input("cover_cm", np.zeros(3), units="m")
-        self.add_input("cover_I", np.zeros(3), units="m")
+        self.add_input("cover_I", np.zeros(3), units="kg*m**2")
         self.add_input("x_bedplate", val=np.zeros(12), units="m")
         self.add_input("above_yaw_mass_user", 0.0, units="kg")
         self.add_input("above_yaw_cm_user", np.zeros(3), units="m")
         self.add_input("above_yaw_I_user", np.zeros(6), units="kg*m**2")
-        self.add_input("constr_height", 0.0, units="m")
+        self.add_input("shaft_height", 0.0, units="m")
 
 
         self.add_output("shaft_start", np.zeros(3), units="m")
@@ -904,7 +922,7 @@ class NacelleSystemAdder(om.ExplicitComponent):  # added to drive to include ele
         m_nac = 0.0
         cm_nac = np.zeros(3)
         shaft0 = np.zeros(3)
-        shaft0[-1] += inputs["constr_height"][0]
+        shaft0[-1] += inputs["shaft_height"][0]
         if self.options["direct_drive"]:
             shaft0[0] += inputs["x_bedplate"][-1]
         outputs["shaft_start"] = shaft0
@@ -963,11 +981,12 @@ class NacelleSystemAdder(om.ExplicitComponent):  # added to drive to include ele
         m_nac *= coeff
         I_nac *= coeff
         if not (inputs["above_yaw_I_user"] == 0).all():
-            I_nac = inputs["above_yaw_I_user"]
+            I_nac = inputs["above_yaw_I_user"].copy()
         outputs["above_yaw_mass"] = copy.copy(m_nac)
         R = cm_nac.copy()
         outputs["above_yaw_cm"] = inputs["above_yaw_cm_user"] if not (inputs["above_yaw_cm_user"] == 0).all() else R
-        outputs["above_yaw_I"] = inputs["above_yaw_I_user"] if not (inputs["above_yaw_I_user"] == 0).all() else I_nac.copy()
+        outputs["above_yaw_I"] = I_nac.copy()
+        R = outputs["above_yaw_cm"]
         parallel_axis = m_nac * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
         outputs["above_yaw_I_TT"] = util.unassembleI(util.assembleI(I_nac) + parallel_axis)
 
@@ -977,6 +996,9 @@ class NacelleSystemAdder(om.ExplicitComponent):  # added to drive to include ele
         I_add = util.assembleI(np.r_[inputs["yaw_I"], np.zeros(3)]) + inputs["yaw_mass"] * (
             np.dot(r, r) * np.eye(3) - np.outer(r, r)
         )
+        # The inertia above the yaw system is about its own center of mass and has to be moved to that of the nacelle
+        r = outputs["above_yaw_cm"] - cm_nac
+        I_add = I_add + outputs["above_yaw_mass"] * (np.dot(r, r) * np.eye(3) - np.outer(r, r))
         I_add = util.unassembleI(I_add)
         I_nac += I_add
 
@@ -990,14 +1012,9 @@ class NacelleSystemAdder(om.ExplicitComponent):  # added to drive to include ele
         outputs["nacelle_I_TT"] = util.unassembleI(util.assembleI(I_nac) + parallel_axis)
 
         # Store other misc outputs
-        outputs["other_mass"] = (
-            inputs["hvac_mass"]
-            + inputs["platform_mass"]
-            + inputs["cover_mass"]
-            + inputs["yaw_mass"]
-            + inputs["converter_mass"]
-            + inputs["transformer_mass"]
-        )
+        outputs["other_mass"] = inputs["hvac_mass"] + inputs["platform_mass"] + inputs["cover_mass"] + inputs["yaw_mass"]
+        if discrete_inputs["uptower"]:
+            outputs["other_mass"] += inputs["converter_mass"] + inputs["transformer_mass"]
         outputs["mean_bearing_mass"] = 0.5 * (inputs["mb1_mass"] + inputs["mb2_mass"])
         outputs["total_bedplate_mass"] = inputs["nose_mass"] + inputs["bedplate_mass"]
 
@@ -1051,8 +1068,10 @@ class RNA_Adder(om.ExplicitComponent):
         Flag whether the design is upwind or downwind
     tilt : float, [deg]
         Shaft tilt
-    L_drive : float, [m]
-        Length of drivetrain from bedplate to hub flang
+    s_hub : float, [m]
+        Position of the hub flange along the shaft, from the start of the shaft
+    hub_diameter : float, [m]
+        Hub diameter; the axes of the blades meet in the center of the hub
     shaft_start : numpy array[3], [m]
         coordinate of start of shaft relative to tower top
     blades_mass : float, [kg]
@@ -1068,7 +1087,7 @@ class RNA_Adder(om.ExplicitComponent):
     nacelle_cm : numpy array[3], [m]
         Nacelle center of mass relative to tower top in yaw-aligned c.s.
     blades_I : numpy array[6], [kg*m**2]
-        Mass moments of inertia of all blades about hub center
+        Mass moments of inertia of all blades about their center of mass, in hub c.s.
     hub_system_I : numpy array[6], [kg*m**2]
         Mass moments of inertia of hub system about its CofM
     nacelle_I_TT : numpy array[6], [kg*m**2]
@@ -1089,7 +1108,8 @@ class RNA_Adder(om.ExplicitComponent):
     def setup(self):
         self.add_discrete_input("upwind", True)
         self.add_input("tilt", 0.0, units="deg")
-        self.add_input("L_drive", 0.0, units="m")
+        self.add_input("s_hub", 0.0, units="m")
+        self.add_input("hub_diameter", 0.0, units="m")
         self.add_input("shaft_start", np.zeros(3), units="m")
         self.add_input("blades_mass", 0.0, units="kg")
         self.add_input("hub_system_mass", 0.0, units="kg")
@@ -1122,10 +1142,10 @@ class RNA_Adder(om.ExplicitComponent):
         shaft0 = inputs["shaft_start"]
         hub_cm_in = inputs["hub_system_cm"]
         blades_cm_in = inputs["blades_cm"]
-        L_drive = inputs["L_drive"]
+        s_hub = inputs["s_hub"]
         cm_array = np.array([Cup * np.cos(tilt), 0.0, np.sin(tilt)])
-        hub_cm = shaft0 + (L_drive + hub_cm_in) * cm_array
-        blades_cm = shaft0 + (L_drive + hub_cm_in + blades_cm_in) * cm_array
+        hub_cm = shaft0 + (s_hub + hub_cm_in) * cm_array
+        blades_cm = shaft0 + (s_hub + 0.5 * inputs["hub_diameter"] + blades_cm_in) * cm_array
         outputs["rna_cm"] = (hub_mass * hub_cm +
                              blades_mass * blades_cm +
                              nac_mass * inputs["nacelle_cm"]) / outputs["rna_mass"]
@@ -1142,6 +1162,162 @@ class RNA_Adder(om.ExplicitComponent):
         blades_I_TT = blades_I + blades_mass * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
 
         outputs["rna_I_TT"] = util.unassembleI(hub_I_TT + blades_I_TT + nac_I_TT)
+
+
+class TowerTopLoads(om.ExplicitComponent):
+    """
+    Loads of the rotor-nacelle assembly on the tower top, in the yaw-aligned coordinate system.
+
+    These are the loads on the hub and the weight of the RNA at its center of mass.  The bedplate frames give the same loads,
+    but do not know the user inputs for the mass properties of the whole nacelle, and simplify the places of some parts.
+
+    Parameters
+    ----------
+    upwind : boolean
+        Flag whether the design is upwind or downwind
+    tilt : float, [deg]
+        Shaft tilt
+    s_hub : float, [m]
+        Position of the hub flange along the shaft, from the start of the shaft
+    hub_diameter : float, [m]
+        Hub diameter
+    shaft_start : numpy array[3], [m]
+        coordinate of start of shaft relative to tower top
+    rna_mass : float, [kg]
+        Total RNA mass
+    rna_cm : numpy array[3], [m]
+        RNA center of mass relative to tower top
+    F_aero_hub : numpy array[3, n_dlcs], [N]
+        Aerodynamic forces at the center of the hub, in the hub-aligned coordinate system
+    M_aero_hub : numpy array[3, n_dlcs], [N*m]
+        Aerodynamic moments at the center of the hub, in the hub-aligned coordinate system
+
+    Returns
+    -------
+    base_F : numpy array[3, n_dlcs], [N]
+        Total force on the tower top
+    base_M : numpy array[3, n_dlcs], [N*m]
+        Total moment about the tower top
+    """
+
+    def initialize(self):
+        self.options.declare("n_dlcs")
+
+    def setup(self):
+        n = self.options["n_dlcs"]
+        self.add_discrete_input("upwind", True)
+        self.add_input("tilt", 0.0, units="deg")
+        self.add_input("s_hub", 0.0, units="m")
+        self.add_input("hub_diameter", 0.0, units="m")
+        self.add_input("shaft_start", np.zeros(3), units="m")
+        self.add_input("rna_mass", 0.0, units="kg")
+        self.add_input("rna_cm", np.zeros(3), units="m")
+        self.add_input("F_aero_hub", np.zeros((3, n)), units="N")
+        self.add_input("M_aero_hub", np.zeros((3, n)), units="N*m")
+        self.add_output("base_F", np.zeros((3, n)), units="N")
+        self.add_output("base_M", np.zeros((3, n)), units="N*m")
+
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
+        Cup = -1.0 if discrete_inputs["upwind"] else 1.0
+        tilt = np.deg2rad(inputs["tilt"][0])
+        c, s = np.cos(tilt), np.sin(tilt)
+        # The x-axis of the hub points downwind, which is down for an upwind rotor with tilt
+        R = np.array([[c, 0.0, -Cup * s], [0.0, 1.0, 0.0], [Cup * s, 0.0, c]])
+        hub = inputs["shaft_start"] + (inputs["s_hub"] + 0.5 * inputs["hub_diameter"]) * np.array([Cup * c, 0.0, s])
+        F, M = R @ inputs["F_aero_hub"], R @ inputs["M_aero_hub"]
+        weight = inputs["rna_mass"][0] * gravity
+        x, y, z = hub
+        x_cm, y_cm, _ = inputs["rna_cm"]
+        outputs["base_F"] = np.array([F[0], F[1], F[2] - weight])
+        outputs["base_M"] = np.array(
+            [M[0] + y * F[2] - z * F[1] - y_cm * weight, M[1] + z * F[0] - x * F[2] + x_cm * weight, M[2] + x * F[1] - y * F[0]]
+        )
+
+
+class ElasticNacelle(om.ExplicitComponent):
+    """
+    Bring the mass properties that a user gives for the hub and the drivetrain into the form of DrivetrainSE.
+
+    Parameters
+    ----------
+    upwind : boolean
+        Flag whether the design is upwind or downwind
+    tilt : float, [deg]
+        Shaft tilt
+    overhang : float, [m]
+        Horizontal distance between the tower axis and the center of the hub
+    drive_height : float, [m]
+        Height of the center of the hub above the tower top
+    hub_diameter : float, [m]
+        Hub diameter
+    hub_system_cm : float, [m]
+        Center of mass of the hub system from the center of the hub, along the shaft in downwind direction
+    above_yaw_mass : float, [kg]
+        Mass of the nacelle without the yaw system
+    above_yaw_cm : numpy array[3], [m]
+        Center of mass of it relative to the tower top
+    above_yaw_I : numpy array[6], [kg*m**2]
+        Mass moments of inertia of it about its center of mass
+    yaw_mass : float, [kg]
+        Mass of the yaw system, which is at the tower top
+
+    Returns
+    -------
+    shaft_start : numpy array[3], [m]
+        Point of the shaft axis above the tower top
+    s_hub : float, [m]
+        Position of the hub flange along the shaft
+    hub_flange_cm : float, [m]
+        Center of mass of the hub system from the hub flange, away from the nacelle
+    nacelle_mass : float, [kg]
+        Mass of nacelle system
+    nacelle_cm : numpy array[3], [m]
+        Center of mass of it relative to the tower top
+    nacelle_I_TT : numpy array[6], [kg*m**2]
+        Mass moments of inertia of it about the tower top
+    """
+
+    def setup(self):
+        self.add_discrete_input("upwind", True)
+        self.add_input("tilt", 0.0, units="deg")
+        self.add_input("overhang", 0.0, units="m")
+        self.add_input("drive_height", 0.0, units="m")
+        self.add_input("hub_diameter", 0.0, units="m")
+        self.add_input("hub_system_cm", 0.0, units="m")
+        self.add_input("above_yaw_mass", 0.0, units="kg")
+        self.add_input("above_yaw_cm", np.zeros(3), units="m")
+        self.add_input("above_yaw_I", np.zeros(6), units="kg*m**2")
+        self.add_input("yaw_mass", 0.0, units="kg")
+        self.add_output("shaft_start", np.zeros(3), units="m")
+        self.add_output("s_hub", 0.0, units="m")
+        self.add_output("hub_flange_cm", 0.0, units="m")
+        self.add_output("nacelle_mass", 0.0, units="kg")
+        self.add_output("nacelle_cm", np.zeros(3), units="m")
+        self.add_output("nacelle_I_TT", np.zeros(6), units="kg*m**2")
+
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
+        Cup = -1.0 if discrete_inputs["upwind"] else 1.0
+        tilt = np.deg2rad(inputs["tilt"][0])
+        overhang, D_hub = inputs["overhang"][0], inputs["hub_diameter"][0]
+        mass, cm = inputs["above_yaw_mass"][0], inputs["above_yaw_cm"]
+        outputs["shaft_start"] = np.array([0.0, 0.0, inputs["drive_height"][0] - overhang * np.tan(tilt)])
+        outputs["s_hub"] = overhang / np.cos(tilt) - 0.5 * D_hub
+        outputs["hub_flange_cm"] = 0.5 * D_hub + Cup * inputs["hub_system_cm"][0]
+        outputs["nacelle_mass"] = total = mass + inputs["yaw_mass"][0]
+        outputs["nacelle_cm"] = mass * cm / total if total > 0.0 else 0.0 * cm
+        outputs["nacelle_I_TT"] = inputs["above_yaw_I"] + mass * point_inertia(cm)
+
+
+class ElasticRNA(om.Group):
+    """Mass properties and tower top loads of the RNA if the user gives the mass properties of the hub and the drivetrain."""
+
+    def initialize(self):
+        self.options.declare("n_dlcs")
+
+    def setup(self):
+        self.add_subsystem("nacelle", ElasticNacelle(), promotes=["*"])
+        self.add_subsystem("rna", RNA_Adder(), promotes=["*", ("hub_system_cm", "hub_flange_cm")])
+        self.add_subsystem("loads", TowerTopLoads(n_dlcs=self.options["n_dlcs"]), promotes=["*"])
 
 
 # --------------------------------------------

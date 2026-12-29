@@ -228,7 +228,7 @@ class Spinner(om.ExplicitComponent):
 
     def setup(self):
         # Inputs
-        self.add_discrete_input("n_blades", val=0)
+        self.add_discrete_input("n_blades", val=3)
         self.add_discrete_input("n_front_brackets", val=0)
         self.add_discrete_input("n_rear_brackets", val=0)
         self.add_input("blade_root_diameter", val=0.0, units="m")
@@ -249,7 +249,7 @@ class Spinner(om.ExplicitComponent):
         # Outputs
         self.add_output("spinner_diameter", val=0.0, units="m")
         self.add_output("spinner_mass", val=0.0, units="kg")
-        self.add_output("spinner_cost", val=0.0, units="kg")
+        self.add_output("spinner_cost", val=0.0, units="USD")
         self.add_output("spinner_cm", val=0.0, units="m")
         self.add_output("spinner_I", val=np.zeros(6), units="kg*m**2")
 
@@ -392,7 +392,7 @@ class PitchSystem(om.ExplicitComponent):
 
     def setup(self):
         # Inputs
-        self.add_discrete_input("n_blades", val=0)
+        self.add_discrete_input("n_blades", val=3)
         self.add_input("blade_mass", val=0.0, units="kg")
         self.add_input("rho", val=0.0, units="kg/m**3")
         self.add_input("Xy", val=0.0, units="Pa")
@@ -483,7 +483,7 @@ class Hub_Adder(om.ExplicitComponent):
         self.add_input("hub_I", val=np.zeros(6), units="kg*m**2")
 
         self.add_input("spinner_mass", val=0.0, units="kg")
-        self.add_input("spinner_cost", val=0.0, units="kg")
+        self.add_input("spinner_cost", val=0.0, units="USD")
         self.add_input("spinner_cm", val=0.0, units="m")
         self.add_input("spinner_I", val=np.zeros(6), units="kg*m**2")
 
@@ -504,14 +504,13 @@ class Hub_Adder(om.ExplicitComponent):
         m_user = float(inputs["hub_system_mass_user"][0])
         cm_hub = float(inputs["hub_cm"][0])
         cm_spin = float(inputs["spinner_cm"][0])
-        cm_user = inputs["hub_system_cm_user"]
-        I_user = inputs["hub_system_cm_user"]
+        cm_user = float(inputs["hub_system_cm_user"][0])
+        I_user = inputs["hub_system_I_user"]
 
         # Mass and cost totals
         m_total = m_pitch + m_hub + m_spin
         coeff = 1.0 if m_user == 0.0 else m_user / m_total
-        m_total *= coeff
-        c_total = coeff * inputs["pitch_cost"] + inputs["hub_cost"] + inputs["spinner_cost"]
+        c_total = coeff * (inputs["pitch_cost"] + inputs["hub_cost"] + inputs["spinner_cost"])
 
         # CofM total
         cm_total = ((m_pitch + m_hub) * cm_hub + m_spin * cm_spin) / m_total
@@ -527,10 +526,10 @@ class Hub_Adder(om.ExplicitComponent):
         I_total += util.assembleI(inputs["spinner_I"]) + m_spin * (np.dot(r, r) * np.eye(3) - np.outer(r, r))
         I_total *= coeff
         if np.any(I_user):
-            I_total = I_user
+            I_total = util.assembleI(I_user)
         
         # Outputs
-        outputs["hub_system_mass"] = m_total
+        outputs["hub_system_mass"] = coeff * m_total
         outputs["hub_system_cost"] = c_total
         outputs["hub_system_cm"] = cm_total
         outputs["hub_system_I"] = util.unassembleI(I_total)
@@ -553,6 +552,7 @@ class Hub_System(om.Group):
             "hub_shell",
             HubShell(gamma=opt["hub_gamma"]),
             promotes=[
+                "n_blades",
                 "hub_mass",
                 "hub_diameter",
                 "hub_cost",

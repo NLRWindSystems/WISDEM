@@ -231,9 +231,6 @@ class WindTurbineOntologyOpenMDAO(om.Group):
             drivese_ivc.add_output("above_yaw_I", np.zeros(6), units="kg*m**2")
             drivese_ivc.add_output("above_yaw_I_TT", np.zeros(6), units="kg*m**2")
             drivese_ivc.add_output("yaw_mass", val=0.0, units="kg")
-            drivese_ivc.add_output("rna_mass", 0.0, units="kg")
-            drivese_ivc.add_output("rna_cm", np.zeros(3), units="m")
-            drivese_ivc.add_output("rna_I_TT", np.zeros(6), units="kg*m**2")
             drivese_ivc.add_output("generator_rotor_I", val=np.zeros(3), units="kg*m**2")
             self.add_subsystem("drivese", drivese_ivc)
 

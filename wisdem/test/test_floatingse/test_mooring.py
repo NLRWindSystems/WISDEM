@@ -74,6 +74,9 @@ class TestMooring(unittest.TestCase):
 
         npt.assert_almost_equal(self.outputs["mooring_mass"], 6 * 270 * 0.1 + 6 * 100)
         npt.assert_almost_equal(self.outputs["mooring_cost"], 6 * 270 * 0.4 + 6 * 10)
+        npt.assert_almost_equal(self.outputs["line_cost"], 270 * 0.4)
+        npt.assert_almost_equal(self.outputs["mooring_anchor_cost"], 10)
+        npt.assert_almost_equal(self.outputs["mooring_anchor_mass"], 100)
 
     def testRunMap_MoorProps(self):
         opt = {}

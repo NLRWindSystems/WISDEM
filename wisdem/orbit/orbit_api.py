@@ -310,7 +310,7 @@ class OrbitWisdem(om.ExplicitComponent):
             "mooring_anchor_cost",
             0.1e6,
             units="USD",
-            desc="Mooring line unit cost.",
+            desc="Cost of an anchor.",
         )
         self.add_discrete_input(
             "anchor_type",

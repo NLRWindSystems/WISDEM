@@ -2,8 +2,10 @@ import unittest
 
 import numpy as np
 import numpy.testing as npt
+import openmdao.api as om
 
 import wisdem.drivetrainse.drive_components as dc
+from wisdem.commonse import gravity
 
 
 class TestComponents(unittest.TestCase):
@@ -232,6 +234,8 @@ class TestComponents(unittest.TestCase):
         inputs["D_top"] = 6.0
         inputs["R_generator"] = 2.0
         inputs["overhang"] = 10.0
+        inputs["hub_diameter"] = 2.0
+        inputs["tilt"] = 0.0
         inputs["generator_cm"] = 6.0
         inputs["rho_fiberglass"] = 2e3
         inputs["rho_castiron"] = 3e3
@@ -242,11 +246,12 @@ class TestComponents(unittest.TestCase):
             inputs[k] = np.array( [inputs[k]] )
         myobj.compute(inputs, outputs, discrete_inputs, discrete_outputs)
 
-        L = 1.1 * 5  # (10 + 6.0)
+        L = 1.1 * (0.5 * 6.0 + 10.0 - 0.5 * 2.0)  # from the back of the tower top to the hub flange
+        x = 0.5 * (9.0 - 3.0)
         W = 1.1 * 2 * 2
         H = 1.1 * (2 + 4)
         npt.assert_equal(outputs["cover_mass"], 0.02 * 2e3 * 2 * (L * W + L * H + W * H))
-        npt.assert_equal(outputs["cover_cm"], np.array([0.5 * (L - 5), 0.0, 0.5 * H]))
+        npt.assert_equal(outputs["cover_cm"], np.array([x, 0.0, 0.5 * H]))
 
         npt.assert_equal(outputs["hvac_mass"], 0.1 * 10e3 * 2 * np.pi * 0.75 * 2)
         npt.assert_equal(outputs["hvac_cm"], 6.0)
@@ -263,7 +268,7 @@ class TestComponents(unittest.TestCase):
         discrete_inputs["upwind"] = True
         myobj.compute(inputs, outputs, discrete_inputs, discrete_outputs)
         npt.assert_equal(outputs["cover_mass"], 0.02 * 2e3 * 2 * (L * W + L * H + W * H))
-        npt.assert_equal(outputs["cover_cm"], np.array([-0.5 * (L - 5), 0.0, 0.5 * H]))
+        npt.assert_equal(outputs["cover_cm"], np.array([-x, 0.0, 0.5 * H]))
 
         npt.assert_equal(outputs["hvac_mass"], 0.1 * 10e3 * 2 * np.pi * 0.75 * 2)
         npt.assert_equal(outputs["hvac_cm"], 6.0)
@@ -290,6 +295,8 @@ class TestComponents(unittest.TestCase):
         inputs["D_top"] = 6.0
         inputs["R_generator"] = 2.0
         inputs["overhang"] = 10.0
+        inputs["hub_diameter"] = 2.0
+        inputs["tilt"] = 0.0
         inputs["generator_cm"] = 6.0
         inputs["rho_fiberglass"] = 2e3
         inputs["rho_castiron"] = 3e3
@@ -298,13 +305,15 @@ class TestComponents(unittest.TestCase):
         inputs['cover_mass_user'] = 0.0
         for k in inputs:
             inputs[k] = np.array( [inputs[k]] )
+        inputs["bedplate_cm"] = np.array([1.5, 0.0, 2.0])
         myobj.compute(inputs, outputs, discrete_inputs, discrete_outputs)
 
         L = 1.1 * (10 + 6.0)
         W = 1.1 * 2 * 2
-        H = 1.1 * (2 + 4)
-        npt.assert_equal(outputs["cover_mass"], 0.02 * 2e3 * 2 * (L * W + L * H + W * H))
-        npt.assert_equal(outputs["cover_cm"], np.array([0.5 * (L - 5), 0.0, 0.5 * H]))
+        H = 1.1 * (2 * 2 + 4)
+        npt.assert_allclose(outputs["cover_mass"], 0.02 * 2e3 * 2 * (L * W + L * H + W * H))
+        x = 1.5 + 0.5 * (L - 5)  # the rear ends of the cover and of the bedplate are at the same place
+        npt.assert_allclose(outputs["cover_cm"], np.array([x, 0.0, 0.5 * H]))
 
         npt.assert_equal(outputs["hvac_mass"], 0.1 * 10e3 * 2 * np.pi * 0.75 * 2)
         npt.assert_equal(outputs["hvac_cm"], 6.0)
@@ -312,7 +321,7 @@ class TestComponents(unittest.TestCase):
 
         t = 0.04
         npt.assert_equal(outputs["platform_mass"], t * 3e3 * L * W)
-        npt.assert_equal(outputs["platform_cm"], 0.0)
+        npt.assert_allclose(outputs["platform_cm"], np.array([x, 0.0, 4.0]))
         npt.assert_equal(
             outputs["platform_I"],
             outputs["platform_mass"] * np.array([t**2 + W**2, t**2 + L**2, L**2 + W**2]) / 12.0,
@@ -320,15 +329,16 @@ class TestComponents(unittest.TestCase):
 
         discrete_inputs["upwind"] = True
         myobj.compute(inputs, outputs, discrete_inputs, discrete_outputs)
-        npt.assert_equal(outputs["cover_mass"], 0.02 * 2e3 * 2 * (L * W + L * H + W * H))
-        npt.assert_equal(outputs["cover_cm"], np.array([-0.5 * (L - 5), 0.0, 0.5 * H]))
+        npt.assert_allclose(outputs["cover_mass"], 0.02 * 2e3 * 2 * (L * W + L * H + W * H))
+        x = 1.5 - 0.5 * (L - 5)  # the rear ends of the cover and of the bedplate are at the same place
+        npt.assert_allclose(outputs["cover_cm"], np.array([x, 0.0, 0.5 * H]))
 
         npt.assert_equal(outputs["hvac_mass"], 0.1 * 10e3 * 2 * np.pi * 0.75 * 2)
         npt.assert_equal(outputs["hvac_cm"], 6.0)
         npt.assert_equal(outputs["hvac_I"], outputs["hvac_mass"] * 1.5**2 * np.r_[1.0, 0.5, 0.5])
 
         npt.assert_equal(outputs["platform_mass"], t * 3e3 * L * W)
-        npt.assert_equal(outputs["platform_cm"], 0.0)
+        npt.assert_allclose(outputs["platform_cm"], np.array([x, 0.0, 4.0]))
         npt.assert_equal(
             outputs["platform_I"],
             outputs["platform_mass"] * np.array([t**2 + W**2, t**2 + L**2, L**2 + W**2]) / 12.0,
@@ -344,7 +354,7 @@ class TestComponents(unittest.TestCase):
         discrete_inputs["upwind"] = True
         discrete_inputs["uptower"] = True
         inputs["tilt"] = 0.0
-        inputs["constr_height"] = 2.0
+        inputs["shaft_height"] = 2.0
         inputs["above_yaw_mass_user"] = 0.0
         inputs["above_yaw_cm_user"] = np.zeros(3)
         inputs["above_yaw_I_user"] = np.zeros(6)
@@ -397,7 +407,7 @@ class TestComponents(unittest.TestCase):
 
         discrete_inputs["uptower"] = False
         myobj.compute(inputs, outputs, discrete_inputs, discrete_outputs)
-        npt.assert_equal(outputs["other_mass"], 1e3 * 6)
+        npt.assert_equal(outputs["other_mass"], 1e3 * 4)
         npt.assert_equal(outputs["nacelle_mass"], 1e3 * (len(components) - 4))
         npt.assert_equal(outputs["nacelle_cm"], np.r_[5.0, 0.0, 2.0])
         npt.assert_equal(outputs["nacelle_I"], 1e3 * (len(components) - 4) * np.r_[1.0, 2.0, 3.0, np.zeros(3)])
@@ -417,7 +427,7 @@ class TestComponents(unittest.TestCase):
         discrete_inputs["uptower"] = True
         inputs["tilt"] = 5.0
         tr = 5 * np.pi / 180.0
-        inputs["constr_height"] = 2.0
+        inputs["shaft_height"] = 2.0
         inputs["above_yaw_mass_user"] = 0.0
         inputs["above_yaw_cm_user"] = np.zeros(3)
         inputs["above_yaw_I_user"] = np.zeros(6)
@@ -470,7 +480,7 @@ class TestComponents(unittest.TestCase):
 
         discrete_inputs["uptower"] = False
         myobj.compute(inputs, outputs, discrete_inputs, discrete_outputs)
-        npt.assert_equal(outputs["other_mass"], 1e3 * 6)
+        npt.assert_equal(outputs["other_mass"], 1e3 * 4)
         npt.assert_equal(outputs["nacelle_mass"], 1e3 * (len(components) - 4))
         npt.assert_almost_equal(outputs["nacelle_cm"], np.r_[3.0 * np.cos(tr) + 2, 0.0, 2 + 3.0 * np.sin(tr)])
 
@@ -483,7 +493,8 @@ class TestComponents(unittest.TestCase):
 
         discrete_inputs["upwind"] = True
         inputs["tilt"] = 0.0
-        inputs["L_drive"] = 10.0
+        inputs["s_hub"] = 10.0
+        inputs["hub_diameter"] = 4.0
         inputs["blades_mass"] = 100e3
         inputs["nacelle_mass"] = 200e3
         inputs["hub_system_mass"] = 25e3
@@ -552,6 +563,105 @@ class TestComponents(unittest.TestCase):
         myobj.compute(inputs, outputs)
         npt.assert_almost_equal(outputs["drivetrain_spring_constant"], 1e2)
         npt.assert_almost_equal(outputs["drivetrain_damping_coefficient"], 2e2)
+
+
+def run_component(component, values):
+    prob = om.Problem(reports=False)
+    prob.model.add_subsystem("c", component, promotes=["*"])
+    prob.setup()
+    for k, v in values.items():
+        prob[k] = v
+    prob.run_model()
+    return prob
+
+
+PARTS = ["mb1", "mb2", "lss", "hss", "brake", "gearbox", "generator", "hvac", "nose", "bedplate", "platform", "cover"]
+PARTS += ["transformer", "converter", "generator_rotor", "generator_stator"]
+
+
+class TestWithProblem(unittest.TestCase):
+    def nacelle(self):
+        rng = np.random.default_rng(1)
+        values = {"tilt": 5.0, "shaft_height": 4.0, "x_bedplate": np.linspace(0.0, -5.0, 12), "yaw_mass": 3e4}
+        values["yaw_cm"], values["yaw_I"] = np.array([0.1, -0.2, 0.3]), 1e4 * np.array([1.0, 2.0, 3.0])
+        for k in PARTS:
+            values[k + "_mass"] = rng.uniform(1e3, 1e5)
+            values[k + "_I"] = rng.uniform(1e4, 1e6, 6 if k == "bedplate" else 3)
+            if k not in ["generator_rotor", "generator_stator"]:
+                size = 3 if k in ["bedplate", "platform", "cover", "transformer", "converter"] else 1
+                values[k + "_cm"] = rng.uniform(-5.0, 5.0, size)
+        return values
+
+    def testNacelle(self):
+        users = [{}, {"above_yaw_mass_user": 5e5}, {"above_yaw_cm_user": np.array([-4.0, 0.1, 3.0])}]
+        users.append({"above_yaw_I_user": 1e6 * np.array([5.0, 6.0, 7.0, 0.1, 0.2, 0.3])})
+        users.append({k: v for user in users for k, v in user.items()})
+        for user in users:
+            for direct, upwind, uptower in ((True, True, True), (True, False, False), (False, True, False), (False, False, True)):
+                values = {**self.nacelle(), **user, "upwind": upwind, "uptower": uptower}
+                run_component(dc.NacelleSystemAdder(direct_drive=direct), values)
+
+    def testBoxInertia(self):
+        solid = lambda L, W, H: L * W * H * np.array([W**2 + H**2, L**2 + H**2, L**2 + W**2]) / 12.0
+        size, t = np.array([5.0, 3.0, 2.0]), 1e-5
+        hollow = (solid(*size) - solid(*(size - 2 * t))) / (np.prod(size) - np.prod(size - 2 * t))
+        npt.assert_allclose(dc.box_inertia(*size), hollow, rtol=1e-4)
+
+    def testNacelleInertia(self):
+        cross = lambda r: np.r_[r[1] ** 2 + r[2] ** 2, r[0] ** 2 + r[2] ** 2, r[0] ** 2 + r[1] ** 2, -r[0] * r[1], -r[0] * r[2], -r[1] * r[2]]
+        user_I = 1e6 * np.array([5.0, 6.0, 7.0, 0.1, 0.2, 0.3])
+        user_cm = np.array([-4.0, 0.1, 3.0])
+        for user in ({}, {"above_yaw_cm_user": user_cm}, {"above_yaw_cm_user": user_cm, "above_yaw_I_user": user_I}):
+            values = {**self.nacelle(), **user}
+            prob = run_component(dc.NacelleSystemAdder(), values)
+            above = prob["above_yaw_I"] + prob["above_yaw_mass"] * cross(prob["above_yaw_cm"])
+            yaw = np.r_[values["yaw_I"], np.zeros(3)] + values["yaw_mass"] * cross(values["yaw_cm"])
+            npt.assert_allclose(prob["above_yaw_I_TT"], above)
+            npt.assert_allclose(prob["nacelle_I_TT"], above + yaw)
+            npt.assert_allclose(prob["nacelle_I"], above + yaw - prob["nacelle_mass"] * cross(prob["nacelle_cm"]))
+            npt.assert_equal(prob["above_yaw_I_user"], user.get("above_yaw_I_user", np.zeros(6)))  # not changed in place
+
+    def testTowerTopLoads(self):
+        rng = np.random.default_rng(2)
+        F, M = 1e6 * rng.uniform(-1.0, 1.0, (3, 2)), 1e7 * rng.uniform(-1.0, 1.0, (3, 2))
+        cm, tilt = np.array([-4.0, 0.2, 3.0]), np.deg2rad(6.0)
+        values = dict(tilt=6.0, s_hub=10.0, hub_diameter=6.0, shaft_start=[-1.0, 0.0, 4.0], rna_mass=5e5, rna_cm=cm)
+        for upwind, Cup in ((True, -1.0), (False, 1.0)):
+            prob = run_component(dc.TowerTopLoads(n_dlcs=2), {**values, "upwind": upwind, "F_aero_hub": F, "M_aero_hub": M})
+            hub = np.array([-1.0, 0.0, 4.0]) + 13.0 * np.array([Cup * np.cos(tilt), 0.0, np.sin(tilt)])
+            x = np.array([np.cos(tilt), 0.0, Cup * np.sin(tilt)])  # downwind along the shaft
+            y = np.array([0.0, 1.0, 0.0])
+            R = np.c_[x, y, np.cross(x, y)]
+            W = np.array([0.0, 0.0, -5e5 * gravity])
+            for k in range(2):
+                npt.assert_allclose(prob["base_F"][:, k], R @ F[:, k] + W)
+                npt.assert_allclose(prob["base_M"][:, k], R @ M[:, k] + np.cross(hub, R @ F[:, k]) + np.cross(cm, W))
+
+    def testElastic(self):
+        """The mass properties of the hub and the nacelle from the user, for a rotor on both sides of the tower."""
+        nacelle_I, nacelle_cm = 1e6 * np.arange(1.0, 7.0), np.array([-4.0, 0.1, 3.0])
+        values = dict(tilt=6.0, overhang=12.0, drive_height=5.6, hub_diameter=8.0, hub_system_cm=0.5, yaw_mass=1e5)
+        values.update(above_yaw_mass=6e5, above_yaw_cm=nacelle_cm, above_yaw_I=nacelle_I)
+        for upwind, Cup in ((True, -1.0), (False, 1.0)):
+            p = om.Problem(reports=False)
+            p.model.add_subsystem("rna", dc.ElasticRNA(n_dlcs=1), promotes=["*"])
+            p.setup()
+            for k, v in {**values, "upwind": upwind, "blades_mass": 2e5, "hub_system_mass": 7e4}.items():
+                p[k] = v
+            p["F_aero_hub"] = [[2e6], [0.0], [0.0]]
+            p.run_model()
+            tilt = np.deg2rad(6.0)
+            center = np.array([Cup * 12.0, 0.0, 5.6])
+            hub = center + 0.5 * np.array([np.cos(tilt), 0.0, Cup * np.sin(tilt)])
+            total = 6e5 + 1e5 + 2e5 + 7e4
+            npt.assert_allclose(p["rna_mass"], total)
+            npt.assert_allclose(p["rna_cm"], (6e5 * nacelle_cm + 2e5 * center + 7e4 * hub) / total)
+            I = nacelle_I + sum(m * dc.point_inertia(r) for m, r in ((6e5, nacelle_cm), (2e5, center), (7e4, hub)))
+            npt.assert_allclose(p["rna_I_TT"], I)
+            thrust = 2e6 * np.array([np.cos(tilt), 0.0, Cup * np.sin(tilt)])
+            W = np.array([0.0, 0.0, -total * gravity])
+            npt.assert_allclose(p["base_F"][:, 0], thrust + W)
+            npt.assert_allclose(p["base_M"][:, 0], np.cross(center, thrust) + np.cross(p["rna_cm"], W), atol=1e-6)
 
 if __name__ == "__main__":
     unittest.main()

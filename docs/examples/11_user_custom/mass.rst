@@ -113,7 +113,7 @@ The modeling yaml file would be the following,
         FloatingSE: # user_elastic not yet implemented
             flag: True
 
-The example, ``IEA-15-240-RWT_VolturnUS-S_user_elastic.yaml``, and the associated modeling yaml file in, ``modeling_options_user_elastic.yaml``, bypass the nacelle and drivetrain modeling using summary elastic properties.
+The example, ``IEA-15-240-RWT_VolturnUS-S_user_elastic.yaml``, and the associated modeling yaml file in, ``modeling_options_user_elastic.yaml``, bypass the nacelle and drivetrain modeling using summary elastic properties.  The mass, center of mass and inertia of the whole rotor-nacelle assembly, and its loads on the tower, are calculated from these properties, those of the blades, and the rotor loads.
 
 Mass
 *******************
