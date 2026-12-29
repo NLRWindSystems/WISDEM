@@ -2,6 +2,8 @@ import numpy as np
 import pandas as pd
 import wisdem.commonse.utilities as util
 
+from wisdem.commonse.turbine_constraints import tower_frequencies
+
 
 def is_floating(prob):
     return prob.model.options["modeling_options"]["flags"]["floating"]
@@ -99,10 +101,7 @@ def get_structural_cost(prob):
 
 
 def get_tower_freqs(prob):
-    if is_monopile(prob):
-        return prob["fixedse.structural_frequencies"]
-    else:
-        return prob["towerse.tower.structural_frequencies"]
+    return prob[tower_frequencies(prob.model.options["modeling_options"]["flags"])]
 
 
 def get_tower_cm(prob):

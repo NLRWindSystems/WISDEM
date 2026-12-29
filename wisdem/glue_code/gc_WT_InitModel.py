@@ -1233,7 +1233,7 @@ def assign_floating_values(wt_opt, modeling_options, floating, opt_options):
                             floating["members"][i]["Ca"][0] if floating["members"][i]["Ca"][0] > 0.0 else 1
                         )
                         wt_opt[f"floating.memgrp{idx}.cd_usr_geom"] = (
-                            floating["members"][i]["Cd"][0] if floating["members"][i]["Ca"][0] > 0.0 else 1
+                            floating["members"][i]["Cd"][0] if floating["members"][i]["Cd"][0] > 0.0 else 1
                         )
                     else:
                         wt_opt[f"floating.memgrp{idx}.side_length_a_in"][:] = floating["members"][i]["outer_shape"][
@@ -1246,7 +1246,7 @@ def assign_floating_values(wt_opt, modeling_options, floating, opt_options):
                         )
                         wt_opt[f"floating.memgrp{idx}.cd_usr_geom"] = (
                             floating["members"][i]["Cd"]
-                            if np.all(np.array(floating["members"][i]["Ca"]) > 0.0)
+                            if np.all(np.array(floating["members"][i]["Cd"]) > 0.0)
                             else np.ones(len(floating["members"][i]["Cd"]))
                         )
                 if "side_length_b" in float_opt["members"]["groups"][j]:
@@ -1258,7 +1258,7 @@ def assign_floating_values(wt_opt, modeling_options, floating, opt_options):
                             floating["members"][i]["Cay"][0] if floating["members"][i]["Cay"][0] > 0.0 else 1
                         )
                         wt_opt[f"floating.memgrp{idx}.cdy_usr_geom"] = (
-                            floating["members"][i]["Cdy"][0] if floating["members"][i]["Cay"][0] > 0.0 else 1
+                            floating["members"][i]["Cdy"][0] if floating["members"][i]["Cdy"][0] > 0.0 else 1
                         )
                     else:
                         wt_opt[f"floating.memgrp{idx}.side_length_b_in"][:] = floating["members"][i]["outer_shape"][

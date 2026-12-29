@@ -1862,7 +1862,6 @@ class Generator(om.Group):
         # Generator inputs
         ivc.add_output("L_generator", val=0.0, units="m", desc="Generator length along shaft")
         ivc.add_output("generator_mass_user", val=0.0, units="kg")
-        ivc.add_output("generator_rotor_I_user", val=np.zeros(3), units="kg*m**2")
 
         if not self.options["flags"]["generator"]:
             # If using simple (regression) generator scaling, this is an optional input to override default values

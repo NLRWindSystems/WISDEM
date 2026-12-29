@@ -3,6 +3,7 @@ import os
 import numpy as np
 import openmdao.api as om
 from scipy.interpolate import PchipInterpolator
+from wisdem.commonse.turbine_constraints import tower_frequencies
 from wisdem.optimization_drivers.nsga2_driver import NSGA2Driver
 
 class PoseOptimization(object):
@@ -1093,15 +1094,10 @@ class PoseOptimization(object):
             wt_opt.model.add_constraint("tcons.constr_tower_f_1Pmargin", upper=0.0)
             wt_opt.model.add_constraint("tcons.constr_tower_f_NPmargin", upper=0.0)
 
-        elif tower_constr["frequency_1"]["flag"]:
+        elif tower_constr["frequency_1"]["flag"] and not (self.modeling["flags"]["monopile"] and monopile_constr["frequency_1"]["flag"]):
             # Cannot set both 1P/3P and hard freq values, so else-if statement here
-            varstr = (
-                "floatingse.structural_frequencies"
-                if self.modeling["flags"]["floating"]
-                else "towerse.tower.structural_frequencies"
-            )
             wt_opt.model.add_constraint(
-                varstr,
+                tower_frequencies(self.modeling["flags"]),
                 indices=[0],
                 lower=tower_constr["frequency_1"]["lower_bound"],
                 upper=tower_constr["frequency_1"]["upper_bound"],
@@ -1146,12 +1142,14 @@ class PoseOptimization(object):
             wt_opt.model.add_constraint("fixedse.thickness_slope", upper=1.0)
 
         if monopile_constr["frequency_1"]["flag"]:
-            wt_opt.model.add_constraint(
-                "fixedse.structural_frequencies",
-                indices=[0],
-                lower=monopile_constr["frequency_1"]["lower_bound"],
-                upper=monopile_constr["frequency_1"]["upper_bound"],
-            )
+            # The tower constraint is for the same frequency, and OpenMDAO takes only one constraint for it
+            limits = [monopile_constr["frequency_1"]]
+            if tower_constr["frequency_1"]["flag"] and not tower_constr["frequency"]["flag"]:
+                limits.append(tower_constr["frequency_1"])
+            lower, upper = max(k["lower_bound"] for k in limits), min(k["upper_bound"] for k in limits)
+            if lower > upper:
+                raise ValueError("The ranges of the constraints frequency_1 of the tower and the monopile do not overlap")
+            wt_opt.model.add_constraint("fixedse.structural_frequencies", indices=[0], lower=lower, upper=upper)
 
         if monopile_constr["pile_depth"]["flag"]:
             wt_opt.model.add_constraint("fixedse.suctionpile_depth", lower=monopile_constr["pile_depth"]["lower_bound"])
