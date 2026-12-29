@@ -414,7 +414,8 @@ class RunPreComp(ExplicitComponent):
 
         web_plies, loc, query = [], [], []
         if webs:
-            loc, query = [np.abs(x[q]) for _, q, _ in webs], [q for _, q, _ in webs]
+            # A web is at the mean of its two ends
+            loc, query = [0.5 * (x[q] + x[q_end]) for _, q, q_end in webs], [q for _, q, _ in webs]
             _, web_ids = np.unique([[real(x[q]), real(x[q_end])] for _, q, q_end in webs], axis=0, return_inverse=True)
             web_ids = np.ravel(web_ids)
             web_plies = [np.array([k for (k, *_), j in zip(webs, web_ids) if j == web], dtype=int) for web in np.unique(web_ids)]
@@ -610,6 +611,7 @@ class RunPreComp(ExplicitComponent):
         by_station(every, "layer_end_nd", n_layers)
         by_station(self.ELASTIC + strains, "fiber_orientation", n_layers)
         by_station(self.ELASTIC + self.INERTIA + strains, "web_start_nd", n_webs)
+        by_station(self.ELASTIC + self.INERTIA + strains, "web_end_nd", n_webs)
 
         rows, material = np.repeat(station, n_mat), np.tile(np.arange(n_mat), n)
         self.declare_partials(self.INERTIA, "rho", rows=rows, cols=material)
@@ -706,8 +708,11 @@ class RunPreComp(ExplicitComponent):
 
             # Ends of the sectors and webs, from the queries and the coordinates of the airfoil
             d_query = np.zeros((len(names), len(sec.queries)))
-            for d, query in zip(d_loc, sec.query):
+            for d, query in zip(d_loc[:2], sec.query[:2]):
                 np.add.at(d_query.T, query[query >= 0], d[:, query >= 0].T)
+            d, query = d_loc[2], sec.query[2]
+            for end in (0, n_webs):  # both ends of a web
+                np.add.at(d_query.T, query[query >= 0] + end, 0.5 * d[:, query >= 0].T)
             x = sec.points[:, 0]
             dx_darc, dx_dx, dx_dq = pchip_jacobian(sec.arc, x, sec.queries)
             total["queries"][:, i] = d_query * dx_dq
@@ -745,7 +750,7 @@ class RunPreComp(ExplicitComponent):
             total["coord_xy_interp"][:, i] = d_points
 
         queries = np.split(total.pop("queries"), np.cumsum([n_layers, n_layers, n_webs]), axis=2)
-        total["layer_start_nd"], total["layer_end_nd"], total["web_start_nd"] = queries[:3]
+        total["layer_start_nd"], total["layer_end_nd"], total["web_start_nd"], total["web_end_nd"] = queries
         material = total.pop("material")
         total["E"], total["G"], total["nu"] = np.moveaxis(material[:, :, :2], 2, 3), material[:, :, 2], material[:, :, 3]
         total["rho"] = material[:, :, 4]
@@ -753,9 +758,9 @@ class RunPreComp(ExplicitComponent):
         stiff = self.ELASTIC + list(self.STRAINS)
         declared = {
             "section_offset_y": ["y_sc", "y_tc", "y_cg"], "fiber_orientation": stiff, "E": stiff, "G": stiff, "nu": stiff,
-            "rho": self.INERTIA, "web_start_nd": every[:-1],
+            "rho": self.INERTIA, "web_start_nd": every[:-1], "web_end_nd": every[:-1],
         }  # fmt: skip
-        across = ("layer_thickness", "layer_start_nd", "layer_end_nd", "web_start_nd", "fiber_orientation")
+        across = ("layer_thickness", "layer_start_nd", "layer_end_nd", "web_start_nd", "web_end_nd", "fiber_orientation")
         for wrt, J in total.items():
             if J.size == 0:
                 continue

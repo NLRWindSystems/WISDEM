@@ -3607,10 +3607,10 @@ class BladeCost(ExplicitComponent):
                 total.add("width_sc_start" + side, "point", width, imin, replace=True)
                 total.add("width_sc_end" + side, "point", width, imax, replace=True)
                 total.add("area_sc" + side, "integral", width, imin, imax, replace=True)
-                # The volume on the suction side is also taken for the spar cap on the pressure side
-                total.add("volume2lay_sc" + side, "integral", volume_ss, replace=True)
-                total.add("fabric2lay_sc" + side, "integral", volume_ss, factor=by_ply, replace=True)
-                total.add("mass_sc" + side, "integral", volume_ss, factor=by_mass, replace=True)
+                volume_sc = volume_ss if side == "_ss" else volume_ps
+                total.add("volume2lay_sc" + side, "integral", volume_sc, replace=True)
+                total.add("fabric2lay_sc" + side, "integral", volume_sc, factor=by_ply, replace=True)
+                total.add("mass_sc" + side, "integral", volume_sc, factor=by_mass, replace=True)
                 total.add("max_n_plies_sc" + side, "point", t, np.argmax(thickness[i_lay, :]), factor=by_ply, replace=True)
                 if side == "_ss":
                     self.pultruded_spar_caps = bool(inputs["fvf"][i_mat] > 0.6)
@@ -3767,8 +3767,8 @@ class BladeCost(ExplicitComponent):
         mat_dictionary["orth"] = [1]
         mat_dictionary["roll_mass"] = [1.0]
         mat_dictionary["total_mass_w_waste"] = [x["n_rolls"]]
-        mat_dictionary["total_ply_area_w_waste"] = [x["ply_area"]]
-        mat_dictionary["total_ply_area_wo_waste"] = [x["ply_area_scrap"]]
+        mat_dictionary["total_ply_area_w_waste"] = [x["ply_area_scrap"]]
+        mat_dictionary["total_ply_area_wo_waste"] = [x["ply_area"]]
 
         metallic_parts = {}
         blade_specs["pultruded_spar_caps"] = pultruded_spar_caps
