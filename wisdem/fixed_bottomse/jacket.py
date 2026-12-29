@@ -726,8 +726,8 @@ class JacketPost(ExplicitComponent):
         V = np.sqrt(Vx**2 + Vy**2)
 
         # See http://svn.code.sourceforge.net/p/frame3dd/code/trunk/doc/Frame3DD-manual.html#structuralmodeling
-        axial_stress = Fz / Az[:, np.newaxis] + M * (r / Iyy)[:, np.newaxis]
-        shear_stress = np.abs(Mzz) / (Jz * r)[:, np.newaxis] + V / Asx[:, np.newaxis]
+        axial_stress = np.abs(Fz) / Az[:, np.newaxis] + M * (r / Iyy)[:, np.newaxis]
+        shear_stress = np.abs(Mzz) * (r / Jz)[:, np.newaxis] + V / Asx[:, np.newaxis]
         hoop_stress = -inputs["jacket_elem_qdyn"] * ((r - 0.5 * t) / t)[:, np.newaxis]  # util_con.hoopStress(d, t, qdyn)
         stress = util_con.TubevonMisesStressUtilization(
             axial_stress, hoop_stress, shear_stress, opt["gamma_f"] * opt["gamma_m"] * opt["gamma_n"], sigy.reshape((-1, 1))

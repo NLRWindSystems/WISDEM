@@ -211,6 +211,22 @@ class Test(unittest.TestCase):
                 self.assertEqual(by_util is not None, free)
                 check_partials(comp)
 
+    def testStress(self):
+        """Tension and compression add to the bending stress, and the torsional stress is that at the outer radius."""
+        n = 18 + 24 + 3 + 3
+        x = dict(L=5.0, D=1.2, t=0.05, A=0.18, Asx=0.09, Asy=0.09, Ixx=0.03, Iyy=0.03, J0=0.06)
+        x.update(E=2e11, G=7.7e10, sigma_y=3.5e8)
+        x = {"jacket_elem_" + k: v * np.ones(n) for k, v in x.items()}
+        x["jacket_elem_qdyn"] = np.zeros((n, 2))
+        for k, v in (("Fz", 3e6), ("Vx", 0.0), ("Vy", 0.0), ("Mxx", 0.0), ("Myy", 5e5), ("Mzz", 1e5)):
+            x["jacket_" + k] = v * np.ones((n, 2))
+        x["jacket_Fz"][:, 1] *= -1.0
+        prob = run_component(JacketPost(modeling_options=self.options(n_dlc=2)), x)
+
+        axial = 3e6 / 0.18 + 5e5 * 0.6 / 0.03
+        shear = 1e5 * 0.6 / 0.06
+        npt.assert_allclose(prob["comp.constr_stress"], np.sqrt(axial**2 + 3.0 * shear**2) / 3.5e8, rtol=1e-9)
+
 
 if __name__ == "__main__":
     unittest.main()
