@@ -397,7 +397,7 @@ class RunPreComp(ExplicitComponent):
             mat_idx = []
 
             if len(web_idx) > 0:
-                dp = np.mean((np.abs(web_start_nd_arc), np.abs(web_start_nd_arc)), axis=0).tolist()
+                dp = np.mean((np.abs(web_start_nd_arc), np.abs(web_end_nd_arc)), axis=0).tolist()
 
                 dp_all = [
                     [start_nd_arci, end_nd_arci]
