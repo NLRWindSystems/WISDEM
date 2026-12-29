@@ -1,18 +1,34 @@
 name: CI_WISDEM
 
-# We run CI on push commits and pull requests on all branches
-on: [push, pull_request]
+# Pull requests, and pushes to the main branches.  Pushes to other branches only run with a pull request, or by hand.
+on:
+  push:
+    branches: [master, develop]
+  pull_request:
+  schedule:
+    - cron: '23 7 * * 1'  # Mondays 07:23 UTC, on the default branch
+  workflow_dispatch:
+
+# A new commit stops the tests of the last one
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 # A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
   build_conda:
-    name: Conda Build-Test (${{ matrix.os }} Python ${{ matrix.python-version }})
+    name: Conda ${{ matrix.tests }} (${{ matrix.os }} Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
 
     # OpenMDAO loads PETSc and with it MPI (MPICH with UCX).  Some runners have a network card (mana) that offers RDMA but
     # refuses the connection, and MPI_Init then ends Python without a message and with exit code 143.
     env:
       UCX_TLS: tcp,self,sm
+      # The tests run in parallel, one process per core
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+      # The weekly tests, and those started by hand, run the examples in full and with all versions of Python
+      WISDEM_TEST_FULL: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '1' || '' }}
 
     defaults:
         run:
@@ -23,6 +39,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.12", "3.13", "3.14"]
+        tests: [Tests, Examples]
+        full:
+          - ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'yes' || 'no' }}
+        exclude:
+          - {os: macos-latest, tests: Examples}
+          - {os: windows-latest, tests: Examples}
+          - {python-version: "3.12", tests: Examples, full: "no"}
+          - {python-version: "3.14", tests: Examples, full: "no"}
 
     steps:
       - name: checkout repository
@@ -67,25 +91,48 @@ jobs:
       #- name: Setup tmate session
       #  uses: mxschmitt/action-tmate@v3
 
-      - name: Run all tests
+      # Coverage only with one version of Python, in the mode that does not slow down the tests
+      - name: Run tests
         if: contains( matrix.os, 'ubuntu')
         run: |
-          pytest -p no:warnings --disable-warnings --cov=wisdem
+          if [[ "${{ matrix.tests }}" == "Examples" ]]; then
+              ARGS="wisdem/test/test_examples"
+          else
+              ARGS="wisdem/test --ignore=wisdem/test/test_examples"
+          fi
+          if [[ "${{ matrix.python-version }}" == "3.13" ]]; then
+              export COVERAGE_CORE=sysmon
+              ARGS="$ARGS --cov=wisdem"
+          fi
+          pytest -p no:warnings --disable-warnings -n auto --durations=15 $ARGS
 
       - name: Limited test for non Linux
         if: false == contains( matrix.os, 'ubuntu')
         run: |
           cd wisdem/test/test_gluecode
-          pytest  -p no:warnings --disable-warnings test_g*
+          pytest -p no:warnings --disable-warnings -n auto test_g*
 
-      # Run coveralls
+      # The two jobs each send a part, and the job below puts them together
       - name: Run coveralls
         if: contains( matrix.os, 'ubuntu') && contains( matrix.python-version, '3.13')
         #uses: coverallsapp/github-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COVERALLS_PARALLEL: "true"
+          COVERALLS_FLAG_NAME: ${{ matrix.tests }}
         run: |
           coveralls --service=github
+
+  coverage:
+    name: Finish coverage
+    needs: build_conda
+    runs-on: ubuntu-latest
+    steps:
+      - name: Finish coveralls
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pipx run coveralls --service=github --finish
 
   build_pip:
     name: Pip Build-Test (${{ matrix.os }} Python ${{ matrix.python-version }})

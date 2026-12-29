@@ -37,6 +37,7 @@ dependencies:
   - coveralls
   - pytest
   - pytest-cov
+  - pytest-xdist
   - pip
   - sphinxcontrib-bibtex
   - sphinx-copybutton
