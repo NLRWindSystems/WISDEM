@@ -571,7 +571,7 @@ class WindTurbineOntologyPython(object):
             for i in range(n_nodes):
                 self.modeling_options["mooring"]["node_type"][i] = self.wt_init["components"]["mooring"]["nodes"][i][
                     "node_type"
-                ]
+                ].lower()
                 self.modeling_options["mooring"]["node_names"][i] = self.wt_init["components"]["mooring"]["nodes"][i][
                     "name"
                 ]
@@ -1356,7 +1356,7 @@ class WindTurbineOntologyPython(object):
                 wt_opt["fixedse.member.s"].tolist()
             )
             self.wt_init["components"]["monopile"]["structure"]["elastic_properties"]["inertia_matrix"]["mass"] = (
-                sectional2nodal(wt_opt["fixedse.member.added_mass"]).tolist()
+                sectional2nodal(wt_opt["fixedse.member.mass_den"]).tolist()
             )
 
         # Update jacket

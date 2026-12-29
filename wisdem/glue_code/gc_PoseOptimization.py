@@ -1238,10 +1238,10 @@ class PoseOptimization(object):
             wt_opt.model.add_constraint("floatingse.constr_fairlead_wave", upper=1.0)
 
         if float_constr["mooring_heel"]["flag"]:
-            wt_opt.model.add_constraint("floatingse.constr_mooring_heel", upper=1.0)
+            wt_opt.model.add_constraint("floatingse.constr_mooring_heel", lower=0.0)
 
         if float_constr["mooring_surge"]["flag"]:
-            wt_opt.model.add_constraint("floatingse.constr_mooring_surge", upper=1.0)
+            wt_opt.model.add_constraint("floatingse.constr_mooring_surge", lower=0.0)
 
         if float_constr["mooring_tension"]["flag"]:
             wt_opt.model.add_constraint("floatingse.constr_axial_load", upper=1.0)

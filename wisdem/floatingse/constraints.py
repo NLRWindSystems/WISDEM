@@ -17,9 +17,10 @@ class FloatingConstraints(om.ExplicitComponent):
 
         self.add_input("Hsig_wave", 0.0, units="m")
         self.add_input("variable_ballast_mass", 0.0, units="kg")
-        self.add_input("fairlead_radius", 0.0, units="m")
         self.add_input("fairlead", 0.0, units="m")
+        self.add_input("operational_heel", 0.0, units="rad")
         self.add_input("survival_heel", 0.0, units="rad")
+        self.add_input("rho_water", 0.0, units="kg/m**3")
         tot_ball = 0
         for k in range(n_member):
             kname = opt["floating"]["members"]["name"][k]
@@ -44,8 +45,8 @@ class FloatingConstraints(om.ExplicitComponent):
         self.add_output("constr_draft_heel_margin", np.zeros(n_member))
         self.add_output("constr_fixed_margin", np.zeros(tot_ball))
         self.add_output("constr_fairlead_wave", 0.0)
-        self.add_output("constr_mooring_surge", 0.0)
-        self.add_output("constr_mooring_heel", 0.0)
+        self.add_output("constr_mooring_surge", 0.0, units="N", desc="Margin of the restoring force at the largest offset")
+        self.add_output("constr_mooring_heel", 0.0, units="N*m", desc="Margin of the restoring moment at the operational heel")
         self.add_output("metacentric_height_roll", 0.0, units="m")
         self.add_output("metacentric_height_pitch", 0.0, units="m")
 
@@ -56,7 +57,6 @@ class FloatingConstraints(om.ExplicitComponent):
         # Unpack inputs
         Hsig = float(inputs["Hsig_wave"][0])
         fairlead = np.abs(float(inputs["fairlead"][0]))
-        R_fairlead = float(inputs["fairlead_radius"][0])
         max_heel = float(inputs["survival_heel"][0])
         cg = inputs["system_center_of_mass"]
         gamma = 1.1
@@ -136,8 +136,11 @@ class FloatingConstraints(om.ExplicitComponent):
         surge_restore = inputs["max_surge_restoring_force"]
         outputs["constr_mooring_surge"] = surge_restore - F_turb[0]
         heel_restore = inputs["operational_heel_restoring_force"]
-        # (fairlead is assumed negative, made positive above, would otherwise be cg-fairlead)
-        M_heel_restore = R_fairlead * heel_restore[2] + (cg[2] + fairlead) * heel_restore[:2].sum() + heel_restore[4]
+        # Restoring moments about the center of mass, of the water and of the mooring lines.  The loads of the lines are given for
+        # the origin and are negative when they push the platform back
+        weight_of_water = inputs["rho_water"] * gravity * V_platform
+        M_heel_restore = weight_of_water * outputs["metacentric_height_pitch"] * np.sin(inputs["operational_heel"])
+        M_heel_restore = M_heel_restore - (heel_restore[4] - cg[2] * heel_restore[0] + cg[0] * heel_restore[2])
         trans2cg = inputs["transition_node"][2] - cg[2]
         outputs["constr_mooring_heel"] = M_heel_restore - F_turb[0] * trans2cg - M_turb[1]
 
@@ -174,7 +177,6 @@ class RigidModes(om.ExplicitComponent):
         rhoWater = float(inputs["rho_water"][0])
         m_system = float(inputs["system_mass"][0])
         I_system = inputs["system_I"]
-        z_cg = float(inputs["system_center_of_mass"][-1])
         A_mat = inputs["platform_added_mass"]
         V_system = float(inputs["platform_displacement"][0])
         h_metacentric_roll = float(inputs["metacentric_height_roll"][0])
@@ -187,11 +189,8 @@ class RigidModes(om.ExplicitComponent):
         # Roll, pitch, yaw use system moment of inertia
         M_mat = np.r_[m_system * np.ones(3), I_system[:3]]
 
-        # Structural stiffness
-        K_struct = np.zeros(nDOF)
-        K_struct[3:5] = np.abs(m_system * gravity * z_cg)
-
         # Hydrostatic stiffness has contributions in heave (K33) and roll/pitch (K44/55)
+        # The metacentric height is measured from the center of mass, so that it includes the effect of the weight
         # See DNV-RP-H103: Modeling and Analyis of Marine Operations
         K_hydro = np.zeros(nDOF)
         K_hydro[2] = rhoWater * gravity * Awater
@@ -202,7 +201,7 @@ class RigidModes(om.ExplicitComponent):
         outputs["hydrostatic_stiffness"] = K_hydro
 
         # Now compute all six natural periods at once
-        K_total = np.maximum(K_struct + K_hydro + K_moor, 0.0)
+        K_total = np.maximum(K_hydro + K_moor, 0.0)
         outputs["rigid_body_periods"] = 2 * np.pi * np.sqrt((M_mat + A_mat) / (K_total + eps))
         outputs["surge_period"] = outputs["rigid_body_periods"][0]
         outputs["sway_period"] = outputs["rigid_body_periods"][1]

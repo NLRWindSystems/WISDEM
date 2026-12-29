@@ -1401,7 +1401,7 @@ properties:
                     mooring_heel:
                         type: object
                         default: {}
-                        description: Ensures that the mooring lines have sufficient restoring force to overcome rotor thrust at the max heel offset
+                        description: Ensures that the platform and its mooring lines have a sufficient restoring moment at the operational heel to overcome the turbine loads
                         properties:
                             flag: *flag
                     mooring_tension:
