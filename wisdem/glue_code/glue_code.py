@@ -576,7 +576,7 @@ class WT_RNTA(om.Group):
                 self.connect("towerse.tower_mass", "fixedse.tower_mass")
                 self.connect("towerse.tower_cost", "fixedse.tower_cost")
                 self.connect("towerse.turbine_mass", "fixedse.turbine_mass")
-                self.connect("towerse.turbine_center_of_mass", "fixedse.turbine_cg")
+                self.connect("towerse.turbine_cg_base", "fixedse.turbine_cg")
                 self.connect("towerse.turbine_I_base", "fixedse.turbine_I")
                 self.connect("towerse.tower.turbine_F", "fixedse.turbine_F")
                 self.connect("towerse.tower.turbine_M", "fixedse.turbine_M")
@@ -599,8 +599,8 @@ class WT_RNTA(om.Group):
             if modeling_options["WISDEM"]["FixedBottomSE"]["soil_springs"]:
                 self.connect("env.G_soil", "fixedse.G_soil")
                 self.connect("env.nu_soil", "fixedse.nu_soil")
-                self.connect("fixedse.soil.z_k", "fixedse.monopile.z_soil")
-                self.connect("fixedse.soil.k", "fixedse.monopile.k_soil")
+                for k in ("lateral", "z", "phi"):
+                    self.connect("fixedse.soil.k_" + k, "fixedse.monopile.k_soil_" + k)
             self.connect("env.Hsig_wave", "fixedse.Hsig_wave")
             self.connect("env.Tsig_wave", "fixedse.Tsig_wave")
             self.connect("monopile.diameter", "fixedse.monopile_outer_diameter_in")

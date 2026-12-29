@@ -33,25 +33,44 @@ class TestPreDiscretization(unittest.TestCase):
 
 class TestMass(unittest.TestCase):
     def testAll(self):
-        inputs = {}
-        outputs = {}
-        inputs["joint2"] = np.array([0.0, 0.0, 125.0])
-        inputs["rna_mass"] = np.array([ 1000.0 ])
-        inputs["rna_I"] = 3e4 * np.ones(6)
-        inputs["rna_cg"] = 20.0 * np.ones(3)
-        inputs["tower_mass"] = np.array([ 3000.0 ])
-        inputs["tower_center_of_mass"] = 0.5 * inputs["joint2"][-1]
-        inputs["tower_I_base"] = 2e4 * np.ones(6)
+        base, top = np.array([1.0, 2.0, 15.0]), np.array([1.0, 2.0, 125.0])
+        cg_rna, m_rna, m_tower, z_tower = np.array([-7.0, 0.3, 4.0]), 1000.0, 3000.0, 50.0
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("mass", tow.TurbineMass(), promotes=["*"])
+        p.setup()
+        p["joint1"], p["joint2"] = base, top
+        p["rna_mass"], p["rna_cg"] = m_rna, cg_rna
+        p["tower_mass"], p["tower_center_of_mass"] = m_tower, z_tower
+        I_tower = np.array([3e7, 3.1e7, 2e4, 0.0, 0.0, 0.0])
+        p["tower_I_base"] = I_tower
 
-        myobj = tow.TurbineMass()
-        myobj.compute(inputs, outputs)
+        def point(x):
+            return m_rna * np.array([x[1] ** 2 + x[2] ** 2, x[0] ** 2 + x[2] ** 2, x[0] ** 2 + x[1] ** 2, -x[0] * x[1], -x[0] * x[2], -x[1] * x[2]])
 
-        self.assertEqual(outputs["turbine_mass"], 4e3)
-        h = np.r_[0.0, 0.0, 125.0]
-        npt.assert_equal(outputs["turbine_center_of_mass"], (1e3 * (inputs["rna_cg"] + h) + 3e3 * 0.5 * h) / 4e3)
-        # npt.assert_array_less(5e4, np.abs(outputs["turbine_I_base"]))
+        own = np.array([3e4, 4e4, 5e4, 1e2, 2e2, 3e2])  # inertia about the center of mass of the RNA
+        p["rna_I"] = own + point(cg_rna)
+        p.run_model()
+        self.assertEqual(p["turbine_mass"], 4e3)
+        cg = (m_rna * (cg_rna + top - base) + m_tower * np.array([0.0, 0.0, z_tower])) / 4e3
+        npt.assert_allclose(p["turbine_cg_base"], cg)
+        npt.assert_allclose(p["turbine_center_of_mass"], base + cg)
+        npt.assert_allclose(p["turbine_I_base"], I_tower + own + point(cg_rna + top - base), rtol=1e-12)
 
-        
+
+class TestLumpedMass(unittest.TestCase):
+    def testNodes(self):
+        """The masses stay at the nodes of the input."""
+        for n_refine in (1, 3):
+            p = om.Problem(reports=False)
+            comp = tow.RefineLumpedMass(modeling_options=dict(n_height=4, n_refine=n_refine))
+            p.model.add_subsystem("mass", comp, promotes=["*"])
+            p.setup()
+            p["lumped_mass_in"] = [1.0, 2.0, 3.0, 4.0]
+            p.run_model()
+            npt.assert_equal(p["lumped_mass"][::n_refine], [1.0, 2.0, 3.0, 4.0])
+            npt.assert_equal(p["lumped_mass"].sum(), 10.0)
+
+
 class TestDrag(unittest.TestCase):
     def testRefine(self):
         for given, expect in (([0.4, 0.6, 1.0], [0.4, 0.5, 0.6, 0.8, 1.0]), (-np.ones(3), -np.ones(5))):
@@ -183,6 +202,31 @@ class TestTowerSE(unittest.TestCase):
         npt.assert_equal(prob.model.perf.tower.frame.loadCases[0].Mxx, np.array([2e4]))
         npt.assert_equal(prob.model.perf.tower.frame.loadCases[0].Myy, np.array([3e4]))
         npt.assert_equal(prob.model.perf.tower.frame.loadCases[0].Mzz, np.array([4e4]))
+
+    def testLumpedMass(self):
+        """Masses along the tower add to its weight, and the tower stays the same with the masses spread over the sections."""
+        opt = dict(n_height=4, n_refine=2)
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("mass", tow.DistributeLumpedMass(modeling_options=opt), promotes=["*"])
+        p.setup()
+        h, m = np.array([10.0, 20.0, 5.0]), np.array([1.0, 2.0, 3.0, 4.0])
+        p["section_height"], p["lumped_mass_in"], p["mass_den"] = h, m, [7.0, 8.0, 9.0]
+        p.run_model()
+        npt.assert_allclose(p["total_mass_den"] @ h, [7.0, 8.0, 9.0] @ h + m.sum())
+
+        options = dict(shear=True, geom=False, modal_method=1, tol=1e-9)
+        comp = tow.TowerFrame(n_full=4, nLC=1, frame3dd_opt=options)
+        p = om.Problem(reports=False)
+        p.model.add_subsystem("tower", comp, promotes=["*"])
+        p.setup()
+        p["nodes_xyz"][:, 2] = [0.0, 10.0, 20.0, 30.0]
+        for k in ("A", "Asx", "Asy", "Ixx", "Iyy", "J0"):
+            p["section_" + k] = 1.0
+        p["section_E"], p["section_G"], p["section_rho"] = 2e11, 8e10, 100.0
+        p["rna_mass"], p["rna_I"], p["lumped_mass"] = 50.0, [10.0, 10.0, 10.0, 0.0, 0.0, 0.0], m  # the weight of the RNA is part of its loads
+        p.run_model()
+        above = np.cumsum(m[::-1])[:-1][::-1]
+        npt.assert_allclose(p["tower_Fz"][:, 0], -g * (100.0 * np.array([20.0, 10.0, 0.0]) + above), rtol=1e-6)
 
     def testAddedMassForces(self):
         self.modeling_options["WISDEM"]["TowerSE"]["n_height"] = 3
@@ -496,26 +540,26 @@ class TestTowerSE(unittest.TestCase):
         npt.assert_almost_equal(prob["env1.Uref"], [11.73732])
         npt.assert_almost_equal(prob["env2.Uref"], [70.0])
         npt.assert_almost_equal(prob["tower.f1"], [0.33444], 5)
-        npt.assert_almost_equal(prob["tower.top_deflection"], [0.7186541, 0.6634745])
+        npt.assert_almost_equal(prob["tower.top_deflection"], [0.718697258, 0.665442371])
         npt.assert_almost_equal(
             prob["post.constr_stress"].T,
             [
-                [0.4469963, 0.4016846, 0.3400776, 0.3055749, 0.1741112, 0.0694753],
-                [0.4343727, 0.3710877, 0.2961703, 0.2480675, 0.1270603, 0.0475901],
+                [0.447025772, 0.401707211, 0.34009328, 0.30558563, 0.174115298, 0.0694753046],
+                [0.435715835, 0.372120548, 0.2968842, 0.248556925, 0.127249143, 0.0475902675],
             ],
         )
         npt.assert_almost_equal(
             prob["post.constr_global_buckling"].T,
             [
-                [0.4907594, 0.451831 , 0.3981311, 0.3695584, 0.252773 , 0.1473065],
-                [0.4797098, 0.4257058, 0.3609528, 0.3209128, 0.2132003, 0.1316666],
+                [0.49078386, 0.451849724, 0.398144025, 0.36956728, 0.252776364, 0.147306494],
+                [0.480823184, 0.426560015, 0.361541283, 0.321315207, 0.213353813, 0.131666561],
             ],
         )
         npt.assert_almost_equal(
             prob["post.constr_shell_buckling"].T,
             [
-                [0.3101001, 0.2460605, 0.1751842, 0.1600565, 0.0587418, 0.0147917],
-                [0.2958948, 0.2151103, 0.1381308, 0.1134728, 0.0364789, 0.0101659],
+                [0.310137055, 0.246085709, 0.175199004, 0.160066693, 0.0587442876, 0.0147917327],
+                [0.297545108, 0.216192321, 0.138733295, 0.113868423, 0.0365679508, 0.0101659926],
             ],
         )
         x = prob["tower.turbine_F"].T

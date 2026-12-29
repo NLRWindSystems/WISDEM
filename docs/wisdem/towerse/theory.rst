@@ -38,7 +38,9 @@ The inertia coefficient is :math:`c_m = 1 + c_a`.  The added mass coefficient :m
 
 The calculation of the resulting drag is separated from the actual velocity distributions, which are handled in the commonse.environment module.
 The environment model provides default implementations for power-law wind profiles, logarithmic-law wind profiles, and linear wave theory.
-A textbook model is used for soil stiffness properties :cite:`Arya1979`.
+Without the option :code:`soil_springs`, all nodes from the tip of the monopile to the sea floor are fixed.
+With it, the soil acts sideways as a bed of springs along the embedded pile (Winkler foundation) with a stiffness per length of pile of :math:`2 E_s`, where :math:`E_s = 2 G (1 + \nu)` with the shear modulus :math:`G` and Poisson's ratio :math:`\nu` of the soil.
+A single vertical and a single torsional spring at the tip of the pile stand for the whole pile, with the stiffness from a textbook model :cite:`Arya1979`.
 
 .. bibliography:: ../../references.bib
    :filter: docname in docnames
