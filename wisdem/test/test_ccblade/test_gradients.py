@@ -37,6 +37,19 @@ def airfoils():
     return [af[names[i]] for i in [0, 0, 1, 2, 3, 3, 4, 5, 5, 6, 6, 7, 7, 7, 7, 7, 7]]
 
 
+class TestMissingMoment(unittest.TestCase):
+    def test_nan_table(self):
+        alpha = np.linspace(-180.0, 180.0, 73)
+        cl, cd = np.sin(np.radians(2 * alpha)), 0.01 + np.sin(np.radians(alpha)) ** 2
+        ref = CCAirfoil(alpha, [1e6], cl, cd)
+        af = CCAirfoil(alpha, [1e6], cl, cd, np.full(alpha.size, np.nan, dtype=object))
+        np.testing.assert_allclose(af.evaluate(0.1, 1e6, return_cm=True), ref.evaluate(0.1, 1e6))
+        cm = np.zeros(alpha.size)
+        cm[3] = np.nan
+        with self.assertRaises(ValueError):
+            CCAirfoil(alpha, [1e6], cl, cd, cm)
+
+
 class TestGradients(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

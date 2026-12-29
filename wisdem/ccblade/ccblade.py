@@ -9,7 +9,7 @@ import os
 
 import numpy as np
 
-from wisdem.ccblade.airfoil import Airfoil
+from wisdem.ccblade.airfoil import Airfoil, _array
 from wisdem.ccblade.Polar import unsteady_coefficients
 from wisdem.ccblade.rotor import Rotor
 
@@ -51,7 +51,8 @@ class CCAirfoil(object):
         self.y = y
         self.AFName = AFName
         self.one_Re = len(Re) < 2
-        self.use_cm = len(cm) > 0
+        # Files without a moment column are read as nan
+        self.use_cm = len(cm) > 0 and not np.all(np.isnan(_array(cm)))
         shape = (len(alpha), 1 if self.one_Re else len(Re))
         table = lambda c: np.asarray(c).reshape(len(alpha), -1)[:, : shape[1]]
         self.airfoil = Airfoil(
