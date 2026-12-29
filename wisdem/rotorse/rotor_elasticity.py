@@ -472,7 +472,7 @@ class RunPreComp(ExplicitComponent):
             ## Profiles
             # rotate
             profile_i = inputs["coord_xy_interp"][i, :, :]
-            profile_i_rot = profile_i
+            profile_i_rot = profile_i.copy()  # the input stays as it is
 
             # normalize
             profile_i_rot[:, 0] -= min(profile_i_rot[:, 0])
@@ -498,7 +498,7 @@ class RunPreComp(ExplicitComponent):
 
             # 'web' at trailing edge needed for flatback airfoils
             if (
-                profile_i_rot_precomp[0, 1] != profile_i_rot_precomp[-1, 1]
+                np.abs(profile_i_rot_precomp[0, 1] - profile_i_rot_precomp[-1, 1]) > 1.0e-12
                 and profile_i_rot_precomp[0, 0] == profile_i_rot_precomp[-1, 0]
             ):
                 flatback = True
@@ -1557,7 +1557,7 @@ class RotorElasticity(Group):
                 ],
             )
 
-            self.add_subsystem("generate_KI", generate_KI(modeling_options=modeling_options), promotes=promote_list+["K", "I"])
+            self.add_subsystem("generate_KI", generate_KI(modeling_options=modeling_options), promotes=promote_list+["theta", "K", "I"])
 
         # Compute total blade properties
         self.add_subsystem("total_blade_properties",

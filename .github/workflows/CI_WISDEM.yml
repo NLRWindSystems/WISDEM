@@ -9,6 +9,11 @@ jobs:
     name: Conda Build-Test (${{ matrix.os }} Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
 
+    # OpenMDAO loads PETSc and with it MPI (MPICH with UCX).  Some runners have a network card (mana) that offers RDMA but
+    # refuses the connection, and MPI_Init then ends Python without a message and with exit code 143.
+    env:
+      UCX_TLS: tcp,self,sm
+
     defaults:
         run:
             shell: bash -el {0}

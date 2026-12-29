@@ -3327,7 +3327,7 @@ class BladeCost(om.ExplicitComponent):
         rho_mat = inputs["rho"]
         waste = inputs["waste"]
         build_layer = discrete_inputs["build_layer"]
-        ply_t = inputs["ply_t"]
+        ply_t = inputs["ply_t"].copy()
         # When ply thickness is not defined or set to 0, set to high number to avoid inf laminate thickness later on
         ply_t[ply_t == 0] = 1.0e6
         roll_mass = inputs["roll_mass"]
