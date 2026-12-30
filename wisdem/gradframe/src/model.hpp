@@ -119,9 +119,9 @@ class Model {
   Linearization linearize(const std::vector<std::string>& outputs, int lc, const IVec& cols);
 
   // Derivatives of  sum(weight * output)  with respect to all parameters, or only those in cols, at the cost of about one
-  // evaluation however many there are.  Outputs: u, reactions, end_forces, section_forces, section_disp, mass, stiffness,
+  // evaluation however many there are.  Several sets of weights give a column each and hardly take longer.  Outputs: u, reactions, end_forces, section_forces, section_disp, mass, stiffness,
   // mass_matrix (all degrees of freedom), element_stiffness, element_mass_matrix, in the shapes of StaticState and Matrices.
-  Vec reverse(int lc, const JacMap& weights, const IVec& cols);
+  Matd reverse(int lc, const std::vector<JacMap>& weights, const IVec& cols);
   Matrices<Matd> matrices(int lc) const;  // at the solved state
   Matrices<MatC> complex_matrices(int lc, const VecC& p) const;
 

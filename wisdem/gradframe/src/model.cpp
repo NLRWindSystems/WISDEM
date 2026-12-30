@@ -1090,32 +1090,41 @@ JacMap Linearization::product(const Matd* seed) const {
 }
 
 // ---- reverse mode ----------------------------------------------------------
-Vec Model::reverse(int lc, const JacMap& weights, const IVec& cols) {
+Matd Model::reverse(int lc, const std::vector<JacMap>& weights, const IVec& cols) {
   const int n = n_dof(), nf = int(free_.size()), nE = int(d_.conn.size()), ns = int(d_.stations.size());
   const bool geo = d_.cases.at(lc).geometric;
   const std::map<std::string, std::pair<int, int>> shapes = {
       {"u", {n, 1}}, {"reactions", {n, 1}}, {"end_forces", {nE, 12}}, {"section_forces", {nE * ns, 6}}, {"section_disp", {nE * ns, 6}},
       {"mass", {4, 1}}, {"stiffness", {n, n}}, {"mass_matrix", {n, n}}, {"element_stiffness", {nE, 144}}, {"element_mass_matrix", {nE, 144}}};
-  for (const auto& w : weights) {
+  struct Set { const Matd *u, *re, *ef, *sf, *sd, *m, *K, *M, *Ke, *Me; };
+  std::vector<Set> sets;
+  for (const JacMap& map : weights) for (const auto& w : map) {
     const auto s = shapes.find(w.first);
     if (s == shapes.end()) throw std::invalid_argument("unknown output " + w.first);
     if (w.second.rows() != s->second.first || w.second.cols() != s->second.second) throw std::invalid_argument("wrong shape of the weights of " + w.first);
   }
-  auto get = [&](const char* s) -> const Matd* { const auto it = weights.find(s); return it == weights.end() ? nullptr : &it->second; };
-  const Matd *w_u = get("u"), *w_re = get("reactions"), *w_ef = get("end_forces"), *w_sf = get("section_forces"), *w_sd = get("section_disp"),
-             *w_m = get("mass"), *w_K = get("stiffness"), *w_M = get("mass_matrix"), *w_Ke = get("element_stiffness"), *w_Me = get("element_mass_matrix");
-  const bool any_matrix = w_K || w_M || w_Ke || w_Me;
-  const bool need_state = w_u || w_re || w_ef || w_sf || w_sd || (any_matrix && geo);
+  bool any_matrix = false, need_state = false, stations = false;
+  for (const JacMap& map : weights) {
+    auto get = [&](const char* s) -> const Matd* { const auto it = map.find(s); return it == map.end() ? nullptr : &it->second; };
+    const Set w = {get("u"), get("reactions"), get("end_forces"), get("section_forces"), get("section_disp"),
+                   get("mass"), get("stiffness"), get("mass_matrix"), get("element_stiffness"), get("element_mass_matrix")};
+    const bool matrix = w.K || w.M || w.Ke || w.Me;
+    any_matrix |= matrix;
+    stations |= w.sf || w.sd;
+    need_state |= w.u || w.re || w.ef || w.sf || w.sd || (matrix && geo);
+    sets.push_back(w);
+  }
+  const int nw = int(sets.size());
 
   const StaticState& st = solve_static(lc);
   if (need_state && !st.converged) throw std::runtime_error("the static solution did not converge");
   std::vector<char> active(p_.size(), 0);
   for (int c : cols) active.at(c) = 1;
 
-  // For each kernel, the derivatives of its share of the sum with respect to its own inputs: first the displacements, and
-  // when their adjoint variables lam are known, the parameters.
-  Vec lam = Vec::Zero(n), by_dof = Vec::Zero(n), out = Vec::Zero(p_.size());
-  auto run = [&](const IVec& idx, bool states, auto&& eval) {
+  // For each kernel, the derivatives of its share of the sums with respect to its own inputs: first the displacements, and
+  // when their adjoint variables lam are known, the parameters.  The kernels are evaluated only once for all sets of weights.
+  Matd lam = Matd::Zero(n, nw), by_dof = Matd::Zero(n, nw), out = Matd::Zero(p_.size(), nw);
+  auto run = [&](const IVec& idx, bool states, auto&& kernel, auto&& share) {
     IVec lanes;
     for (size_t i = 0; i < idx.size(); ++i)
       if (idx[i] != kUnused && (idx[i] < 0 ? states : !states && active[idx[i]])) lanes.push_back(int(i));
@@ -1124,54 +1133,59 @@ Vec Model::reverse(int lc, const JacMap& weights, const IVec& cols) {
       gather(idx, st.u, x);
       const int w = int(std::min<size_t>(kLanes, lanes.size() - at));
       for (int k = 0; k < w; ++k) x[lanes[at + k]].d[k] = 1.0;
-      double g[kLanes] = {0};
-      eval(x.data(), [&](const D12& y, double weight) { if (weight != 0.0) for (int k = 0; k < kLanes; ++k) g[k] += weight * y.d[k]; });
-      for (int k = 0; k < w; ++k) { const int i = idx[lanes[at + k]]; if (i < 0) by_dof(-1 - i) += g[k]; else out(i) += g[k]; }
+      const auto o = kernel(x.data());
+      for (int q = 0; q < nw; ++q) {
+        double g[kLanes] = {0};
+        share(o, q, [&](const D12& y, double weight) { if (weight != 0.0) for (int k = 0; k < kLanes; ++k) g[k] += weight * y.d[k]; });
+        for (int k = 0; k < w; ++k) { const int i = idx[lanes[at + k]]; if (i < 0) by_dof(-1 - i, q) += g[k]; else out(i, q) += g[k]; }
+      }
     }
   };
   // weight of a residual: adjoint variable, and reactions, in which nodal springs do not count
-  auto on_r = [&](int i, bool spring) { return lam(i) + (w_re ? (*w_re)(i) * ((d_.fixed[i] ? 1.0 : 0.0) - (spring ? 1.0 : 0.0)) : 0.0); };
+  auto on_r = [&](int i, int q, bool spring) { return lam(i, q) + (sets[q].re ? (*sets[q].re)(i) * ((d_.fixed[i] ? 1.0 : 0.0) - (spring ? 1.0 : 0.0)) : 0.0); };
   auto kernels = [&](bool states) {
     for (int e = 0; e < nE; ++e) {
       const IVec idx = elem_index(e, lc), dof = tail_dofs(idx, 12);
       ElemFlags f = flags(e, lc);
-      if (w_sf || w_sd) f.stations = &d_.stations;
-      Mat<double, 12, 12> WK = Mat<double, 12, 12>::Zero(), WM = WK;
-      for (int i = 0; i < 12; ++i) for (int j = 0; j < 12; ++j) {
-        if (w_K) WK(i, j) += (*w_K)(dof[i], dof[j]);
-        if (w_Ke) WK(i, j) += (*w_Ke)(e, 12 * i + j);
-        if (w_M) WM(i, j) += (*w_M)(dof[i], dof[j]);
-        if (w_Me) WM(i, j) += (*w_Me)(e, 12 * i + j);
+      if (stations) f.stations = &d_.stations;
+      using M12 = Mat<double, 12, 12>;
+      std::vector<M12, Eigen::aligned_allocator<M12>> WK(any_matrix ? nw : 0, M12::Zero()), WM = WK;
+      if (any_matrix) for (int q = 0; q < nw; ++q) for (int i = 0; i < 12; ++i) for (int j = 0; j < 12; ++j) {
+        const Set& w = sets[q];
+        if (w.K) WK[q](i, j) += (*w.K)(dof[i], dof[j]);
+        if (w.Ke) WK[q](i, j) += (*w.Ke)(e, 12 * i + j);
+        if (w.M) WM[q](i, j) += (*w.M)(dof[i], dof[j]);
+        if (w.Me) WM[q](i, j) += (*w.Me)(e, 12 * i + j);
       }
-      run(idx, states, [&](const D12* x, auto&& add) {
-        ElemOut<D12> o; linked_element(x, f, o);
+      run(idx, states, [&](const D12* x) { ElemOut<D12> o; linked_element(x, f, o); return o; }, [&](const ElemOut<D12>& o, int q, auto&& add) {
+        const Set& w = sets[q];
         for (int i = 0; i < 12; ++i) {
-          add(o.r(i), on_r(dof[i], false));
-          if (w_ef) add(o.Q(i), (*w_ef)(e, i));
+          add(o.r(i), on_r(dof[i], q, false));
+          if (w.ef) add(o.Q(i), (*w.ef)(e, i));
           if (any_matrix) for (int j = 0; j < 12; ++j) {
-            add(o.K0(i, j), WK(i, j)); add(o.M(i, j), WM(i, j));
-            if (geo) add(o.Kg(i, j), WK(i, j));
+            add(o.K0(i, j), WK[q](i, j)); add(o.M(i, j), WM[q](i, j));
+            if (geo) add(o.Kg(i, j), WK[q](i, j));
           }
         }
-        if (f.stations) for (int s = 0; s < ns; ++s) for (int i = 0; i < 6; ++i) {
-          if (w_sf) add(o.sF[s](i), (*w_sf)(e * ns + s, i));
-          if (w_sd) add(o.sD[s](i), (*w_sd)(e * ns + s, i));
+        if (stations) for (int s = 0; s < ns; ++s) for (int i = 0; i < 6; ++i) {
+          if (w.sf) add(o.sF[s](i), (*w.sf)(e * ns + s, i));
+          if (w.sd) add(o.sD[s](i), (*w.sd)(e * ns + s, i));
         }
-        if (w_m && !states) { add(o.mass, (*w_m)(0)); for (int i = 0; i < 3; ++i) add(o.moment(i), (*w_m)(1 + i)); }
+        if (w.m && !states) { add(o.mass, (*w.m)(0)); for (int i = 0; i < 3; ++i) add(o.moment(i), (*w.m)(1 + i)); }
       });
     }
     auto node = [&](const IVec& idx, bool spring, auto&& kernel) {
       const IVec dof = tail_dofs(idx, 6);
-      run(idx, states, [&](const D12* x, auto&& add) {
-        NodeOut<D12> o; kernel(x, o);
+      run(idx, states, [&](const D12* x) { NodeOut<D12> o; kernel(x, o); return o; }, [&](const NodeOut<D12>& o, int q, auto&& add) {
+        const Set& w = sets[q];
         for (int i = 0; i < 6; ++i) {
-          add(o.r(i), on_r(dof[i], spring));
+          add(o.r(i), on_r(dof[i], q, spring));
           for (int j = 0; j < 6; ++j) {
-            if (w_K) { add(o.K(i, j), (*w_K)(dof[i], dof[j])); if (geo) add(o.Kg(i, j), (*w_K)(dof[i], dof[j])); }
-            if (w_M) add(o.M(i, j), (*w_M)(dof[i], dof[j]));
+            if (w.K) { add(o.K(i, j), (*w.K)(dof[i], dof[j])); if (geo) add(o.Kg(i, j), (*w.K)(dof[i], dof[j])); }
+            if (w.M) add(o.M(i, j), (*w.M)(dof[i], dof[j]));
           }
         }
-        if (w_m && !spring && !states) { add(o.mass, (*w_m)(0)); for (int i = 0; i < 3; ++i) add(o.moment(i), (*w_m)(1 + i)); }
+        if (w.m && !spring && !states) { add(o.mass, (*w.m)(0)); for (int i = 0; i < 3; ++i) add(o.moment(i), (*w.m)(1 + i)); }
       });
     };
     const LoadCaseDef& c = d_.cases[lc];
@@ -1185,23 +1199,23 @@ Vec Model::reverse(int lc, const JacMap& weights, const IVec& cols) {
 
   if (need_state) {
     kernels(true);
-    if (w_u) by_dof += w_u->col(0);
+    for (int q = 0; q < nw; ++q) if (sets[q].u) by_dof.col(q) += sets[q].u->col(0);
     Vec r; SpMat KT;
     residual(lc, st.u, r, &KT);
     if (nf) {
       const SpMat Kt = reduce(KT).transpose();
       Lu lu; lu.compute(Kt);
       if (lu.info() != Eigen::Success) throw std::runtime_error("singular tangent stiffness");
-      Vec b(nf); for (int i = 0; i < nf; ++i) b(i) = -by_dof(free_[i]);
-      Vec x = lu.solve(b);
-      x += lu.solve(Vec(b - Kt * x));
-      for (int i = 0; i < nf; ++i) lam(free_[i]) = x(i);
+      Matd b(nf, nw); for (int i = 0; i < nf; ++i) b.row(i) = -by_dof.row(free_[i]);
+      Matd x = lu.solve(b);
+      x += lu.solve(Matd(b - Kt * x));
+      for (int i = 0; i < nf; ++i) lam.row(free_[i]) = x.row(i);
     }
-    const Vec through = KT.transpose() * lam;
-    for (int i = 0; i < n; ++i) {
+    const Matd through = KT.transpose() * lam;
+    for (int q = 0; q < nw; ++q) for (int i = 0; i < n; ++i) {
       const int F = oc_[lc].F + i, d = oc_[lc].disp + i;
-      if (active[F]) out(F) -= on_r(i, false);
-      if (active[d] && d_.fixed[i]) out(d) += by_dof(i) + through(i);
+      if (active[F]) out(F, q) -= on_r(i, q, false);
+      if (active[d] && d_.fixed[i]) out(d, q) += by_dof(i, q) + through(i, q);
     }
   }
   kernels(false);

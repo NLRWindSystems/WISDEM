@@ -593,8 +593,25 @@ class Model:
         The cost hardly depends on the number of inputs and outputs: use it if there are more inputs than quantities to
         differentiate.  With adjoint vectors y and responses x of a dynamic system, the weights of a matrix are the sum of
         y x^T over all frequencies.
+
+        A list of such dictionaries gives arrays with a first axis for its items.  This takes much less time than a call for
+        each of them, because the elements are evaluated only once.
         """
         wrt = list(self.inputs) if wrt is None else [wrt] if isinstance(wrt, str) else list(wrt)
+        several = not isinstance(weights, dict)
+        sets = {}  # load case: [(row, its weights by the names of the core)]
+        for i, item in enumerate(weights if several else [weights]):
+            for case, w in self._core_weights(item).items():
+                sets.setdefault(case, []).append((i, w))
+        cols = self._columns(wrt)
+        g = np.zeros((len(weights) if several else 1, len(self._p)))
+        for case, items in sets.items():
+            g[[i for i, _ in items]] += self._m.reverse(case, [w for _, w in items], cols).T
+        out = {w: g[:, slice(*np.cumsum(self._range[w]))].reshape((len(g),) + tuple(self._shape[w])) for w in wrt}
+        return out if several else {k: x[0] for k, x in out.items()}
+
+    def _core_weights(self, weights):
+        """The weights of reverse() for each load case, with the names and shapes of the core."""
         parts = {}
 
         def add(case, name, w, shape):
@@ -626,9 +643,7 @@ class Model:
                 if not c.startswith("case") or name not in shapes:
                     raise KeyError(f"unknown output {o!r}")
                 add(int(c[4:]), name, w, shapes[name])
-        cols = self._columns(wrt)
-        g = sum(self._m.reverse(case, w, cols) for case, w in parts.items()) + np.zeros(len(self._p))
-        return {w: g[slice(*np.cumsum(self._range[w]))].reshape(self._shape[w]) for w in wrt}
+        return parts
 
     def jacobian(self, of, wrt=None):
         """Total derivatives as {(of, wrt): array of shape (of.size, wrt.size)}.
