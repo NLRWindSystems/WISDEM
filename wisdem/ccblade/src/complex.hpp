@@ -17,6 +17,7 @@ struct Complex {
 
   Complex& operator+=(const Complex& o) { z += o.z; return *this; }
   Complex& operator-=(const Complex& o) { z -= o.z; return *this; }
+  Complex& operator*=(const Complex& o) { z *= o.z; return *this; }
   friend Complex operator+(const Complex& a, const Complex& b) { return a.z + b.z; }
   friend Complex operator-(const Complex& a, const Complex& b) { return a.z - b.z; }
   friend Complex operator*(const Complex& a, const Complex& b) { return a.z * b.z; }

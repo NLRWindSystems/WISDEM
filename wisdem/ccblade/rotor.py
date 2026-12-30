@@ -17,7 +17,8 @@ TABLES = ("cl", "cd", "cm")
 TOTALS = ("T", "Y", "Z", "Q", "My", "Mz", "Mb", "P")
 _UNIT = dict(theta=DEG, precone=DEG, tilt=DEG, yaw=DEG, pitch=DEG, azimuth=DEG, Omega=RPM, alpha_design=DEG)
 _OUT = {name: i for i, name in enumerate(_core.OUTPUTS)}
-_OUT_UNIT = dict(phi=1 / DEG, alpha=1 / DEG, twist=1 / DEG)
+SENSITIVITIES = tuple("d{}_d{}".format(f, x) for f in ("Np", "Tp", "Mp") for x in ("Vx", "Vy", "pitch"))
+_OUT_UNIT = dict(phi=1 / DEG, alpha=1 / DEG, twist=1 / DEG, dNp_dpitch=DEG, dTp_dpitch=DEG, dMp_dpitch=DEG)
 
 
 def _complex_array(x):
@@ -200,8 +201,11 @@ class Rotor:
         return r, curve, sweep, ((A, P, C, S) if moved else None)
 
     # ---- sections ----------------------------------------------------------------
-    def _solve(self, r, Vx, Vy, pitch, still, derivatives, inverse=None):
-        """Core results (cases, sections, outputs) and derivatives; `still` marks cases without rotation."""
+    def _solve(self, r, Vx, Vy, pitch, still, derivatives, inverse=None, sensitivities=False):
+        """Core results (cases, sections, outputs) and derivatives; `still` marks cases without rotation.
+
+        With `sensitivities`, the last result is (values (cases, sections, 9), their derivatives or None, derivatives).
+        """
         core = [a._core for a in self.airfoils]
         o = _core.Options()
         for name, value in vars(self._options).items():
@@ -218,23 +222,27 @@ class Rotor:
             o.induction = self.induction is not False and not off
             args = [o, core, r, self.chord, twist, self.Rhub, self.Rtip, Vx[at], Vy[at], pitch[at], self.rho, self.mu, self.sound]
             if self._complex(r, twist, Vx, Vy, pitch):
-                parts.append((at, (*_core.sections_complex(*args[:2], *map(_complex_array, args[2:])), None)))
+                parts.append((at, (*_core.sections_complex(*args[:2], *map(_complex_array, args[2:]), sensitivities), None)))
             else:
-                parts.append((at, _core.sections(*(_array(a) if np.ndim(a) and a is not core else a for a in args), derivatives)))
+                parts.append((at, _core.sections(*(_array(a) if np.ndim(a) and a is not core else a for a in args), derivatives or sensitivities, sensitivities and derivatives)))
         if len(parts) == 1:
-            out, status, J = parts[0][1]
+            out, status, *J = parts[0][1]
         else:
             out, status = np.empty((m, n, len(_OUT)), dtype=parts[0][1][0].dtype), np.empty((m, n))
-            J = np.empty((m, n, len(_OUT), 16)) if derivatives else None
-            for at, (a, b, c) in parts:
+            J = [None if x is None else np.empty((m, n) + x.shape[2:], dtype=x.dtype) for x in parts[0][1][2:]]
+            for at, (a, b, *c) in parts:
                 out[at], status[at] = a, b
-                if derivatives:
-                    J[at] = c
+                for x, y in zip(J, c):
+                    if x is not None:
+                        x[at] = y
         if np.any(status == 3):
             c, i = np.argwhere(status == 3)[0]
             warnings.warn("no solution of the momentum equations at {} points, first at r = {:.3g} m of case {}; "
                           "their loads are zero".format(int(np.sum(status == 3)), r[i].real, c))
-        return out, status, J
+        if not sensitivities:
+            return out, status, J[0] if derivatives else None
+        s = J[0] if np.iscomplexobj(out) else J[0][:, :, [[_OUT[k]] for k in ("Np", "Tp", "Mp")], [5, 6, 7]].reshape(m, n, 9)
+        return out, status, (s, J[1], J[0])
 
     def _cases(self, *values):
         """U as (cases, stations), the others as (cases,); and if U has a value per station and if input is scalar."""
@@ -249,7 +257,7 @@ class Rotor:
         U = np.broadcast_to(np.atleast_2d(U) if per_station else np.atleast_1d(U)[:, None], (shape[0], len(self.r)))
         return (U, *(np.broadcast_to(v, shape) for v in rest), per_station, scalar)
 
-    def _run(self, U, Omega, pitch, azimuth, derivatives, inverse=None):
+    def _run(self, U, Omega, pitch, azimuth, derivatives, inverse=None, sensitivities=False):
         r, curve, sweep, chain = self._positions()
         args = [r, curve, sweep, self.precone * DEG, self.tilt * DEG, self.yaw * DEG, self.hub_height, self.shear, azimuth * DEG, U, Omega * RPM]
         if self._complex(U, Omega, pitch, azimuth, inverse):
@@ -260,7 +268,7 @@ class Rotor:
             V, JV = _core.velocities(*(_array(a) if np.ndim(a) else a for a in args), derivatives)
         if not np.all(np.isfinite(V)):
             raise ValueError("the wind profile has no value at some sections: they are below the ground")
-        out, status, J = self._solve(r, V[..., 0], V[..., 1], pitch * DEG, Omega.real == 0, derivatives, inverse)
+        out, status, J = self._solve(r, V[..., 0], V[..., 1], pitch * DEG, Omega.real == 0, derivatives, inverse, sensitivities)
         return r, curve, sweep, chain, V, JV, out, status, J
 
     @staticmethod
@@ -352,8 +360,44 @@ class Rotor:
             res.d = self._pack(d, scalar)
         return res
 
-    def _section_derivatives(self, names, chain, JV, J, per_station, design=False):
-        local = self._local(J, JV, [_OUT[k] for k in names])
+    def sensitivities(self, U, Omega, pitch=0.0, azimuth=0.0, derivatives=False):
+        """How the loads at the sections change with the motion of the air, the blade and the pitch angle.
+
+        For the linear analysis of vibrations and control.  Every section changes on its own, as in momentum theory, and
+        its wake follows without delay.  Sections in the plane of rotation keep Vx and Vy apart, so that wind,
+        rotor speed and the velocity of the blade in any direction can be put together from them.
+
+        Parameters
+        ----------
+        U, Omega, pitch, azimuth
+            see `loads`
+        derivatives : bool
+
+        Returns
+        -------
+        results : Results
+            shape (cases, stations), or (stations,) if all inputs are single values:
+
+            - dNp_dVx, dNp_dVy, dTp_dVx, dTp_dVy (N/m per m/s), dNp_dpitch, dTp_dpitch (N/m per deg), and the same for Mp
+            - Np, Tp, Mp, Vx, Vy, r, status: as in `loads`
+
+            `d[of, wrt]` has the derivatives of the first group and of Np, Tp and Mp.  They are continuous over the angle
+            of attack only with airfoils of fit="smooth": other fits have curves whose second derivatives jump.
+        """
+        U, Omega, pitch, azimuth, per_station, scalar = self._cases(U, Omega, pitch, azimuth)
+        r, _, _, chain, V, JV, out, status, (s, H, J) = self._run(U, Omega, pitch, azimuth, derivatives, sensitivities=True)
+        forces = ("Np", "Tp", "Mp")
+        values = {k: s[..., i] * _OUT_UNIT.get(k, 1.0) for i, k in enumerate(SENSITIVITIES)}
+        values.update({k: out[..., _OUT[k]] for k in forces})
+        values.update(Vx=V[..., 0], Vy=V[..., 1], status=status.astype(int), r=np.broadcast_to(r, status.shape))
+        res = Results(self._pack(values, scalar))
+        if derivatives:
+            both = np.concatenate((H, J[:, :, [_OUT[k] for k in forces]]), axis=2)
+            res.d = self._pack(self._section_derivatives(SENSITIVITIES + forces, chain, JV, both, per_station, ks=slice(None)), scalar)
+        return res
+
+    def _section_derivatives(self, names, chain, JV, J, per_station, design=False, ks=None):
+        local = self._local(J, JV, [_OUT[k] for k in names] if ks is None else ks)
         m, n, K = local["chord"].shape
         i = np.arange(n)
         full = {}

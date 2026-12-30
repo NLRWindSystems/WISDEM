@@ -1089,6 +1089,140 @@ JacMap Linearization::product(const Matd* seed) const {
   return out;
 }
 
+// ---- reverse mode ----------------------------------------------------------
+Vec Model::reverse(int lc, const JacMap& weights, const IVec& cols) {
+  const int n = n_dof(), nf = int(free_.size()), nE = int(d_.conn.size()), ns = int(d_.stations.size());
+  const bool geo = d_.cases.at(lc).geometric;
+  const std::map<std::string, std::pair<int, int>> shapes = {
+      {"u", {n, 1}}, {"reactions", {n, 1}}, {"end_forces", {nE, 12}}, {"section_forces", {nE * ns, 6}}, {"section_disp", {nE * ns, 6}},
+      {"mass", {4, 1}}, {"stiffness", {n, n}}, {"mass_matrix", {n, n}}, {"element_stiffness", {nE, 144}}, {"element_mass_matrix", {nE, 144}}};
+  for (const auto& w : weights) {
+    const auto s = shapes.find(w.first);
+    if (s == shapes.end()) throw std::invalid_argument("unknown output " + w.first);
+    if (w.second.rows() != s->second.first || w.second.cols() != s->second.second) throw std::invalid_argument("wrong shape of the weights of " + w.first);
+  }
+  auto get = [&](const char* s) -> const Matd* { const auto it = weights.find(s); return it == weights.end() ? nullptr : &it->second; };
+  const Matd *w_u = get("u"), *w_re = get("reactions"), *w_ef = get("end_forces"), *w_sf = get("section_forces"), *w_sd = get("section_disp"),
+             *w_m = get("mass"), *w_K = get("stiffness"), *w_M = get("mass_matrix"), *w_Ke = get("element_stiffness"), *w_Me = get("element_mass_matrix");
+  const bool any_matrix = w_K || w_M || w_Ke || w_Me;
+  const bool need_state = w_u || w_re || w_ef || w_sf || w_sd || (any_matrix && geo);
+
+  const StaticState& st = solve_static(lc);
+  if (need_state && !st.converged) throw std::runtime_error("the static solution did not converge");
+  std::vector<char> active(p_.size(), 0);
+  for (int c : cols) active.at(c) = 1;
+
+  // For each kernel, the derivatives of its share of the sum with respect to its own inputs: first the displacements, and
+  // when their adjoint variables lam are known, the parameters.
+  Vec lam = Vec::Zero(n), by_dof = Vec::Zero(n), out = Vec::Zero(p_.size());
+  auto run = [&](const IVec& idx, bool states, auto&& eval) {
+    IVec lanes;
+    for (size_t i = 0; i < idx.size(); ++i)
+      if (idx[i] != kUnused && (idx[i] < 0 ? states : !states && active[idx[i]])) lanes.push_back(int(i));
+    std::vector<D12> x;
+    for (size_t at = 0; at < lanes.size(); at += kLanes) {
+      gather(idx, st.u, x);
+      const int w = int(std::min<size_t>(kLanes, lanes.size() - at));
+      for (int k = 0; k < w; ++k) x[lanes[at + k]].d[k] = 1.0;
+      double g[kLanes] = {0};
+      eval(x.data(), [&](const D12& y, double weight) { if (weight != 0.0) for (int k = 0; k < kLanes; ++k) g[k] += weight * y.d[k]; });
+      for (int k = 0; k < w; ++k) { const int i = idx[lanes[at + k]]; if (i < 0) by_dof(-1 - i) += g[k]; else out(i) += g[k]; }
+    }
+  };
+  // weight of a residual: adjoint variable, and reactions, in which nodal springs do not count
+  auto on_r = [&](int i, bool spring) { return lam(i) + (w_re ? (*w_re)(i) * ((d_.fixed[i] ? 1.0 : 0.0) - (spring ? 1.0 : 0.0)) : 0.0); };
+  auto kernels = [&](bool states) {
+    for (int e = 0; e < nE; ++e) {
+      const IVec idx = elem_index(e, lc), dof = tail_dofs(idx, 12);
+      ElemFlags f = flags(e, lc);
+      if (w_sf || w_sd) f.stations = &d_.stations;
+      Mat<double, 12, 12> WK = Mat<double, 12, 12>::Zero(), WM = WK;
+      for (int i = 0; i < 12; ++i) for (int j = 0; j < 12; ++j) {
+        if (w_K) WK(i, j) += (*w_K)(dof[i], dof[j]);
+        if (w_Ke) WK(i, j) += (*w_Ke)(e, 12 * i + j);
+        if (w_M) WM(i, j) += (*w_M)(dof[i], dof[j]);
+        if (w_Me) WM(i, j) += (*w_Me)(e, 12 * i + j);
+      }
+      run(idx, states, [&](const D12* x, auto&& add) {
+        ElemOut<D12> o; linked_element(x, f, o);
+        for (int i = 0; i < 12; ++i) {
+          add(o.r(i), on_r(dof[i], false));
+          if (w_ef) add(o.Q(i), (*w_ef)(e, i));
+          if (any_matrix) for (int j = 0; j < 12; ++j) {
+            add(o.K0(i, j), WK(i, j)); add(o.M(i, j), WM(i, j));
+            if (geo) add(o.Kg(i, j), WK(i, j));
+          }
+        }
+        if (f.stations) for (int s = 0; s < ns; ++s) for (int i = 0; i < 6; ++i) {
+          if (w_sf) add(o.sF[s](i), (*w_sf)(e * ns + s, i));
+          if (w_sd) add(o.sD[s](i), (*w_sd)(e * ns + s, i));
+        }
+        if (w_m && !states) { add(o.mass, (*w_m)(0)); for (int i = 0; i < 3; ++i) add(o.moment(i), (*w_m)(1 + i)); }
+      });
+    }
+    auto node = [&](const IVec& idx, bool spring, auto&& kernel) {
+      const IVec dof = tail_dofs(idx, 6);
+      run(idx, states, [&](const D12* x, auto&& add) {
+        NodeOut<D12> o; kernel(x, o);
+        for (int i = 0; i < 6; ++i) {
+          add(o.r(i), on_r(dof[i], spring));
+          for (int j = 0; j < 6; ++j) {
+            if (w_K) { add(o.K(i, j), (*w_K)(dof[i], dof[j])); if (geo) add(o.Kg(i, j), (*w_K)(dof[i], dof[j])); }
+            if (w_M) add(o.M(i, j), (*w_M)(dof[i], dof[j]));
+          }
+        }
+        if (w_m && !spring && !states) { add(o.mass, (*w_m)(0)); for (int i = 0; i < 3; ++i) add(o.moment(i), (*w_m)(1 + i)); }
+      });
+    };
+    const LoadCaseDef& c = d_.cases[lc];
+    for (size_t i = 0; i < d_.mass_node.size(); ++i)
+      node(mass_index(int(i), lc), false, [&](const D12* x, NodeOut<D12>& o) { point_mass(x, d_.load_stiffness, geo, c.rotating, o); });
+    for (size_t i = 0; i < d_.matrix_node.size(); ++i)
+      node(matrix_index(int(i)), true, [&](const D12* x, NodeOut<D12>& o) { node_matrix(x, geo, o); });
+    for (size_t i = 0; i < c.arm_node.size(); ++i)
+      node(arm_index(int(i), lc), false, [&](const D12* x, NodeOut<D12>& o) { arm_force(x, d_.load_stiffness, geo, o); });
+  };
+
+  if (need_state) {
+    kernels(true);
+    if (w_u) by_dof += w_u->col(0);
+    Vec r; SpMat KT;
+    residual(lc, st.u, r, &KT);
+    if (nf) {
+      const SpMat Kt = reduce(KT).transpose();
+      Lu lu; lu.compute(Kt);
+      if (lu.info() != Eigen::Success) throw std::runtime_error("singular tangent stiffness");
+      Vec b(nf); for (int i = 0; i < nf; ++i) b(i) = -by_dof(free_[i]);
+      Vec x = lu.solve(b);
+      x += lu.solve(Vec(b - Kt * x));
+      for (int i = 0; i < nf; ++i) lam(free_[i]) = x(i);
+    }
+    const Vec through = KT.transpose() * lam;
+    for (int i = 0; i < n; ++i) {
+      const int F = oc_[lc].F + i, d = oc_[lc].disp + i;
+      if (active[F]) out(F) -= on_r(i, false);
+      if (active[d] && d_.fixed[i]) out(d) += by_dof(i) + through(i);
+    }
+  }
+  kernels(false);
+  return out;
+}
+
+Matrices<Matd> Model::matrices(int lc) const {
+  Matrices<Matd> m;
+  m.K = Matd(stiffness(lc)); m.M_ = Matd(mass_matrix(lc));
+  m.element_K.resize(d_.conn.size(), 144); m.element_M.resize(d_.conn.size(), 144);
+  for (int e = 0; e < int(d_.conn.size()); ++e) {
+    std::vector<double> x; gather(elem_index(e, lc), static_[lc].u, x);
+    ElemOut<double> o; linked_element(x.data(), flags(e, lc), o);
+    for (int i = 0; i < 12; ++i) for (int j = 0; j < 12; ++j) {
+      m.element_K(e, 12 * i + j) = o.K0(i, j) + (d_.cases[lc].geometric ? o.Kg(i, j) : 0.0);
+      m.element_M(e, 12 * i + j) = o.M(i, j);
+    }
+  }
+  return m;
+}
+
 // ---- complex step ----------------------------------------------------------
 // The real solution is kept, and the imaginary parts follow from the equations in complex arithmetic.  They are linear
 // in the imaginary parts of the input, because the step is tiny, so that a repeated correction is only refinement.
@@ -1229,6 +1363,22 @@ ComplexModes Model::complex_modes(const VecC& p, bool buckling) const {
     for (int i = 0; i < nf; ++i) out.phi(free_[i], k) = x(i);
   }
   return out;
+}
+
+Matrices<MatC> Model::complex_matrices(int lc, const VecC& p) const {
+  const int n = n_dof(), nE = int(d_.conn.size());
+  const bool geo = d_.cases[lc].geometric;
+  Matrices<MatC> m;
+  m.K = m.M_ = MatC::Zero(n, n); m.element_K = m.element_M = MatC::Zero(nE, 144);
+  const VecC u = geo ? complex_static(lc, p).u : VecC(VecC::Zero(n));
+  complex_kernels(lc, p, u, nullptr, [&](int e, const IVec& dof, const auto& o) {
+    for (int i = 0; i < int(dof.size()); ++i) for (int j = 0; j < int(dof.size()); ++j) {
+      const std::complex<double> k = elastic_part(o)(i, j).z + (geo ? o.Kg(i, j).z : 0.0);
+      m.K(dof[i], dof[j]) += k; m.M_(dof[i], dof[j]) += o.M(i, j).z;
+      if (e >= 0) { m.element_K(e, 12 * i + j) = k; m.element_M(e, 12 * i + j) = o.M(i, j).z; }
+    }
+  });
+  return m;
 }
 
 VecC Model::complex_mass(const VecC& p) const {

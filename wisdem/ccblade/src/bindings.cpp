@@ -28,15 +28,28 @@ static std::vector<Complex> copy(const InC& a) { return std::vector<Complex>(a.d
 static std::vector<double> copy(const In& a) { return std::vector<double>(a.data(), a.data() + a.size()); }
 static void need(bool ok, const char* what) { if (!ok) throw std::invalid_argument(what); }
 
+// Derivatives of the forces and the pitching moment with respect to the normal and tangential velocity and pitch, at a
+// solution phi.  With T = Dual<kInputs + 1>, whose last lane is phi, they come with their own derivatives.
+constexpr int kForces[3] = {oNp, oTp, oMp}, kMotions[3] = {kVx, kVy, kPitch};
+template <class T>
+static void sensitivities(const T& phi, const T* x, const AirfoilData& af, const Options& o, T out[9]) {
+  using D = Dual<4, T>;
+  D dx[kInputs], q[kOutputs], p(phi); p.d[3] = T(1.0);
+  for (int k = 0; k < kInputs; ++k) dx[k] = D(x[k]);
+  for (int a = 0; a < 3; ++a) dx[kMotions[a]].d[a] = T(1.0);
+  const D R = section<D>(p, dx, af, o, q);
+  for (int f = 0; f < 3; ++f) for (int a = 0; a < 3; ++a) out[3 * f + a] = q[kForces[f]].d[a] - q[kForces[f]].d[3] * (R.d[a] / R.d[3]);
+}
+
 // Loads at n sections for m cases.  Returns results (m, n, outputs), status (m, n) and, if
-// wanted, derivatives (m, n, outputs, inputs).
+// wanted, derivatives (m, n, outputs, inputs) and those of the sensitivities (m, n, 9, inputs).
 static nb::tuple sections(const Options& o, const std::vector<const AirfoilData*>& af, In r, In chord, In twist, double Rhub,
-                          double Rtip, In Vx, In Vy, In pitch, double rho, double mu, double sound, bool derivatives) {
+                          double Rtip, In Vx, In Vy, In pitch, double rho, double mu, double sound, bool derivatives, bool second) {
   const size_t n = r.size(), m = pitch.size();
   need(af.size() == n && chord.size() == n && twist.size() == n, "one airfoil, chord and twist per section are needed");
   need(Vx.size() == m * n && Vy.size() == m * n, "Vx and Vy must have shape (cases, sections)");
   Options free = o; free.induction = false;
-  std::vector<double> out(m * n * kOutputs), st(m * n), J(derivatives ? m * n * kOutputs * kInputs : 0);
+  std::vector<double> out(m * n * kOutputs), st(m * n), J(derivatives ? m * n * kOutputs * kInputs : 0), H(second ? m * n * 9 * kInputs : 0);
   const double *pr = r.data(), *pc = chord.data(), *pt = twist.data(), *px = Vx.data(), *py = Vy.data(), *pp = pitch.data();
   {
     nb::gil_scoped_release release;
@@ -60,20 +73,25 @@ static nb::tuple sections(const Options& o, const std::vector<const AirfoilData*
         const double g = dq[k].d[kInputs] / R.d[kInputs];
         for (int l = 0; l < kInputs; ++l) jj[k * kInputs + l] = dq[k].d[l] - g * R.d[l];
       }
+      if (!second) continue;
+      D e[9]; sensitivities<D>(dp, dx, *af[i], use, e);
+      for (int k = 0; k < 9; ++k) for (int l = 0; l < kInputs; ++l)
+        H[(at * 9 + k) * kInputs + l] = e[k].d[l] - e[k].d[kInputs] * R.d[l] / R.d[kInputs];
     }
   }
   nb::object dj = derivatives ? nb::cast(give(std::move(J), {m, n, size_t(kOutputs), size_t(kInputs)})) : nb::none();
-  return nb::make_tuple(give(std::move(out), {m, n, size_t(kOutputs)}), give(std::move(st), {m, n}), dj);
+  nb::object dh = second ? nb::cast(give(std::move(H), {m, n, size_t(9), size_t(kInputs)})) : nb::none();
+  return nb::make_tuple(give(std::move(out), {m, n, size_t(kOutputs)}), give(std::move(st), {m, n}), dj, dh);
 }
 
-// ---- the same functions for complex numbers, without derivatives ----
+// ---- the same functions for complex numbers, without derivatives except the sensitivities (m, n, 9) ----
 static nb::tuple sections_complex(const Options& o, const std::vector<const AirfoilData*>& af, InC r, InC chord, InC twist, Cx Rhub, Cx Rtip,
-                                  InC Vx, InC Vy, InC pitch, Cx rho, Cx mu, Cx sound) {
+                                  InC Vx, InC Vy, InC pitch, Cx rho, Cx mu, Cx sound, bool sensitive) {
   const size_t n = r.size(), m = pitch.size();
   need(af.size() == n && chord.size() == n && twist.size() == n, "one airfoil, chord and twist per section are needed");
   need(Vx.size() == m * n && Vy.size() == m * n, "Vx and Vy must have shape (cases, sections)");
   Options free = o; free.induction = false;
-  std::vector<Complex> out(m * n * kOutputs); std::vector<double> st(m * n);
+  std::vector<Complex> out(m * n * kOutputs), S(sensitive ? m * n * 9 : 0); std::vector<double> st(m * n);
   for (size_t c = 0; c < m; ++c) for (size_t i = 0; i < n; ++i) {
     const size_t at = c * n + i;
     const Complex x[kInputs] = {r.data()[i], chord.data()[i], twist.data()[i], Rhub, Rtip, Vx.data()[at], Vy.data()[at], pitch.data()[c], rho, mu, sound,
@@ -86,9 +104,11 @@ static nb::tuple sections_complex(const Options& o, const std::vector<const Airf
     q[oTwist] = o.inverse ? Complex(NAN) : x[kTwist];
     if (s != kSolved && s != kUndisturbed) continue;
     const Options& use = s == kSolved ? o : free;
-    section<Complex>(solve_phi(phi, x, *af[i], use), x, *af[i], use, q);
+    const Complex p = solve_phi(phi, x, *af[i], use);
+    section<Complex>(p, x, *af[i], use, q);
+    if (sensitive) sensitivities<Complex>(p, x, *af[i], use, &S[at * 9]);
   }
-  return nb::make_tuple(give(out, {m, n, size_t(kOutputs)}), give(std::move(st), {m, n}));
+  return nb::make_tuple(give(out, {m, n, size_t(kOutputs)}), give(std::move(st), {m, n}), sensitive ? give(S, {m, n, size_t(9)}) : nb::none());
 }
 
 static nb::object velocities_complex(InC r, InC precurve, InC presweep, Cx precone, Cx tilt, Cx yaw, Cx hub, Cx shear, InC azimuth, InC U, InC Omega) {

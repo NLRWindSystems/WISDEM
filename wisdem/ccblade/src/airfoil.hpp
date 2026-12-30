@@ -51,6 +51,8 @@ struct AirfoilData {
   std::vector<double> yi[3], mi[3];
   double lift_slope_i = 0, alpha0_i = 0;
 
+  template <int N, class S> static void node(Dual<N, S>& out, const std::vector<double>& re, const std::vector<double>&, size_t at) { out = re[at]; }
+
   template <class T> T re_axis(const T& Re) const {
     using std::log;
     return !log_re ? Re : value(Re) > 1e-300 ? T(log(Re)) : T(std::log(1e-300));
@@ -94,8 +96,9 @@ struct AirfoilData {
 template <class T> void lookup(const AirfoilData& af, const T& a, const T& Re, const T& M, T c[3]) {
   T d[3][3]; af.eval(a, Re, M, c, d);
 }
-template <int N> void lookup(const AirfoilData& af, const Dual<N>& a, const Dual<N>& Re, const Dual<N>& M, Dual<N> c[3]) {
-  double v[3], d[3][3]; af.eval(a.v, Re.v, M.v, v, d);
+template <int N, class S>
+void lookup(const AirfoilData& af, const Dual<N, S>& a, const Dual<N, S>& Re, const Dual<N, S>& M, Dual<N, S> c[3]) {
+  S v[3], d[3][3]; af.eval(a.v, Re.v, M.v, v, d);
   for (int k = 0; k < 3; ++k) {
     c[k].v = v[k];
     for (int i = 0; i < N; ++i) c[k].d[i] = d[k][0] * a.d[i] + d[k][1] * Re.d[i] + d[k][2] * M.d[i];

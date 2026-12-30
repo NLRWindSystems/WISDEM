@@ -1,16 +1,24 @@
-// Forward-mode dual number with a fixed number of derivative lanes.
+// Forward-mode dual number with a fixed number of derivative lanes.  For second derivatives the scalar S is itself a dual
+// number: the values of the lanes are then the first derivatives, and their lanes the second.
 #pragma once
 #include <cmath>
+#include <type_traits>
 
 namespace ccb {
 
-template <int N>
-struct Dual {
-  double v;
-  double d[N];
+inline double value(double x) { return x; }
+template <int N, class S = double> struct Dual;
+template <int N, class S> double value(const Dual<N, S>& x) { return value(x.v); }
 
-  Dual() : v(0) { for (int i = 0; i < N; ++i) d[i] = 0; }
-  Dual(double x) : v(x) { for (int i = 0; i < N; ++i) d[i] = 0; }
+template <int N, class S>
+struct Dual {
+  S v;
+  S d[N];
+
+  Dual() : v(0.0) { for (int i = 0; i < N; ++i) d[i] = S(0.0); }
+  Dual(const S& x) : v(x) { for (int i = 0; i < N; ++i) d[i] = S(0.0); }
+  template <class U, std::enable_if_t<std::is_arithmetic<U>::value, int> = 0>
+  Dual(U x) : v(double(x)) { for (int i = 0; i < N; ++i) d[i] = S(0.0); }
 
   Dual& operator+=(const Dual& o) { v += o.v; for (int i = 0; i < N; ++i) d[i] += o.d[i]; return *this; }
   Dual& operator-=(const Dual& o) { v -= o.v; for (int i = 0; i < N; ++i) d[i] -= o.d[i]; return *this; }
@@ -26,7 +34,7 @@ struct Dual {
     return r;
   }
   friend Dual operator/(const Dual& a, const Dual& b) {
-    Dual r; const double q = 1.0 / b.v; r.v = a.v * q;
+    Dual r; const S q = 1.0 / b.v; r.v = a.v * q;
     for (int i = 0; i < N; ++i) r.d[i] = (a.d[i] - r.v * b.d[i]) * q;
     return r;
   }
@@ -39,48 +47,46 @@ struct Dual {
   friend Dual operator/(Dual a, double b) { return a * (1.0 / b); }
   friend Dual operator/(double b, const Dual& a) { return Dual(b) / a; }
 
-  friend bool operator<(const Dual& a, const Dual& b) { return a.v < b.v; }
-  friend bool operator>(const Dual& a, const Dual& b) { return a.v > b.v; }
-  friend bool operator<=(const Dual& a, const Dual& b) { return a.v <= b.v; }
-  friend bool operator>=(const Dual& a, const Dual& b) { return a.v >= b.v; }
-  friend bool operator==(const Dual& a, const Dual& b) { return a.v == b.v; }
-  friend bool operator!=(const Dual& a, const Dual& b) { return a.v != b.v; }
+  friend bool operator<(const Dual& a, const Dual& b) { return value(a.v) < value(b.v); }
+  friend bool operator>(const Dual& a, const Dual& b) { return value(a.v) > value(b.v); }
+  friend bool operator<=(const Dual& a, const Dual& b) { return value(a.v) <= value(b.v); }
+  friend bool operator>=(const Dual& a, const Dual& b) { return value(a.v) >= value(b.v); }
+  friend bool operator==(const Dual& a, const Dual& b) { return value(a.v) == value(b.v); }
+  friend bool operator!=(const Dual& a, const Dual& b) { return value(a.v) != value(b.v); }
 
   friend Dual sqrt(const Dual& a) {
-    Dual r; r.v = std::sqrt(a.v); const double q = 0.5 / r.v;
+    Dual r; using std::sqrt; r.v = sqrt(a.v); const S q = 0.5 / r.v;
     for (int i = 0; i < N; ++i) r.d[i] = a.d[i] * q;
     return r;
   }
   friend Dual sin(const Dual& a) {
-    Dual r; r.v = std::sin(a.v); const double q = std::cos(a.v);
+    Dual r; using std::sin; r.v = sin(a.v); using std::cos; const S q = cos(a.v);
     for (int i = 0; i < N; ++i) r.d[i] = a.d[i] * q;
     return r;
   }
   friend Dual cos(const Dual& a) {
-    Dual r; r.v = std::cos(a.v); const double q = -std::sin(a.v);
+    Dual r; using std::cos; r.v = cos(a.v); using std::sin; const S q = -sin(a.v);
     for (int i = 0; i < N; ++i) r.d[i] = a.d[i] * q;
     return r;
   }
-  friend Dual abs(const Dual& a) { return a.v < 0 ? -a : a; }
+  friend Dual abs(const Dual& a) { return value(a.v) < 0 ? -a : a; }
   // f(a) given its value and derivative
-  friend Dual chain(const Dual& a, double f, double df) {
+  friend Dual chain(const Dual& a, const S& f, const S& df) {
     Dual r; r.v = f;
     for (int i = 0; i < N; ++i) r.d[i] = a.d[i] * df;
     return r;
   }
-  friend Dual exp(const Dual& a) { const double e = std::exp(a.v); return chain(a, e, e); }
-  friend Dual log(const Dual& a) { return chain(a, std::log(a.v), 1.0 / a.v); }
-  friend Dual acos(const Dual& a) { return chain(a, std::acos(a.v), -1.0 / std::sqrt(1.0 - a.v * a.v)); }
-  friend Dual pow(const Dual& a, double p) { return chain(a, std::pow(a.v, p), p * std::pow(a.v, p - 1)); }
+  friend Dual exp(const Dual& a) { using std::exp; const S e = exp(a.v); return chain(a, e, e); }
+  friend Dual log(const Dual& a) { using std::log; return chain(a, log(a.v), 1.0 / a.v); }
+  friend Dual acos(const Dual& a) { using std::acos; using std::sqrt; return chain(a, acos(a.v), -1.0 / sqrt(1.0 - a.v * a.v)); }
+  friend Dual pow(const Dual& a, double p) { using std::pow; return chain(a, pow(a.v, p), p * pow(a.v, p - 1)); }
   friend Dual pow(const Dual& a, const Dual& p) { return exp(p * log(a)); }
   friend Dual atan2(const Dual& y, const Dual& x) {
-    Dual r; r.v = std::atan2(y.v, x.v); const double q = 1.0 / (x.v * x.v + y.v * y.v);
+    Dual r; using std::atan2; r.v = atan2(y.v, x.v); const S q = 1.0 / (x.v * x.v + y.v * y.v);
     for (int i = 0; i < N; ++i) r.d[i] = (x.v * y.d[i] - y.v * x.d[i]) * q;
     return r;
   }
 };
 
-inline double value(double x) { return x; }
-template <int N> double value(const Dual<N>& x) { return x.v; }
 
 }  // namespace ccb

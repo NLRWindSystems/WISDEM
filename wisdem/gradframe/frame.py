@@ -572,7 +572,64 @@ class Model:
         v = self._mass_properties()
         return v[1:] / v[0]
 
+    def matrices(self, case=0):
+        """Stiffness and mass matrices at the solution of a load case, for example for dynamic analyses.
+
+        They have all degrees of freedom, six for each node, also fixed ones.  The stiffness of the loads is included if the
+        case is geometric.  Those of the elements, of shape (elements, 12, 12), are in global axes and leave out masses and
+        springs at nodes.
+        """
+        self.static(case)
+        p = self._complex_input()
+        m = self._m.matrices(case) if p is None else self._m.complex_matrices(case, p)
+        return Matrices(np.array(m.K), np.array(m.M), *(np.array(x).reshape(-1, 12, 12) for x in (m.element_K, m.element_M)))
+
     # -- derivatives ---------------------------------------------------------
+    def reverse(self, weights, wrt=None):
+        """Derivatives of the sum of weights times outputs, {input: array of its shape}.
+
+        weights: {output: array of its shape}.  Outputs are those of jacobian() except 'shapes' and 'buckling', and the fields
+        of matrices(): 'caseN.stiffness', 'caseN.mass_matrix', 'caseN.element_stiffness', 'caseN.element_mass_matrix'.
+        The cost hardly depends on the number of inputs and outputs: use it if there are more inputs than quantities to
+        differentiate.  With adjoint vectors y and responses x of a dynamic system, the weights of a matrix are the sum of
+        y x^T over all frequencies.
+        """
+        wrt = list(self.inputs) if wrt is None else [wrt] if isinstance(wrt, str) else list(wrt)
+        parts = {}
+
+        def add(case, name, w, shape):
+            w = np.asarray(w, float).reshape(shape)
+            p = parts.setdefault(case, {})
+            p[name] = p[name] + w if name in p else w
+
+        n = 6 * self.n_nodes
+        shapes = {"u": (n, 1), "reactions": (n, 1), "end_forces": (-1, 12), "section_forces": (-1, 6), "section_disp": (-1, 6),
+                  "stiffness": (n, n), "mass_matrix": (n, n), "element_stiffness": (-1, 144), "element_mass_matrix": (-1, 144)}
+        for o, w in weights.items():
+            if o == "mass":
+                add(0, "mass", [np.sum(w), 0, 0, 0], (4, 1))
+            elif o == "cg":
+                v, w = self._m.mass_properties(), np.ravel(w)
+                add(0, "mass", np.append(-w @ v[1:] / v[0], w) / v[0], (4, 1))
+            elif o == "freq":
+                if self._modal is None:
+                    raise RuntimeError("call modes() before asking for modal derivatives")
+                case, st = self._modal
+                lam, k = st.lam, len(np.ravel(w))
+                rigid = np.abs(lam[:k]) < 1e-8 * np.abs(lam).max()  # as in jacobian()
+                f = np.where(rigid, 0.0, np.ravel(w) / (4 * np.pi * np.sqrt(np.where(rigid, 1.0, np.abs(lam[:k])))))
+                add(case, "stiffness", (st.psi[:, :k] * f) @ st.phi[:, :k].T, (n, n))
+                add(case, "mass_matrix", -(st.psi[:, :k] * f * lam[:k]) @ st.phi[:, :k].T, (n, n))
+            else:
+                c, _, name = o.partition(".")
+                name = CORE_NAMES.get(name, name)
+                if not c.startswith("case") or name not in shapes:
+                    raise KeyError(f"unknown output {o!r}")
+                add(int(c[4:]), name, w, shapes[name])
+        cols = self._columns(wrt)
+        g = sum(self._m.reverse(case, w, cols) for case, w in parts.items()) + np.zeros(len(self._p))
+        return {w: g[slice(*np.cumsum(self._range[w]))].reshape(self._shape[w]) for w in wrt}
+
     def jacobian(self, of, wrt=None):
         """Total derivatives as {(of, wrt): array of shape (of.size, wrt.size)}.
 
@@ -685,6 +742,14 @@ class Linearization:
             seed[self._at[w]] = v
         raw = {(*key, name): J for key, part in self._parts.items() for name, J in part.product(seed).items()}
         return {o: self.model._output_jacobian(o, raw) for o in self.of}
+
+
+class Matrices:
+    """Stiffness and mass matrices of all degrees of freedom, and of the elements in global axes."""
+
+    def __init__(self, stiffness, mass_matrix, element_stiffness, element_mass_matrix):
+        self.stiffness, self.mass_matrix = stiffness, mass_matrix
+        self.element_stiffness, self.element_mass_matrix = element_stiffness, element_mass_matrix
 
 
 class StaticResult:

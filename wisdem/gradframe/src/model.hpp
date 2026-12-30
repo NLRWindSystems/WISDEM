@@ -74,6 +74,10 @@ using MatC = Eigen::MatrixXcd;
 struct ComplexStatic { VecC u, reactions; MatC end_forces, section_forces, section_disp; };
 struct ComplexModes { VecC lam; MatC phi; };
 
+// Stiffness (with that of the loads for geometric cases) and mass matrices.  Those of the elements are in global axes, with
+// one row of 144 values, by rows, for each element; they leave out nodal masses and springs.
+template <class M> struct Matrices { M K, M_, element_K, element_M; };
+
 // Derivatives at the solution of one load case.  A product costs one solution of the factored linear equations for each
 // direction, and far less than the Jacobian for models with many parameters.  It stays valid if the model changes.
 class Linearization {
@@ -113,6 +117,13 @@ class Model {
   // section_disp, mass, lam, phi, lam_buckling, mode_coupling.
   JacMap jacobian(const std::vector<std::string>& outputs, int lc, const IVec& cols);
   Linearization linearize(const std::vector<std::string>& outputs, int lc, const IVec& cols);
+
+  // Derivatives of  sum(weight * output)  with respect to all parameters, or only those in cols, at the cost of about one
+  // evaluation however many there are.  Outputs: u, reactions, end_forces, section_forces, section_disp, mass, stiffness,
+  // mass_matrix (all degrees of freedom), element_stiffness, element_mass_matrix, in the shapes of StaticState and Matrices.
+  Vec reverse(int lc, const JacMap& weights, const IVec& cols);
+  Matrices<Matd> matrices(int lc) const;  // at the solved state
+  Matrices<MatC> complex_matrices(int lc, const VecC& p) const;
 
   // The solved load case and modes for parameters p whose real part is that of the model.
   ComplexStatic complex_static(int lc, const VecC& p) const;
