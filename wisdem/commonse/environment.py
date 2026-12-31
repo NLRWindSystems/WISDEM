@@ -464,118 +464,51 @@ class LinearWaves(WaveBase):
         # J['A0', 'Uc'] = 1.0
 
 
-class TowerSoil(om.ExplicitComponent):
+class MonopileSoil(om.ExplicitComponent):
     """
-    Soil stiffness method from Arya, Suresh C., Michael W. O'Neill, and George Pincus.
-    Design of structures and foundations for vibrating machines. Gulf Pub Co, 1979.
+    Linear stiffness of the soil around an embedded pile.
+
+    Sideways the soil acts as a bed of springs along the pile (Winkler foundation), with a stiffness per length of pile of
+    2 * E_s, where E_s = 2 G (1 + nu).  Vertical and torsional stiffness are single springs for the whole pile, from Arya,
+    Suresh C., Michael W. O'Neill, and George Pincus.  Design of structures and foundations for vibrating machines.  Gulf
+    Pub Co, 1979.
 
     Parameters
     ----------
     d0 : float, [m]
-        diameter of base of tower
+        diameter of the pile
     depth : float, [m]
-        depth of foundation in the soil
+        embedded length of the pile
     G : float, [Pa]
         shear modulus of soil
     nu : float
         Poisson's ratio of soil
-    k_usr : numpy array[6], [N/m]
-        User overrides of stiffness values. Use positive values and for rigid
-        use np.inf. Order is x, theta_x, y, theta_y, z, theta_z
 
     Returns
     -------
-    k : numpy array[6], [N/m]
-        Spring stiffness (x, theta_x, y, theta_y, z, theta_z)
+    k_lateral : float, [N/m**2]
+        Lateral stiffness per length of pile
+    k_z : float, [N/m]
+        Vertical spring stiffness
+    k_phi : float, [N*m/rad]
+        Torsional spring stiffness
     """
 
-    def initialize(self):
-        self.options.declare("npts", default=1)
-
     def setup(self):
-        npts = self.options["npts"]
-
-        # variable
         self.add_input("d0", 1.0, units="m")
         self.add_input("depth", 0.0, units="m")
-
-        # inputeter
         self.add_input("G", 140e6, units="Pa")
         self.add_input("nu", 0.4)
-        self.add_input("k_usr", -1 * np.ones(6), units="N/m")
 
-        self.add_output("z_k", np.zeros(npts), units="N/m")
-        self.add_output("k", np.zeros((npts, 6)), units="N/m")
+        self.add_output("k_lateral", 0.0, units="N/m**2")
+        self.add_output("k_z", 0.0, units="N/m")
+        self.add_output("k_phi", 0.0, units="N*m/rad")
 
-        self.declare_partials("k", ["d0", "depth"])
+        self.declare_partials("*", "*", method="fd", form="central", step=1e-6, step_calc="rel")
 
     def compute(self, inputs, outputs):
-        G = float(inputs["G"][0])
-        nu = float(inputs["nu"][0])
-        depth = float(inputs["depth"][0])
-        h = np.linspace(depth, 0.0, self.options["npts"])
-        r0 = 0.5 * float(inputs["d0"][0])
-        # vertical
-        eta = 1.0 + 0.6 * (1.0 - nu) * h / r0
-        k_z = 4 * G * r0 * eta / (1.0 - nu)
-
-        # horizontal
-        eta = 1.0 + 0.55 * (2.0 - nu) * h / r0
-        k_x = 32.0 * (1.0 - nu) * G * r0 * eta / (7.0 - 8.0 * nu)
-
-        # rocking
-        eta = 1.0 + 1.2 * (1.0 - nu) * h / r0 + 0.2 * (2.0 - nu) * (h / r0) ** 3
-        k_thetax = 8.0 * G * r0**3 * eta / (3.0 * (1.0 - nu))
-
-        # torsional
-        k_phi = 16.0 * G * r0**3 * np.ones(h.size) / 3.0
-
-        outputs["k"] = np.c_[k_x, k_thetax, k_x, k_thetax, k_z, k_phi]
-        outputs["z_k"] = -h
-        ind = np.nonzero(inputs["k_usr"] >= 0.0)[0]
-        outputs["k"][:, ind] = inputs["k_usr"][np.newaxis, ind]
-
-    def compute_partials(self, inputs, J):
-        G = inputs["G"][0]
-        nu = inputs["nu"][0]
-        h = np.linspace(inputs["depth"][0], 0.0, self.options["npts"])
-        r0 = 0.5 * inputs["d0"][0]
-
-        # vertical
-        eta = 1.0 + 0.6 * (1.0 - nu) * h / r0
-        deta_dr0 = -0.6 * (1.0 - nu) * h / r0**2
-        dkz_dr0 = 4 * G / (1.0 - nu) * (eta + r0 * deta_dr0)
-
-        deta_dh = 0.6 * (1.0 - nu) / r0
-        dkz_dh = 4 * G * r0 / (1.0 - nu) * deta_dh
-
-        # horizontal
-        eta = 1.0 + 0.55 * (2.0 - nu) * h / r0
-        deta_dr0 = -0.55 * (2.0 - nu) * h / r0**2
-        dkx_dr0 = 32.0 * (1.0 - nu) * G / (7.0 - 8.0 * nu) * (eta + r0 * deta_dr0)
-
-        deta_dh = 0.55 * (2.0 - nu) / r0
-        dkx_dh = 32.0 * (1.0 - nu) * G * r0 / (7.0 - 8.0 * nu) * deta_dh
-
-        # rocking
-        eta = 1.0 + 1.2 * (1.0 - nu) * h / r0 + 0.2 * (2.0 - nu) * (h / r0) ** 3
-        deta_dr0 = -1.2 * (1.0 - nu) * h / r0**2 - 3 * 0.2 * (2.0 - nu) * (h / r0) ** 3 / r0
-        dkthetax_dr0 = 8.0 * G / (3.0 * (1.0 - nu)) * (3 * r0**2 * eta + r0**3 * deta_dr0)
-
-        deta_dh = 1.2 * (1.0 - nu) / r0 + 3 * 0.2 * (2.0 - nu) * (1.0 / r0) ** 3 * h**2
-        dkthetax_dh = 8.0 * G * r0**3 / (3.0 * (1.0 - nu)) * deta_dh
-
-        # torsional
-        dkphi_dr0 = 16.0 * G * 3 * r0**2 / 3.0
-        dkphi_dh = 0.0
-
-        dk_dr0 = np.c_[dkx_dr0, dkthetax_dr0, dkx_dr0, dkthetax_dr0, dkz_dr0, dkphi_dr0]
-        # dk_dr0[inputs['rigid']] = 0.0
-        dk_dh = np.c_[dkx_dh, dkthetax_dh, dkx_dh, dkthetax_dh, dkz_dh, dkphi_dh]
-        # dk_dh[inputs['rigid']] = 0.0
-
-        J["k", "d0"] = 0.5 * dk_dr0
-        J["k", "depth"] = dk_dh
-        ind = np.nonzero(inputs["k_usr"] >= 0.0)[0]
-        J["k", "d0"][:, ind] = 0.0
-        J["k", "depth"][:, ind] = 0.0
+        G, nu, h = inputs["G"], inputs["nu"], inputs["depth"]
+        r = 0.5 * inputs["d0"]
+        outputs["k_lateral"] = 2.0 * 2.0 * G * (1.0 + nu)
+        outputs["k_z"] = 4.0 * G * r * (1.0 + 0.6 * (1.0 - nu) * h / r) / (1.0 - nu)
+        outputs["k_phi"] = 16.0 * G * r**3 / 3.0

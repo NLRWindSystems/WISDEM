@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import numpy.testing as npt
 
-from wisdem.commonse.cross_sections import Tube, Rectangle
+from wisdem.commonse.cross_sections import IBeam, Rectangle, Tube
 
 npts = 100
 
@@ -63,6 +63,16 @@ class TestRectangle(unittest.TestCase):
         npt.assert_almost_equal(R.BdgMyy, 2.41666667)
 
 
+
+class TestIBeam(unittest.TestCase):
+    def testProperties(self):
+        # Two flanges of 2.0 x 0.3 and a web of 0.1 x 1.0
+        beam = IBeam(2.0, 0.3, 1.0, 0.1)
+        self.assertAlmostEqual(beam.Area, 2 * 2.0 * 0.3 + 1.0 * 0.1)
+        self.assertAlmostEqual(beam.Ixx, 2 * (2.0 * 0.3**3 / 12 + 2.0 * 0.3 * 0.65**2) + 0.1 * 1.0**3 / 12)
+        self.assertAlmostEqual(beam.Iyy, 2 * 0.3 * 2.0**3 / 12 + 1.0 * 0.1**3 / 12)
+        self.assertAlmostEqual(beam.J0, (2 * 2.0 * 0.3**3 + 1.0 * 0.1**3) / 3)
+        self.assertAlmostEqual(beam.CG, 0.8)
 
 
 if __name__ == "__main__":

@@ -3,10 +3,26 @@ import openmdao.api as om
 
 import moorpy as mp
 import moorpy.MoorProps as props
-from moorpy.helpers import getLineProps
+from moorpy.helpers import getLineProps, loadLineProps
 
 NLINES_MAX = 15
 NPTS_PLOT = 101
+
+# Names of line types in windIO and in the library of MoorPy
+LINE_MATERIALS = {"chain": "chain", "chain_stud": "chain_studlink", "nylon": "nylon", "polyester": "polyester", "wire": "wire",
+                  "hmpe": "hmpe"}  # fmt: skip
+
+
+def library_line(line_material, diameter):
+    """Properties from the library of MoorPy.  Diameters in windIO are those of cylinders with the same volume."""
+    if line_material not in LINE_MATERIALS:
+        raise ValueError(
+            f"There are no properties for mooring lines of type '{line_material}'. Use one of {sorted(LINE_MATERIALS)}, or "
+            "'custom' with diameter, mass_density, stiffness, breaking_load and cost."
+        )
+    material = LINE_MATERIALS[line_material]
+    library = loadLineProps("default")
+    return getLineProps(1e3 * diameter / library[material]["dvol_dnom"], material=material, lineProps=library)
 
 
 class Mooring(om.ExplicitComponent):
@@ -63,6 +79,12 @@ class Mooring(om.ExplicitComponent):
     -------
     line_mass : float, [kg]
         mass of single mooring line
+    line_cost : float, [USD]
+        cost of single mooring line
+    mooring_anchor_mass : float, [kg]
+        mass of single anchor
+    mooring_anchor_cost : float, [USD]
+        cost of single anchor
     mooring_mass : float, [kg]
         total mass of mooring
     mooring_cost : float, [USD]
@@ -127,6 +149,9 @@ class Mooring(om.ExplicitComponent):
         self.add_input("survival_heel", 0.0, units="rad")
 
         self.add_output("line_mass", 0.0, units="kg")
+        self.add_output("line_cost", 0.0, units="USD")
+        self.add_output("mooring_anchor_mass", 0.0, units="kg")
+        self.add_output("mooring_anchor_cost", 0.0, units="USD")
         self.add_output("mooring_mass", 0.0, units="kg")
         self.add_output("mooring_cost", 0.0, units="USD")
         self.add_output("mooring_stiffness", np.zeros((6, 6)), units="N/m")
@@ -173,10 +198,8 @@ class Mooring(om.ExplicitComponent):
             mass_den = float(inputs["line_mass_density_coeff"][0]) * d**2
             ea_stiff = float(inputs["line_stiffness_coeff"][0]) * d**2
             cost_rate = float(inputs["line_cost_rate_coeff"][0]) * d**2
-        elif line_mat == "chain_stud":
-            line_props = getLineProps(1e3 * d/1.89, material='chain_studlink', source='default')
         else:
-            line_props = getLineProps(1e3 * d/1.8, material='chain', source='default')
+            line_props = library_line(line_mat, d)
 
         if not line_props is None:
             min_break_load = line_props['MBL']
@@ -277,15 +300,16 @@ class Mooring(om.ExplicitComponent):
         F_maxheel = ms.mooringEq([0, 0, 0, 0, max_heel, 0], DOFtype="coupled")
         outputs["survival_heel_restoring_force"] = F_maxheel
 
-        # Anchor load limits
+        # Anchor load limits, at the survival heel
         F_anch = np.zeros((n_anchors, 3))
         for k in range(n_anchors):
-            if np.abs(ms.pointList[k + n_attach].r[0] + water_depth) < 0.1:
-                F_anch[k, :] = ms.pointList[k].getForces()
-        outputs["constr_anchor_lateral"] = (
-            inputs["anchor_max_lateral_load"] - np.sqrt(np.sum(F_anch[:, :-1] ** 2, axis=1)) * gamma
-        )
-        outputs["constr_anchor_vertical"] = inputs["anchor_max_vertical_load"] - F_anch[:, -1] * gamma
+            F_anch[k, :] = ms.pointList[k + n_attach].getForces()
+        F_lateral = np.sqrt(np.sum(F_anch[:, :-1] ** 2, axis=1))
+        F_vertical = F_anch[:, -1]  # positive upwards
+        outputs["constr_anchor_lateral"] = inputs["anchor_max_lateral_load"] - F_lateral * gamma
+        outputs["constr_anchor_vertical"] = inputs["anchor_max_vertical_load"] - F_vertical * gamma
+        # For the cost.  They cannot be recovered from the constraints, because the default limits of 1e30 N absorb them
+        self.anchor_load = F_lateral.max(), F_vertical.max()
 
         # Get angles by which to find the weakest line
         dangle = 5.0
@@ -323,7 +347,6 @@ class Mooring(om.ExplicitComponent):
         # Unpack variables
         L_mooring = float(inputs["line_length"][0])
         d = float(inputs["line_diameter"][0])
-        gamma = self.options["gamma"]
 
         anchor_type = self.options["options"]["line_anchor"][0]
         if anchor_type == "custom":
@@ -331,8 +354,7 @@ class Mooring(om.ExplicitComponent):
             anchor_mass = float(inputs["anchor_mass"][0])
         else:
             # Do empirical sizing with MoorPy
-            fx = (inputs["anchor_max_lateral_load"] - outputs["constr_anchor_lateral"].min()) / gamma
-            fz = (inputs["anchor_max_vertical_load"] - outputs["constr_anchor_vertical"].min()) / gamma
+            fx, fz = self.anchor_load
             anchor_rate, _, _, _ = props.getAnchorCost(fx, fz, type=anchor_type.replace("_", "-"))
             anchor_mass = 0.0  # TODO
         n_anchors = n_lines = self.options["options"]["n_anchors"]
@@ -342,10 +364,8 @@ class Mooring(om.ExplicitComponent):
         if line_mat == "custom":
             mass_den = float(inputs["line_mass_density_coeff"][0]) * d**2
             cost_rate = float(inputs["line_cost_rate_coeff"][0]) * d**2
-        elif line_mat == "chain_stud":
-            line_props = getLineProps(1e3 * d/1.89, material='chain_studlink', source='default')
         else:
-            line_props = getLineProps(1e3 * d/1.8, material=line_mat, source='default')
+            line_props = library_line(line_mat, d)
 
         if line_props is not None:
             mass_den = line_props['m']
@@ -359,5 +379,8 @@ class Mooring(om.ExplicitComponent):
 
         # Total summations
         outputs["mooring_cost"] = legs_total + anchor_total
+        outputs["mooring_anchor_cost"] = anchor_rate
+        outputs["mooring_anchor_mass"] = anchor_mass
+        outputs["line_cost"] = cost_rate * L_mooring
         outputs["line_mass"] = mass_den * L_mooring
         outputs["mooring_mass"] = (outputs["line_mass"] + anchor_mass) * n_lines

@@ -103,7 +103,9 @@ In addition to the user-defined dimensions, the other values are derived in the 
    \delta       &= 0.1\\
    L_{lss}      &= L_{12} + L_{h1} + \delta\\
    L_{drive}    &= L_{lss} + L_{gearbox} + L_{hss} + L_{generator}\\
-   L_{bedplate} &= (L_{drive} + D_{hub}/2) \cos \gamma \\
-   H_{bedplate} &= H_{htt} - (L_{drive} + D_{hub}/2) \sin \gamma
+   L_{bedplate} &= L_{drive} \cos \gamma \\
+   L_{gb} &= D_{hub}/2 + L_{lss} + L_{gearbox}\\
+   L_{gen} &= D_{hub}/2 + L_{drive}\\
+   H_{bedplate} &= H_{htt} - \max \left( L_{gb} \sin \gamma + D_{gearbox}/2 \cos \gamma, L_{gen} \sin \gamma + R_{generator} \cos \gamma \right)
 
-The dimension, :math:`\delta` is the space between the second main bearing and the gearbox attachment where the shrink disk lies.  This is assumed to be 0.1 meters.  The bedplate height is sized to ensure that the desired height from tower top to hub is obtained.  To achieve the desired overhang distance, the tower is centered at the exact overhang distance from the hub and a constraint is enforced such that the drivetrain length is sufficient to extend past the tower, :math:`L_{drive} \cos \gamma - L_{overhang} \geq 0.5 D_{top}`.
+The dimension, :math:`\delta` is the space between the second main bearing and the gearbox attachment where the shrink disk lies.  This is assumed to be 0.1 meters.  The bedplate extends from the end of the generator to the hub flange.  Its height is the space between the tower top and the lowest point of the gearbox and the generator, which are at their rear ends at the distances :math:`L_{gb}` and :math:`L_{gen}` from the center of the hub.  This ensures that the desired height from tower top to hub is obtained.  The height of the I-beam webs is what is left of it after both flanges and 5cm for the platform, and a constraint on the height is enforced so that it is positive.  To achieve the desired overhang distance, the tower is centered at the exact overhang distance from the hub and a constraint is enforced such that the drivetrain length is sufficient to extend past the tower, :math:`(L_{drive} + D_{hub}/2) \cos \gamma - L_{overhang} \geq 0.5 D_{top}`.

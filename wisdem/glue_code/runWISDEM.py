@@ -144,7 +144,11 @@ def run_wisdem(fname_wt_input, fname_modeling_options, fname_opt_options, overri
 
     # Run openmdao problem
     elif opt_options["opt_flag"] and not run_only:
-        wt_opt.run_driver()
+        try:
+            wt_opt.run_driver()
+        finally:
+            # Close the recorder. Windows cannot replace its file in the next run while it is open
+            wt_opt.cleanup()
     else:
         wt_opt.run_model()
 

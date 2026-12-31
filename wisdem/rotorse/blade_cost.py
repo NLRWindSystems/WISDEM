@@ -3327,7 +3327,7 @@ class BladeCost(om.ExplicitComponent):
         rho_mat = inputs["rho"]
         waste = inputs["waste"]
         build_layer = discrete_inputs["build_layer"]
-        ply_t = inputs["ply_t"]
+        ply_t = inputs["ply_t"].copy()
         # When ply thickness is not defined or set to 0, set to high number to avoid inf laminate thickness later on
         ply_t[ply_t == 0] = 1.0e6
         roll_mass = inputs["roll_mass"]
@@ -3597,10 +3597,10 @@ class BladeCost(om.ExplicitComponent):
                     width_sc_end_ps = width[imax]
                     try:
                         area_sc_ps = np.trapezoid(width[imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_sc_ps = np.trapezoid(layer_volume_span_ss[i_lay, :], s * blade_length)
+                        volume2lay_sc_ps = np.trapezoid(layer_volume_span_ps[i_lay, :], s * blade_length)
                     except AttributeError:
                         area_sc_ps = np.trapz(width[imin:imax], s[imin:imax] * blade_length)
-                        volume2lay_sc_ps = np.trapz(layer_volume_span_ss[i_lay, :], s * blade_length)
+                        volume2lay_sc_ps = np.trapz(layer_volume_span_ps[i_lay, :], s * blade_length)
                     fabric2lay_sc_ps = volume2lay_sc_ps / ply_t[i_mat]
                     mass_sc_ps = volume2lay_sc_ps * rho_mat[i_mat]
                     max_n_plies_sc_ps = max(layer_thickness[i_lay, :]) / ply_t[i_mat]
@@ -3788,8 +3788,8 @@ class BladeCost(om.ExplicitComponent):
         mat_dictionary["orth"] = orth
         mat_dictionary["roll_mass"] = roll_mass
         mat_dictionary["total_mass_w_waste"] = mat_mass_scrap
-        mat_dictionary["total_ply_area_w_waste"] = mat_area
-        mat_dictionary["total_ply_area_wo_waste"] = mat_area_scrap
+        mat_dictionary["total_ply_area_w_waste"] = mat_area_scrap
+        mat_dictionary["total_ply_area_wo_waste"] = mat_area
 
         metallic_parts = {}
         blade_specs["pultruded_spar_caps"] = pultruded_spar_caps

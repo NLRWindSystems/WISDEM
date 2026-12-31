@@ -310,7 +310,7 @@ class OrbitWisdem(om.ExplicitComponent):
             "mooring_anchor_cost",
             0.1e6,
             units="USD",
-            desc="Mooring line unit cost.",
+            desc="Cost of an anchor.",
         )
         self.add_discrete_input(
             "anchor_type",
@@ -806,6 +806,8 @@ class OrbitWisdem(om.ExplicitComponent):
         outputs["installation_capex"] = project.installation_capex
         outputs["capacity"] = project.capacity
         if "ArraySystemDesign" in project.phases:
-            discrete_outputs["layout"] = project.phases["ArraySystemDesign"].create_layout_df()
+            layout = project.phases["ArraySystemDesign"].create_layout_df()
+            layout[["longitude", "latitude"]] *= 1000.0  # km to m, for WOMBAT
+            discrete_outputs["layout"] = layout
         elif "CustomArraySystemDesign" in project.phases:
             discrete_outputs["layout"] = project.phases["CustomArraySystemDesign"].create_layout_df()

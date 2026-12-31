@@ -1233,7 +1233,7 @@ def assign_floating_values(wt_opt, modeling_options, floating, opt_options):
                             floating["members"][i]["Ca"][0] if floating["members"][i]["Ca"][0] > 0.0 else 1
                         )
                         wt_opt[f"floating.memgrp{idx}.cd_usr_geom"] = (
-                            floating["members"][i]["Cd"][0] if floating["members"][i]["Ca"][0] > 0.0 else 1
+                            floating["members"][i]["Cd"][0] if floating["members"][i]["Cd"][0] > 0.0 else 1
                         )
                     else:
                         wt_opt[f"floating.memgrp{idx}.side_length_a_in"][:] = floating["members"][i]["outer_shape"][
@@ -1246,7 +1246,7 @@ def assign_floating_values(wt_opt, modeling_options, floating, opt_options):
                         )
                         wt_opt[f"floating.memgrp{idx}.cd_usr_geom"] = (
                             floating["members"][i]["Cd"]
-                            if np.all(np.array(floating["members"][i]["Ca"]) > 0.0)
+                            if np.all(np.array(floating["members"][i]["Cd"]) > 0.0)
                             else np.ones(len(floating["members"][i]["Cd"]))
                         )
                 if "side_length_b" in float_opt["members"]["groups"][j]:
@@ -1258,7 +1258,7 @@ def assign_floating_values(wt_opt, modeling_options, floating, opt_options):
                             floating["members"][i]["Cay"][0] if floating["members"][i]["Cay"][0] > 0.0 else 1
                         )
                         wt_opt[f"floating.memgrp{idx}.cdy_usr_geom"] = (
-                            floating["members"][i]["Cdy"][0] if floating["members"][i]["Cay"][0] > 0.0 else 1
+                            floating["members"][i]["Cdy"][0] if floating["members"][i]["Cdy"][0] > 0.0 else 1
                         )
                     else:
                         wt_opt[f"floating.memgrp{idx}.side_length_b_in"][:] = floating["members"][i]["outer_shape"][
@@ -1460,7 +1460,9 @@ def assign_control_values(wt_opt, modeling_options, control, assembly):
     wt_opt["control.minOmega"] = control["min_rotor_speed"]
     wt_opt["control.maxOmega"] = control["max_rotor_speed"]
     wt_opt["control.rated_TSR"] = control["optimal_tsr"]
-    wt_opt["control.rated_pitch"] = control["min_pitch_limit"]
+    wt_opt["control.min_pitch_limit"] = control["min_pitch_limit"]
+    # The limit of the pitch angle is not the one that the turbine operates with in region II, unless there is no other value
+    wt_opt["control.rated_pitch"] = control.get("fine_pitch", control["min_pitch_limit"])
     wt_opt["control.max_allowable_blade_tip_speed"] = control["max_allowable_blade_tip_speed"]
 
     if "ROSCO" in modeling_options:  # Will only be there if called by WEIS

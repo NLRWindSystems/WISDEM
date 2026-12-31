@@ -1,7 +1,7 @@
 import numpy as np
 import openmdao.api as om
 
-from wisdem.rotorse.rotor import RotorSE, RotorSEPerf, RotorSEProp
+from wisdem.rotorse.rotor import RotorAngles, RotorSE, RotorSEPerf, RotorSEProp
 from wisdem.towerse.tower import TowerSE, TowerSEPerf, TowerSEProp
 from wisdem.orbit.orbit_api import Orbit
 from wisdem.wombat.wombat_api import Wombat
@@ -9,10 +9,11 @@ from wisdem.floatingse.floating import FloatingSE, FloatingSEPerf, FloatingSEPro
 from wisdem.fixed_bottomse.jacket import JacketSE, JacketSEPerf, JacketSEProp
 from wisdem.glue_code.gc_RunTools import Outputs_2_Screen
 from wisdem.drivetrainse.drivetrain import DrivetrainSE
+from wisdem.drivetrainse.drive_components import ElasticRNA
 from wisdem.fixed_bottomse.monopile import MonopileSE, MonopileSEPerf, MonopileSEProp
 from wisdem.glue_code.gc_WT_DataStruc import WindTurbineOntologyOpenMDAO
 from wisdem.nrelcsm.nrel_csm_cost_2015 import Turbine_CostsSE_2015
-from wisdem.commonse.turbine_constraints import TurbineConstraints
+from wisdem.commonse.turbine_constraints import TurbineConstraints, tower_frequencies
 from wisdem.plant_financese.plant_finance import PlantFinance
 from wisdem.landbosse.landbosse_omdao.landbosse import LandBOSSE
 
@@ -36,6 +37,7 @@ class WT_RNTA_Prop(om.Group):
         )
 
         if modeling_options["flags"]["blade"]:
+            self.add_subsystem("rotor_angles", RotorAngles())
             self.add_subsystem("rotorse", RotorSEProp(modeling_options=modeling_options, opt_options=opt_options))
 
         if modeling_options["flags"]["tower"]:
@@ -73,6 +75,9 @@ class WT_RNA(om.Group):
         if modeling_options["flags"]["drivetrain"]:
             self.add_subsystem("drivese", DrivetrainSE(modeling_options=modeling_options))
 
+        elif modeling_options["user_elastic"]["drivetrain"]:
+            self.add_subsystem("drivese", ElasticRNA(n_dlcs=modeling_options["WISDEM"]["n_dlc"]))
+
 
 class WT_RNTA(om.Group):
     # Openmdao group to run the analysis of the wind turbine
@@ -91,16 +96,14 @@ class WT_RNTA(om.Group):
             "wt_prop", WT_RNTA_Prop(modeling_options=modeling_options, opt_options=opt_options), promotes=["*"]
         )
 
-        if modeling_options["flags"]["blade"] or modeling_options["flags"]["drivetrain"]:
+        elastic_drivetrain = modeling_options["user_elastic"]["drivetrain"]
+        if modeling_options["flags"]["blade"] or modeling_options["flags"]["drivetrain"] or elastic_drivetrain:
             self.add_subsystem(
                 "wt_rna", WT_RNA(modeling_options=modeling_options, opt_options=opt_options), promotes=["*"]
             )
 
         if modeling_options["flags"]["tower"]:
             self.add_subsystem("towerse", TowerSEPerf(modeling_options=modeling_options))
-
-        if modeling_options["flags"]["blade"] and modeling_options["flags"]["tower"]:
-            self.add_subsystem("tcons", TurbineConstraints(modeling_options=modeling_options))
 
         if modeling_options["flags"]["monopile"]:
             self.add_subsystem("fixedse", MonopileSEPerf(modeling_options=modeling_options))
@@ -110,6 +113,10 @@ class WT_RNTA(om.Group):
 
         elif modeling_options["flags"]["floating"]:
             self.add_subsystem("floatingse", FloatingSE(modeling_options=modeling_options))
+
+        # After the substructures, because it uses their frequencies
+        if modeling_options["flags"]["blade"] and modeling_options["flags"]["tower"]:
+            self.add_subsystem("tcons", TurbineConstraints(modeling_options=modeling_options))
 
         if modeling_options["flags"]["costs"]:
             self.add_subsystem("tcc", Turbine_CostsSE_2015(verbosity=modeling_options["General"]["verbosity"]))
@@ -137,8 +144,11 @@ class WT_RNTA(om.Group):
             self.connect("af_3d.cd_corrected", "rotorse.airfoils_cd")
             self.connect("af_3d.cm_corrected", "rotorse.airfoils_cm")
             self.connect("high_level_tower_props.hub_height", "rotorse.hub_height")
-            self.connect("hub.cone", "rotorse.precone")
-            self.connect("drivetrain.uptilt", "rotorse.tilt")
+            self.connect("configuration.upwind", ["rotor_angles.upwind", "rotorse.rs.curvature.upwind"])
+            self.connect("hub.cone", "rotor_angles.cone")
+            self.connect("drivetrain.uptilt", "rotor_angles.uptilt")
+            self.connect("rotor_angles.precone", "rotorse.precone")
+            self.connect("rotor_angles.tilt", "rotorse.tilt")
 
             self.connect("blade.high_level_blade_props.prebend", "rotorse.precurve")
             self.connect("blade.high_level_blade_props.prebendTip", "rotorse.precurveTip")
@@ -147,6 +157,7 @@ class WT_RNTA(om.Group):
 
             if modeling_options["flags"]["control"]:
                 self.connect("control.rated_pitch", "rotorse.pitch")
+                self.connect("control.min_pitch_limit", "rotorse.min_pitch_limit")
                 if "ROSCO" not in modeling_options:  # If using WEIS, connection will happen there
                     self.connect("control.peak_thrust_shaving", "rotorse.rp.powercurve.peak_thrust_shaving")
             self.connect("control.rated_TSR", "rotorse.tsr")
@@ -186,6 +197,7 @@ class WT_RNTA(om.Group):
                 self.connect("blade.pa.section_offset_y_param", "rotorse.re.section_offset_y")
                 self.connect("blade.ps.layer_thickness_param", "rotorse.re.precomp.layer_thickness")
 
+                self.connect("blade.structure.layer_fiber_orientation", "rotorse.re.precomp.fiber_orientation")
                 self.connect("blade.structure.layer_start_nd", "rotorse.re.precomp.layer_start_nd")
                 self.connect("blade.structure.layer_end_nd", "rotorse.re.precomp.layer_end_nd")
                 self.connect("blade.structure.web_start_nd", "rotorse.re.precomp.web_start_nd")
@@ -230,6 +242,8 @@ class WT_RNTA(om.Group):
                     self.connect("blade.structure.web_start_nd", "rotorse.split.web_start_nd")
                     self.connect("blade.structure.web_end_nd", "rotorse.split.web_end_nd")
                     self.connect("blade.structure.joint_position", "rotorse.split.joint_position")
+
+                    self.connect("blade.structure.joint_cost", "rotorse.total_bc.joint_cost")
 
                     # Common inputs to blade cost model
                     self.connect("materials.name", ["rotorse.rc_in.mat_name", "rotorse.rc_out.mat_name"])
@@ -330,10 +344,6 @@ class WT_RNTA(om.Group):
             self.connect("drivetrain.above_yaw_mass_user", "drivese.above_yaw_mass_user")
             self.connect("drivetrain.above_yaw_cm_user", "drivese.above_yaw_cm_user")
             self.connect("drivetrain.above_yaw_I_user", "drivese.above_yaw_I_user")
-            # Not yet implemented
-            # self.connect('drivetrain.above_yaw_cm_user', 'drivese.above_yaw_cm_user')
-            # self.connect('drivetrain.above_yaw_I_TT_user', 'drivese.above_yaw_I_TT_user')
-            # self.connect('drivetrain.above_yaw_I_user', 'drivese.above_yaw_I_user')
 
             self.connect("configuration.n_blades", "drivese.n_blades")
 
@@ -508,13 +518,26 @@ class WT_RNTA(om.Group):
                 else:
                     self.connect("drivetrain.hss_diameter", "drivese.generator.D_shaft", src_indices=[-1])
 
+        # The user gives the mass properties of the hub and the drivetrain
+        if elastic_drivetrain:
+            self.connect("configuration.upwind", "drivese.upwind")
+            self.connect("drivetrain.uptilt", "drivese.tilt")
+            self.connect("drivetrain.overhang", "drivese.overhang")
+            self.connect("drivetrain.distance_tt_hub", "drivese.drive_height")
+            self.connect("hub.diameter", "drivese.hub_diameter")
+            if modeling_options["flags"]["blade"]:
+                self.connect("rotorse.rs.aero_hub_loads.Fhub", "drivese.F_aero_hub")
+                self.connect("rotorse.rs.aero_hub_loads.Mhub", "drivese.M_aero_hub")
+                self.connect("rotorse.rs.curvature.blades_cg_hubcc", "drivese.blades_cm")
+                self.connect("rotorse.mass_all_blades", "drivese.blades_mass")
+                self.connect("rotorse.I_all_blades", "drivese.blades_I")
+
         # Connections to TowerSE
         if modeling_options["flags"]["tower"]:
             if modeling_options["flags"]["drivetrain"] or modeling_options["user_elastic"]["drivetrain"]:
                 self.connect("drivese.rna_I_TT", "towerse.rna_I")
                 self.connect("drivese.rna_cm", "towerse.rna_cg")
                 self.connect("drivese.rna_mass", "towerse.rna_mass")
-            if modeling_options["flags"]["drivetrain"]:
                 self.connect("drivese.base_F", "towerse.tower.rna_F")
                 self.connect("drivese.base_M", "towerse.tower.rna_M")
             if modeling_options["flags"]["blade"]:
@@ -526,6 +549,7 @@ class WT_RNTA(om.Group):
             self.connect("env.shear_exp", "towerse.shearExp")
             self.connect("tower_grid.foundation_height", "towerse.foundation_height")
             self.connect("tower.diameter", "towerse.tower_outer_diameter_in")
+            self.connect("tower.cd", "towerse.tower_cd_in")
             self.connect("tower_grid.height", "towerse.tower_height")
             self.connect("tower_grid.s", "towerse.tower_s")
             self.connect("tower.layer_thickness", "towerse.tower_layer_thickness")
@@ -557,7 +581,7 @@ class WT_RNTA(om.Group):
                 self.connect("towerse.tower_mass", "fixedse.tower_mass")
                 self.connect("towerse.tower_cost", "fixedse.tower_cost")
                 self.connect("towerse.turbine_mass", "fixedse.turbine_mass")
-                self.connect("towerse.turbine_center_of_mass", "fixedse.turbine_cg")
+                self.connect("towerse.turbine_cg_base", "fixedse.turbine_cg")
                 self.connect("towerse.turbine_I_base", "fixedse.turbine_I")
                 self.connect("towerse.tower.turbine_F", "fixedse.turbine_F")
                 self.connect("towerse.tower.turbine_M", "fixedse.turbine_M")
@@ -580,8 +604,8 @@ class WT_RNTA(om.Group):
             if modeling_options["WISDEM"]["FixedBottomSE"]["soil_springs"]:
                 self.connect("env.G_soil", "fixedse.G_soil")
                 self.connect("env.nu_soil", "fixedse.nu_soil")
-                self.connect("fixedse.soil.z_k", "fixedse.monopile.z_soil")
-                self.connect("fixedse.soil.k", "fixedse.monopile.k_soil")
+                for k in ("lateral", "z", "phi"):
+                    self.connect("fixedse.soil.k_" + k, "fixedse.monopile.k_soil_" + k)
             self.connect("env.Hsig_wave", "fixedse.Hsig_wave")
             self.connect("env.Tsig_wave", "fixedse.Tsig_wave")
             self.connect("monopile.diameter", "fixedse.monopile_outer_diameter_in")
@@ -611,10 +635,9 @@ class WT_RNTA(om.Group):
                     self.connect(f"towerse.section_{var}", f"fixedse.tower_{var}")
                 for var in ["Px", "Py", "Pz"]:
                     self.connect(f"towerse.{var}", f"fixedse.tower_{var}")
-            if modeling_options["flags"]["drivetrain"]:
+            if modeling_options["flags"]["drivetrain"] or modeling_options["user_elastic"]["drivetrain"]:
                 self.connect("drivese.base_F", "fixedse.monopile.rna_F")
                 self.connect("drivese.base_M", "fixedse.monopile.rna_M")
-            if modeling_options["flags"]["drivetrain"] or modeling_options["user_elastic"]["drivetrain"]:
                 self.connect("drivese.rna_I_TT", "fixedse.rna_I")
                 self.connect("drivese.rna_cm", "fixedse.rna_cg")
                 self.connect("drivese.rna_mass", "fixedse.rna_mass")
@@ -680,40 +703,7 @@ class WT_RNTA(om.Group):
                 self.connect("drivese.rna_cm", "floatingse.rna_cg")
                 self.connect("drivese.rna_mass", "floatingse.rna_mass")
 
-            # Individual member connections
-            n_member = modeling_options["floating"]["members"]["n_members"]
-            for k in range(n_member):
-                member_shape = modeling_options["floating"]["members"]["outer_shape"][k]
-                kname = modeling_options["floating"]["members"]["name"][k]
-
-                self.connect(f"floatingse.member{k}_{kname}.nodes_xyz_all", f"floatingse.member{k}_{kname}:nodes_xyz")
-                self.connect(
-                    f"floatingse.member{k}_{kname}.constr_ballast_capacity",
-                    f"floatingse.member{k}_{kname}:constr_ballast_capacity",
-                )
-
-                if member_shape == "circular":
-                    self.connect(f"floatingse.member{k}_{kname}.ca_usr_grid_full", f"floatingse.memload{k}.ca_usr")
-                    self.connect(f"floatingse.member{k}_{kname}.cd_usr_grid_full", f"floatingse.memload{k}.cd_usr")
-                    self.connect(
-                        f"floatingse.member{k}_{kname}.outer_diameter_full",
-                        f"floatingse.memload{k}.outer_diameter_full",
-                    )
-                elif member_shape == "rectangular":
-                    self.connect(f"floatingse.member{k}_{kname}.ca_usr_grid_full", f"floatingse.memload{k}.ca_usr")
-                    self.connect(f"floatingse.member{k}_{kname}.cay_usr_grid_full", f"floatingse.memload{k}.cay_usr")
-                    self.connect(f"floatingse.member{k}_{kname}.cd_usr_grid_full", f"floatingse.memload{k}.cd_usr")
-                    self.connect(f"floatingse.member{k}_{kname}.cdy_usr_grid_full", f"floatingse.memload{k}.cdy_usr")
-                    self.connect(
-                        f"floatingse.member{k}_{kname}.side_length_a_full", f"floatingse.memload{k}.side_length_a_full"
-                    )
-                    self.connect(
-                        f"floatingse.member{k}_{kname}.side_length_b_full", f"floatingse.memload{k}.side_length_b_full"
-                    )
-
-                for var in ["z_global", "s_full", "s_all"]:
-                    self.connect(f"floatingse.member{k}_{kname}.{var}", f"floatingse.memload{k}.{var}")
-
+            # Connections between the members and the platform are made in FloatingSE
             for k, kname in enumerate(modeling_options["floating"]["members"]["name"]):
                 idx = modeling_options["floating"]["members"]["name2idx"][kname]
                 if modeling_options["floating"]["members"]["outer_shape"][k] == "circular":
@@ -795,12 +785,10 @@ class WT_RNTA(om.Group):
             self.connect("hub.cone", "tcons.precone")
             self.connect("drivetrain.uptilt", "tcons.tilt")
             self.connect("drivetrain.overhang", "tcons.overhang")
+            self.connect("drivetrain.distance_tt_hub", "tcons.distance_tt_hub")
             self.connect("high_level_tower_props.tower_ref_axis", "tcons.ref_axis_tower")
             self.connect("tower.diameter", "tcons.outer_diameter_full")
-            if modeling_options["flags"]["floating"]:
-                self.connect("floatingse.structural_frequencies", "tcons.tower_freq", src_indices=[0])
-            else:
-                self.connect("towerse.tower.structural_frequencies", "tcons.tower_freq", src_indices=[0])
+            self.connect(tower_frequencies(modeling_options["flags"]), "tcons.tower_freq", src_indices=[0])
             self.connect("configuration.n_blades", "tcons.blade_number")
             self.connect("rotorse.rp.powercurve.rated_Omega", "tcons.rated_Omega")
 
@@ -839,26 +827,27 @@ class WT_RNTA(om.Group):
                 self.connect("towerse.tower_mass", "tcc.tower_mass")
                 self.connect("towerse.tower_cost", "tcc.tower_cost_external")
 
-                self.connect("costs.blade_mass_cost_coeff", "tcc.blade_mass_cost_coeff")
-                self.connect("costs.hub_mass_cost_coeff", "tcc.hub_mass_cost_coeff")
-                self.connect("costs.pitch_system_mass_cost_coeff", "tcc.pitch_system_mass_cost_coeff")
-                self.connect("costs.spinner_mass_cost_coeff", "tcc.spinner_mass_cost_coeff")
-                self.connect("costs.lss_mass_cost_coeff", "tcc.lss_mass_cost_coeff")
-                self.connect("costs.bearing_mass_cost_coeff", "tcc.bearing_mass_cost_coeff")
-                self.connect("costs.gearbox_torque_cost", "tcc.gearbox_torque_cost")
-                self.connect("costs.hss_mass_cost_coeff", "tcc.hss_mass_cost_coeff")
-                self.connect("costs.generator_mass_cost_coeff", "tcc.generator_mass_cost_coeff")
-                self.connect("costs.bedplate_mass_cost_coeff", "tcc.bedplate_mass_cost_coeff")
-                self.connect("costs.yaw_mass_cost_coeff", "tcc.yaw_mass_cost_coeff")
-                self.connect("costs.converter_mass_cost_coeff", "tcc.converter_mass_cost_coeff")
-                self.connect("costs.transformer_mass_cost_coeff", "tcc.transformer_mass_cost_coeff")
-                self.connect("costs.hvac_mass_cost_coeff", "tcc.hvac_mass_cost_coeff")
-                self.connect("costs.cover_mass_cost_coeff", "tcc.cover_mass_cost_coeff")
-                self.connect("costs.elec_connec_machine_rating_cost_coeff", "tcc.elec_connec_machine_rating_cost_coeff")
-                self.connect("costs.platforms_mass_cost_coeff", "tcc.platforms_mass_cost_coeff")
-                self.connect("costs.tower_mass_cost_coeff", "tcc.tower_mass_cost_coeff")
-                self.connect("costs.controls_machine_rating_cost_coeff", "tcc.controls_machine_rating_cost_coeff")
-                self.connect("costs.crane_cost", "tcc.crane_cost")
+            # The cost coefficients of all components
+            self.connect("costs.blade_mass_cost_coeff", "tcc.blade_mass_cost_coeff")
+            self.connect("costs.hub_mass_cost_coeff", "tcc.hub_mass_cost_coeff")
+            self.connect("costs.pitch_system_mass_cost_coeff", "tcc.pitch_system_mass_cost_coeff")
+            self.connect("costs.spinner_mass_cost_coeff", "tcc.spinner_mass_cost_coeff")
+            self.connect("costs.lss_mass_cost_coeff", "tcc.lss_mass_cost_coeff")
+            self.connect("costs.bearing_mass_cost_coeff", "tcc.bearing_mass_cost_coeff")
+            self.connect("costs.gearbox_torque_cost", "tcc.gearbox_torque_cost")
+            self.connect("costs.hss_mass_cost_coeff", "tcc.hss_mass_cost_coeff")
+            self.connect("costs.generator_mass_cost_coeff", "tcc.generator_mass_cost_coeff")
+            self.connect("costs.bedplate_mass_cost_coeff", "tcc.bedplate_mass_cost_coeff")
+            self.connect("costs.yaw_mass_cost_coeff", "tcc.yaw_mass_cost_coeff")
+            self.connect("costs.converter_mass_cost_coeff", "tcc.converter_mass_cost_coeff")
+            self.connect("costs.transformer_mass_cost_coeff", "tcc.transformer_mass_cost_coeff")
+            self.connect("costs.hvac_mass_cost_coeff", "tcc.hvac_mass_cost_coeff")
+            self.connect("costs.cover_mass_cost_coeff", "tcc.cover_mass_cost_coeff")
+            self.connect("costs.elec_connec_machine_rating_cost_coeff", "tcc.elec_connec_machine_rating_cost_coeff")
+            self.connect("costs.platforms_mass_cost_coeff", "tcc.platforms_mass_cost_coeff")
+            self.connect("costs.tower_mass_cost_coeff", "tcc.tower_mass_cost_coeff")
+            self.connect("costs.controls_machine_rating_cost_coeff", "tcc.controls_machine_rating_cost_coeff")
+            self.connect("costs.crane_cost", "tcc.crane_cost")
 
         # Final component for inverse design objective
         if opt_options["inverse_design"]:
@@ -1014,7 +1003,9 @@ class WindPark(om.Group):
                     self.connect("floatingse.line_mass", "orbit.mooring_line_mass", src_indices=[0])
                     self.connect("mooring.line_diameter", "orbit.mooring_line_diameter", src_indices=[0])
                     self.connect("mooring.unstretched_length", "orbit.mooring_line_length", src_indices=[0])
-                    self.connect("mooring.anchor_mass", "orbit.anchor_mass", src_indices=[0])
+                    self.connect("floatingse.mooring_anchor_mass", "orbit.anchor_mass", src_indices=[0])
+                    self.connect("floatingse.line_cost", "orbit.mooring_line_cost", src_indices=[0])
+                    self.connect("floatingse.mooring_anchor_cost", "orbit.mooring_anchor_cost", src_indices=[0])
                     self.connect("floating.transition_piece_mass", "orbit.transition_piece_mass")
                     self.connect("floating.transition_piece_cost", "orbit.transition_piece_cost")
                     self.connect("floatingse.platform_cost", "orbit.floating_substructure_cost")
@@ -1116,7 +1107,7 @@ class WindPark(om.Group):
             if modeling_options["flags"]["control"]:
                 self.connect("configuration.rated_power", "financese.machine_rating")
             self.connect("costs.turbine_number", "financese.turbine_number")
-            if modeling_options["flags"]["opex"]:
+            if modeling_options["flags"]["opex"] and model_bos:
                 self.connect("wombat.annual_opex_per_kW", "financese.opex_per_kW")
             else:
                 self.connect("costs.opex_per_kW", "financese.opex_per_kW")

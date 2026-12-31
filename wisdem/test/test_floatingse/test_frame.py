@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 import numpy.testing as npt
 
+import wisdem.commonse.utilization_eurocode as util_euro
 import wisdem.floatingse.floating_frame as frame
 import wisdem.floatingse.floating_system as sys
 from wisdem.commonse.cylinder_member import NULL, MEMMAX
@@ -218,6 +219,75 @@ class TestFrame(unittest.TestCase):
         myobj = frame.FrameAnalysis(options=opt)
         myobj.compute(inputs, outputs)
         self.assertTrue(True)
+
+
+class TestPost(unittest.TestCase):
+    """Stress and buckling of two circular members with a ghost section, and a rectangular one, for two load cases."""
+
+    def setUp(self):
+        from wisdem.commonse.cross_sections import Rectangle, Tube
+
+        opt = dict(gamma_f=1.35, gamma_m=1.3, gamma_n=1.0, gamma_b=1.1)
+        members = {"platform_elem_memid": np.array([0, 1, 1, 2, 2])}
+        self.post = frame.FloatingPost(options=opt, shape=["circular", "circular", "rectangular"], n_dlc=2, members=members)
+        tube, box = Tube(np.array([8.0, 6.0, 1.0]), np.array([0.05, 0.04, 0.05])), Rectangle(np.full(2, 7.0), np.full(2, 4.0), np.full(2, 0.05))
+        x = {k: np.r_[getattr(tube, k), getattr(box, k)] for k in ("Asx", "Asy", "Ixx", "Iyy", "J0")}
+        x.update(A=np.r_[tube.Area, box.Area], TorsC=np.r_[tube.TorsConst, box.TorsConst], t=np.r_[tube.t, box.t])
+        x.update(D=np.array([8.0, 6.0, 1e-2, 0.0, 0.0]), a=np.array([0.0, 0.0, 0.0, 7.0, 7.0]), b=np.array([0.0, 0.0, 0.0, 4.0, 4.0]))
+        x.update(L=np.array([10.0, 12.0, 3.0, 9.0, 11.0]), E=np.full(5, 2e11), G=np.full(5, 7.9e10), sigma_y=np.full(5, 3.45e8))
+        self.x = {}
+        for k, v in x.items():
+            self.x["platform_elem_" + k] = np.r_[v, np.full(frame.NELEM_MAX - 5, NULL)]
+        self.loads = dict(Fz=-1e7, Vx=-2e6, Vy=1e6, Mxx=3e7, Myy=-5e7, Mzz=2e7)
+        scale = np.array([[1.0, 0.5], [0.8, 1.2], [1.0, 1.0], [0.7, 1.1], [0.9, 0.4]])
+        for k, v in dict(elem_qdyn=1e3, **self.loads).items():
+            self.x["platform_" + k] = np.full((frame.NELEM_MAX, 2), NULL)
+            self.x["platform_" + k][:5] = v * scale
+        self.scale, self.tube, self.box = scale, tube, box
+
+    def run_post(self, x):
+        y = {}
+        self.post.compute(x, y)
+        return {k[len("constr_platform_") :]: v for k, v in y.items()}
+
+    def testStress(self):
+        y = self.run_post(self.x)["stress"]
+        npt.assert_equal(y[5:], NULL)
+        npt.assert_equal(y[2], 0.0)
+        F = self.loads
+        gamma = 1.35 * 1.3
+
+        # compression adds to bending
+        tube, i = self.tube, 0
+        axial = 1e7 / tube.Area[i] + np.hypot(F["Mxx"], F["Myy"]) * 4.0 / tube.Iyy[i]
+        shear = F["Mzz"] * 4.0 / tube.J0[i] + np.hypot(F["Vx"], F["Vy"]) / tube.Asx[i]
+        hoop = -1e3 * 3.975 / 0.05
+        ref = gamma * np.sqrt(axial**2 + hoop**2 - axial * hoop + 3.0 * shear**2) / 3.45e8
+        self.assertAlmostEqual(y[0, 0], ref, 8)
+
+        box = self.box  # with side a = 7 m along x and side b = 4 m along y
+        axial = 1e7 / box.Area[0] + 3e7 * 2.0 / box.Ixx[0] + 5e7 * 3.5 / box.Iyy[0]
+        torsion = 2e7 / box.TorsConst[0]
+        shear2 = (torsion + 2e6 / box.Asx[0]) ** 2 + (torsion + 1e6 / box.Asy[0]) ** 2
+        hoop = -1e3 * 3.5 / 0.05
+        s, k = 0.7, (axial, hoop, shear2)
+        ref = util_euro.YieldCriterionEurocode(s * k[0], s * k[1], s * np.sqrt(k[2]), gamma, 3.45e8)
+        npt.assert_allclose(y[3, 0], ref, rtol=1e-9)
+
+    def testLoadCases(self):
+        """Each load case gives the same result alone, and stronger loads give a higher utilization."""
+        y = self.run_post(self.x)
+        for k in range(2):
+            x = dict(self.x)
+            for name in ("elem_qdyn", *self.loads):
+                x["platform_" + name] = self.x["platform_" + name][:, [k, k]]
+            one = self.run_post(x)
+            for name, v in y.items():
+                npt.assert_allclose(one[name][:, 0], v[:, k], err_msg=name)
+        for name, v in y.items():
+            kept = [0, 1] if name == "shell_buckling" else [0, 1, 3, 4]
+            npt.assert_array_equal(v[kept, 0] > v[kept, 1], self.scale[kept, 0] > self.scale[kept, 1], name)
+            self.assertTrue(np.all(v[kept] > 0.0), name)
 
 
 if __name__ == "__main__":

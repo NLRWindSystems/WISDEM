@@ -6,7 +6,6 @@ import openmdao.api as om
 
 import wisdem.pyframe3dd.pyframe3dd as frame3dd
 from wisdem.commonse import gravity
-from wisdem.commonse.csystem import DirectionVector
 from wisdem.commonse.utilities import find_nearest, nodal2sectional
 from wisdem.commonse.cross_sections import Tube, IBeam
 from wisdem.commonse.utilization_constraints import TubevonMisesStressUtilization
@@ -30,6 +29,31 @@ def tube_prop(s, Di, ti):
     D = equal_pts(Di)
     t = equal_pts(ti)
     return Tube(nodal2sectional(D)[0], nodal2sectional(t)[0])
+
+
+def tilt_rotation(tilt, upwind):
+    """
+    Matrix that rotates vectors from the axes of the tilted shaft (tilt in radians) to those of the tower top.
+
+    The x-axis of the shaft points downwind, as that of the hub loads of CCBlade.  The hub is at the high end of the shaft, so
+    the x-axis goes down for an upwind rotor, and up for a downwind rotor.
+    """
+    c, s = np.cos(tilt), np.sin(tilt)
+    if upwind:
+        s = -s
+    return np.array([[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]])
+
+
+def tilt_gravity(tilt, upwind):
+    """Gravity in the axes of the tilted shaft (tilt in radians)."""
+    return np.array([0.0, 0.0, -gravity]) @ tilt_rotation(tilt, upwind)
+
+
+def axis_angle(displacements, k, i, axis=(1.0, 0.0, 0.0)):
+    """Angle by which the axis of the shaft tilts at node index i in load case k: the rotation without that about the axis."""
+    turn = np.array([displacements.dxrot[k, i], displacements.dyrot[k, i], displacements.dzrot[k, i]])
+    axis = np.asarray(axis)
+    return np.linalg.norm(turn - (turn @ axis) * axis)
 
 
 class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
@@ -56,6 +80,8 @@ class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
         Aero-only force vector applied to the hub
     M_aero_hub : numpy array[3, n_dlcs], [N*m]
         Aero-only moment vector applied to the hub
+    hub_diameter : float, [m]
+        Hub diameter, for the distance of the loads and blades from the hub flange at the end of the shaft
     blades_mass : float, [kg]
         Mass of all blades
     s_mb1 : float, [m]
@@ -88,7 +114,7 @@ class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
     torq_deflection : float, [m]
         Maximum deflection distance at rotor (direct) or gearbox (geared) attachment
     torq_angle : float, [rad]
-        Maximum rotation angle at rotor (direct) or gearbox (geared) attachment
+        Maximum angle by which the shaft axis tilts at rotor (direct) or gearbox (geared) attachment
     torq_axial_stress : numpy array[5, n_dlcs], [Pa]
         Axial stress in Curved_beam structure
     torq_shear_stress : numpy array[5, n_dlcs], [Pa]
@@ -131,6 +157,7 @@ class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
         self.add_input("lss_wall_thickness", val=np.zeros(2), units="m")
         self.add_input("hub_system_mass", 0.0, units="kg")
         self.add_input("hub_system_cm", 0.0, units="m")
+        self.add_input("hub_diameter", 0.0, units="m")
         self.add_input("hub_system_I", np.zeros(6), units="kg*m**2")
         self.add_input("F_aero_hub", val=np.zeros((3, n_dlcs)), units="N")
         self.add_input("M_aero_hub", val=np.zeros((3, n_dlcs)), units="N*m")
@@ -213,7 +240,9 @@ class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
         cm_hub = Cup*float(inputs["hub_system_cm"][0])
         I_hub = inputs["hub_system_I"]
         m_blades = float(inputs['blades_mass'][0])
-        cm_blades = Cup*float(inputs["blades_cm"][0])
+        # The last node is the hub flange, and the blades and the aero loads are relative to the hub center
+        r_hub = 0.5 * float(inputs["hub_diameter"][0])
+        cm_blades = Cup*(r_hub + float(inputs["blades_cm"][0]))
         I_blades = inputs["blades_I"]
         m_blades_hub = m_blades + m_hub + 1e-10
         cm_blades_hub = (m_blades*cm_blades + m_hub*cm_hub) / m_blades_hub
@@ -319,16 +348,20 @@ class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
 
         # ------ static load cases ------------
         n_dlcs = self.options["n_dlcs"]
-        gy = 0.0
-        gx = -gravity * np.sin(tilt)
-        gz = -gravity * np.cos(tilt)
+        gx, gy, gz = tilt_gravity(tilt, upwind)
         for k in range(n_dlcs):
             # gravity in the X, Y, Z, directions (global)
             load = frame3dd.StaticLoadCase(gx, gy, gz)
 
             # point loads (should be in shaft c.s.)
             load.changePointLoads(
-                [inode[-1]], [F_hub[0, k]], [F_hub[1, k]], [F_hub[2, k]], [M_hub[0, k]], [M_hub[1, k]], [M_hub[2, k]]
+                [inode[-1]],
+                [F_hub[0, k]],
+                [F_hub[1, k]],
+                [F_hub[2, k]],
+                [M_hub[0, k]],
+                [M_hub[1, k] - Cup * r_hub * F_hub[2, k]],
+                [M_hub[2, k] + Cup * r_hub * F_hub[1, k]],
             )
             # -----------------------------------
 
@@ -357,11 +390,7 @@ class Hub_Rotor_LSS_Frame(om.ExplicitComponent):
                 + displacements.dy[k, itorq - 1] ** 2
                 + displacements.dz[k, itorq - 1] ** 2
             )
-            rotor_gearbox_angle[k] = (
-                displacements.dxrot[k, itorq - 1]
-                + displacements.dyrot[k, itorq - 1]
-                + displacements.dzrot[k, itorq - 1]
-            )
+            rotor_gearbox_angle[k] = axis_angle(displacements, k, itorq - 1)
 
             # shear and bending, one per element (convert from local to global c.s.)
             Fx = forces.Nx[k, 1::2]
@@ -422,6 +451,8 @@ class HSS_Frame(om.ExplicitComponent):
 
     Parameters
     ----------
+    upwind : boolean
+        Flag whether the design is upwind or downwind
     tilt : float, [deg]
         Shaft tilt
     s_hss : numpy array[3], [m]
@@ -473,6 +504,7 @@ class HSS_Frame(om.ExplicitComponent):
     def setup(self):
         n_dlcs = self.options["n_dlcs"]
 
+        self.add_discrete_input("upwind", True)
         self.add_input("tilt", 0.0, units="deg")
         self.add_input("s_hss", val=np.zeros(3), units="m")
         self.add_input("hss_diameter", val=np.zeros(2), units="m")
@@ -497,8 +529,10 @@ class HSS_Frame(om.ExplicitComponent):
         self.add_output("F_generator", val=np.zeros((3, n_dlcs)), units="N")
         self.add_output("M_generator", val=np.zeros((3, n_dlcs)), units="N*m")
 
-    def compute(self, inputs, outputs):
+    def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         # Unpack inputs
+        upwind = discrete_inputs["upwind"]
+        Cup = -1.0 if upwind else 1.0
         tilt = float(np.deg2rad(inputs["tilt"][0]))
 
         s_hss = inputs["s_hss"]
@@ -528,7 +562,7 @@ class HSS_Frame(om.ExplicitComponent):
         n = len(s_hss)
         inode = np.arange(1, n + 1)
         ynode = znode = rnode = np.zeros(n)
-        xnode = s_hss.copy()
+        xnode = Cup * s_hss
         nodes = frame3dd.NodeData(inode, xnode, ynode, znode, rnode)
         # ------------------------------------
 
@@ -580,7 +614,7 @@ class HSS_Frame(om.ExplicitComponent):
             [0.0, 0.0],
             [0.0, 0.0],
             [0.0, 0.0],
-            [0.0, s_generator - s_hss[-1]],
+            [0.0, Cup * (s_generator - s_hss[0])],
             [0.0, 0.0],
             [0.0, 0.0],
             True,
@@ -589,16 +623,14 @@ class HSS_Frame(om.ExplicitComponent):
 
         # ------ static load cases ------------
         n_dlcs = self.options["n_dlcs"]
-        gy = 0.0
-        gx = -gravity * np.sin(tilt)
-        gz = -gravity * np.cos(tilt)
+        gx, gy, gz = tilt_gravity(tilt, upwind)
         for k in range(n_dlcs):
             # gravity in the X, Y, Z, directions (global)
             load = frame3dd.StaticLoadCase(gx, gy, gz)
 
             # point loads
             Fx = Fy = Fz = My = Mz = np.zeros(1)
-            Mx = M_hub[0] / gear_ratio
+            Mx = M_hub[0, k : k + 1] / gear_ratio
             load.changePointLoads([inode[-1]], Fx, Fy, Fz, Mx, My, Mz)
             # -----------------------------------
 
@@ -822,8 +854,7 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
         # Unpack inputs
         upwind = discrete_inputs["upwind"]
         Cup = -1.0 if upwind else 1.0
-        tiltD = float(inputs["tilt"][0])
-        tiltR = np.deg2rad(tiltD)
+        tiltR = float(np.deg2rad(inputs["tilt"][0]))
 
         x_c = inputs["x_bedplate"]
         z_c = inputs["z_bedplate"]
@@ -837,9 +868,10 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
         s_nose = inputs["s_nose"][1:]  # First point duplicated with bedplate
         D_nose = inputs["nose_diameter"]
         t_nose = inputs["nose_wall_thickness"]
-        x_nose = s_nose.copy()
-        x_nose *= Cup
-        x_nose += x_c[-1]
+        # All in the axes of the tower top, with the nose along the tilted shaft
+        x_nose = x_c[-1] + Cup * np.cos(tiltR) * s_nose
+        z_nose = z_c[-1] + np.sin(tiltR) * s_nose
+        R = tilt_rotation(tiltR, upwind)
 
         s_mb1 = float(inputs["s_mb1"][0])
         s_mb2 = float(inputs["s_mb2"][0])
@@ -877,13 +909,11 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
         inode = np.arange(1, n + 1)
         ynode = rnode = np.zeros(n)
         xnode = np.r_[x_c, x_nose]
-        znode = np.r_[z_c, z_c[-1] * np.ones(x_nose.shape)]
+        znode = np.r_[z_c, z_nose]
         nodes = frame3dd.NodeData(inode, xnode, ynode, znode, rnode)
         # Grab indices for later
         inose = len(x_c)
-        istator = inode[find_nearest(xnode, Cup * s_stator + x_c[-1])]
-        i1 = inode[find_nearest(xnode, Cup * s_mb1 + x_c[-1])]
-        i2 = inode[find_nearest(xnode, Cup * s_mb2 + x_c[-1])]
+        istator, i1, i2 = (inode[inose - 1 + find_nearest(inputs["s_nose"], s)] for s in (s_stator, s_mb1, s_mb2))
         # ------------------------------------
 
         # ------ reaction data ------------
@@ -945,17 +975,16 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
 
         # ------ static load cases ------------
         n_dlcs = self.options["n_dlcs"]
-        gy = 0.0
-        gx = -gravity * np.sin(tiltR)
-        gz = -gravity * np.cos(tiltR)
+        gx = gy = 0.0
+        gz = -gravity
         for k in range(n_dlcs):
             # gravity in the X, Y, Z, directions (global)
             load = frame3dd.StaticLoadCase(gx, gy, gz)
 
             # point loads
             i_pt = np.r_[istator, i2, i1]
-            F_pt = np.c_[F_torq[:, k], F_mb2[:, k], F_mb1[:, k]]
-            M_pt = np.c_[M_torq[:, k], M_mb2[:, k], M_mb1[:, k]]
+            F_pt = R @ np.c_[F_torq[:, k], F_mb2[:, k], F_mb1[:, k]]
+            M_pt = R @ np.c_[M_torq[:, k], M_mb2[:, k], M_mb1[:, k]]
             load.changePointLoads(i_pt, F_pt[0, :], F_pt[1, :], F_pt[2, :], M_pt[0, :], M_pt[1, :], M_pt[2, :])
             # -----------------------------------
 
@@ -994,7 +1023,7 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
         outputs["bedplate_nose_bending_stress"] = np.zeros((n - 1, n_dlcs))
         outputs["constr_bedplate_vonmises"] = np.zeros((n - 1, n_dlcs))
         for k in range(n_dlcs):
-            # Deflections and rotations at bearings- how to sum up rotation angles?
+            # Deflections, and angles by which the axis tilts, at the bearings and the stator
             outputs["mb1_deflection"][k] = np.sqrt(
                 displacements.dx[k, i1 - 1] ** 2 + displacements.dy[k, i1 - 1] ** 2 + displacements.dz[k, i1 - 1] ** 2
             )
@@ -1006,17 +1035,9 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
                 + displacements.dy[k, istator - 1] ** 2
                 + displacements.dz[k, istator - 1] ** 2
             )
-            outputs["mb1_angle"][k] = (
-                displacements.dxrot[k, i1 - 1] + displacements.dyrot[k, i1 - 1] + displacements.dzrot[k, i1 - 1]
-            )
-            outputs["mb2_angle"][k] = (
-                displacements.dxrot[k, i2 - 1] + displacements.dyrot[k, i2 - 1] + displacements.dzrot[k, i2 - 1]
-            )
-            stator_angle[k] = (
-                displacements.dxrot[k, istator - 1]
-                + displacements.dyrot[k, istator - 1]
-                + displacements.dzrot[k, istator - 1]
-            )
+            outputs["mb1_angle"][k] = axis_angle(displacements, k, i1 - 1, R[:, 0])
+            outputs["mb2_angle"][k] = axis_angle(displacements, k, i2 - 1, R[:, 0])
+            stator_angle[k] = axis_angle(displacements, k, istator - 1, R[:, 0])
 
             # shear and bending, one per element (convert from local to global c.s.)
             Fx = forces.Nx[k, 1::2]
@@ -1030,14 +1051,8 @@ class Nose_Stator_Bedplate_Frame(om.ExplicitComponent):
             M = np.sqrt(Myy**2 + Mzz**2)
 
             # Record total forces and moments
-            F_base_k = DirectionVector(-reactions.Fx[k, :].sum(), -reactions.Fy[k, :].sum(), -reactions.Fz[k, :].sum())
-            M_base_k = DirectionVector(
-                -reactions.Mxx[k, :].sum(), -reactions.Myy[k, :].sum(), -reactions.Mzz[k, :].sum()
-            )
-
-            # Rotate vector from tilt axes to yaw/tower axes
-            outputs["base_F"][:, k] = F_base_k.hubToYaw(-tiltD).toArray()
-            outputs["base_M"][:, k] = M_base_k.hubToYaw(-tiltD).toArray()
+            outputs["base_F"][:, k] = [-reactions.Fx[k, :].sum(), -reactions.Fy[k, :].sum(), -reactions.Fz[k, :].sum()]
+            outputs["base_M"][:, k] = [-reactions.Mxx[k, :].sum(), -reactions.Myy[k, :].sum(), -reactions.Mzz[k, :].sum()]
 
             outputs["bedplate_nose_axial_stress"][:, k] = np.abs(Fx) / Ax + M / S
             outputs["bedplate_nose_shear_stress"][:, k] = 2.0 * F / As + np.abs(Mxx) / C
@@ -1160,6 +1175,7 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
         self.add_input("tilt", 0.0, units="deg")
         self.add_input("D_top", 0.0, units="m")
         self.add_input("s_drive", val=np.zeros(12), units="m")
+        self.add_input("shaft_start", val=np.zeros(3), units="m")
         self.add_input("bedplate_flange_width", val=0.0, units="m")
         self.add_input("bedplate_flange_thickness", val=0.0, units="m")
         self.add_input("bedplate_web_height", val=0.0, units="m")
@@ -1173,7 +1189,6 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
         self.add_input("mb2_I", np.zeros(3), units="kg*m**2")
         self.add_input("mb2_max_defl_ang", 0.0, units="rad")
         self.add_input("s_gearbox", val=0.0, units="m")
-        self.add_input("s_generator", val=0.0, units="m")
         self.add_input("F_mb1", val=np.zeros((3, n_dlcs)), units="N")
         self.add_input("F_mb2", val=np.zeros((3, n_dlcs)), units="N")
         self.add_input("F_torq", val=np.zeros((3, n_dlcs)), units="N")
@@ -1213,12 +1228,11 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
         upwind = discrete_inputs["upwind"]
         Cup = -1.0 if upwind else 1.0
         D_top = float(inputs["D_top"][0])
-        tiltD = float(inputs["tilt"][0])
-        tiltR = np.deg2rad(tiltD)
+        tiltR = float(np.deg2rad(inputs["tilt"][0]))
+        R = tilt_rotation(tiltR, upwind)
         s_drive = inputs["s_drive"]
 
         s_gear = float(inputs["s_gearbox"][0])
-        s_gen = float(inputs["s_generator"][0])
 
         s_mb1 = float(inputs["s_mb1"][0])
         s_mb2 = float(inputs["s_mb2"][0])
@@ -1263,11 +1277,13 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
         znode = rnode = np.zeros(3 * n)
         nodes = frame3dd.NodeData(inode, xnode, ynode, znode, rnode)
         # Grab indices for later
-        igenerator = inode[find_nearest(s_drive, s_gen)]
+        igenerator = inode[2]  # end of the high speed shaft, where its frame is fixed
         igearbox = inode[find_nearest(s_drive, s_gear)]
         itower = inode[find_nearest(s_drive, 0.0)]
         i1 = inode[find_nearest(s_drive, s_mb1)]
         i2 = inode[find_nearest(s_drive, s_mb2)]
+        # Height of the shaft above the beams, whose nodes are at the height of the tower top
+        z_shaft = float(inputs["shaft_start"][2]) + s_drive * np.sin(tiltR)
         # ------------------------------------
 
         # ------ reaction data ------------
@@ -1295,7 +1311,8 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
 
         A_plate = As_plate = S_plate = C_plate = I_plate = 1e3 * plate1s
         rho_plate = 1e-6 * plate1s
-        E_plate = G_plate = 1e16 * plate1s
+        # With the large section 1e4 times stiffer than the beams; more only adds rounding errors
+        E_plate = G_plate = 1e12 * plate1s
 
         Ax = np.r_[myI.Area * myones, myI.Area * myones, A_plate, A_plate]
         Asy = np.r_[myI.Asx * myones, myI.Asx * myones, As_plate, As_plate]
@@ -1332,7 +1349,7 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
             np.zeros(3),
             np.zeros(3),
             np.zeros(3),
-            np.zeros(3),
+            [-xnode[itower - 1], 0.0, 0.0],  # at the tower axis, which can be between two nodes
             np.zeros(3),
             np.zeros(3),
             True,
@@ -1352,18 +1369,19 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
             load = frame3dd.StaticLoadCase(gx, gy, gz)
 
             # point loads
+            i_ext = np.r_[i2, i1, igearbox, igenerator]
             F_ext = np.c_[F_mb2[:, k], F_mb1[:, k], F_gear[:, k], F_gen[:, k]]
             M_ext = np.c_[M_mb2[:, k], M_mb1[:, k], M_gear[:, k], M_gen[:, k]]
-            F_rot = DirectionVector(F_ext[0, :], F_ext[1, :], F_ext[2, :]).hubToYaw(-tiltD).toArray()
-            M_rot = DirectionVector(M_ext[0, :], M_ext[1, :], M_ext[2, :]).hubToYaw(-tiltD).toArray()
+            # The high speed shaft gets its torque from the gearbox, which feels the opposite
+            M_ext[0, 2] -= M_gen[0, k]
+            F_rot = R @ F_ext
+            M_rot = R @ M_ext
+            # The loads are at the height of the shaft
+            z_ext = z_shaft[i_ext - 1]
+            M_rot[0, :] -= z_ext * F_rot[1, :]
+            M_rot[1, :] += z_ext * F_rot[0, :]
             load.changePointLoads(
-                np.r_[i2, i1, igearbox, igenerator],
-                F_rot[:, 0],
-                F_rot[:, 1],
-                F_rot[:, 2],
-                M_rot[:, 0],
-                M_rot[:, 1],
-                M_rot[:, 2],
+                i_ext, F_rot[0, :], F_rot[1, :], F_rot[2, :], M_rot[0, :], M_rot[1, :], M_rot[2, :]
             )
             # -----------------------------------
 
@@ -1374,6 +1392,8 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
         displacements, forces, reactions, internalForces, mass3dd, modal = myframe.run()
 
         # Loop over DLCs and append to outputs
+        bedplate_deflection = np.zeros(n_dlcs)
+        bedplate_angle = np.zeros(n_dlcs)
         outputs["mb1_deflection"] = np.zeros(n_dlcs)
         outputs["mb2_deflection"] = np.zeros(n_dlcs)
         outputs["mb1_angle"] = np.zeros(n_dlcs)
@@ -1385,27 +1405,20 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
         outputs["bedplate_bending_stress"] = np.zeros((2 * n - 2, n_dlcs))
         outputs["constr_bedplate_vonmises"] = np.zeros((2 * n - 2, n_dlcs))
         for k in range(n_dlcs):
-            # Deflections and rotations at bearings- how to sum up rotation angles?
+            # Deflections, and angles by which the axis of the shaft tilts, at the bearings and the ends of the beams
             outputs["mb1_deflection"][k] = np.sqrt(
                 displacements.dx[k, i1 - 1] ** 2 + displacements.dy[k, i1 - 1] ** 2 + displacements.dz[k, i1 - 1] ** 2
             )
             outputs["mb2_deflection"][k] = np.sqrt(
                 displacements.dx[k, i2 - 1] ** 2 + displacements.dy[k, i2 - 1] ** 2 + displacements.dz[k, i2 - 1] ** 2
             )
-            bedplate_deflection = np.maximum(
+            bedplate_deflection[k] = np.maximum(
                 np.sqrt(displacements.dx[k, n] ** 2 + displacements.dy[k, n] ** 2 + displacements.dz[k, n] ** 2),
                 np.sqrt(displacements.dx[k, -1] ** 2 + displacements.dy[k, -1] ** 2 + displacements.dz[k, -1] ** 2),
             )
-            outputs["mb1_angle"][k] = (
-                displacements.dxrot[k, i1 - 1] + displacements.dyrot[k, i1 - 1] + displacements.dzrot[k, i1 - 1]
-            )
-            outputs["mb2_angle"][k] = (
-                displacements.dxrot[k, i2 - 1] + displacements.dyrot[k, i2 - 1] + displacements.dzrot[k, i2 - 1]
-            )
-            bedplate_angle = np.maximum(
-                displacements.dxrot[k, n] + displacements.dyrot[k, n] + displacements.dzrot[k, n],
-                displacements.dxrot[k, -1] + displacements.dyrot[k, -1] + displacements.dzrot[k, -1],
-            )
+            outputs["mb1_angle"][k] = axis_angle(displacements, k, i1 - 1, R[:, 0])
+            outputs["mb2_angle"][k] = axis_angle(displacements, k, i2 - 1, R[:, 0])
+            bedplate_angle[k] = max(axis_angle(displacements, k, i, R[:, 0]) for i in (n, -1))
 
             # shear and bending, one per element (convert from local to global c.s.)
             Fx = forces.Nx[k, 1::2]
@@ -1418,13 +1431,13 @@ class Bedplate_IBeam_Frame(om.ExplicitComponent):
             Mzz = -forces.Mzz[k, 1::2]
             # M   =  np.sqrt(Myy**2 + Mzz**2)
 
-            # Record total forces and moments at base
-            outputs["base_F"][:, k] = np.r_[
-                -reactions.Fx[k, :].sum(), -reactions.Fy[k, :].sum(), -reactions.Fz[k, :].sum()
-            ]
-            outputs["base_M"][:, k] = np.r_[
-                -reactions.Mxx[k, :].sum(), -reactions.Myy[k, :].sum(), -reactions.Mzz[k, :].sum()
-            ]
+            # Record total forces and moments at the center of the tower top, with the moment of the forces in the two beams
+            F_base = -np.array([reactions.Fx[k, :], reactions.Fy[k, :], reactions.Fz[k, :]])
+            M_base = -np.array([reactions.Mxx[k, :], reactions.Myy[k, :], reactions.Mzz[k, :]])
+            i_base = np.int_(reactions.node[k, :]) - 1
+            arm = np.array([xnode[i_base], ynode[i_base], znode[i_base]])
+            outputs["base_F"][:, k] = F_base.sum(axis=1)
+            outputs["base_M"][:, k] = M_base.sum(axis=1) + np.cross(arm, F_base, axis=0).sum(axis=1)
 
             outputs["bedplate_axial_stress"][:, k] = (np.abs(Fx) / Ax + np.abs(Myy) / Sy + np.abs(Mzz) / Sz)[
                 : (2 * n - 2)

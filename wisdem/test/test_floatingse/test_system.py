@@ -4,6 +4,7 @@ import numpy as np
 import openmdao.api as om
 import numpy.testing as npt
 
+import wisdem.commonse.utilities as util
 import wisdem.floatingse.floating_system as sys
 from wisdem.commonse import gravity as g
 from wisdem.commonse.cylinder_member import NULL, MEMMAX
@@ -239,8 +240,44 @@ class TestPlatform(unittest.TestCase):
             )
             / self.outputs["system_mass"],
         )
-        npt.assert_array_less(self.outputs["platform_I_hull"], self.outputs["platform_I_total"])
+        npt.assert_array_less(self.outputs["platform_I_hull"][:3], self.outputs["platform_I_total"][:3])
         npt.assert_allclose(self.outputs["platform_mass"], 6e3 + 1e3 + self.outputs["variable_ballast_mass"], 1e-6)
+
+
+    def testInertia(self):
+        """Inertia of an inclined slender member and of the turbine, moved to the center of mass of the system."""
+        for k in "abcdef":
+            i = "abcdef".index(k)
+            for name in ("total_mass", "ballast_mass", "displacement", "variable_ballast_capacity"):
+                self.inputs[f"member{i}_{k}:{name}"] = np.zeros(1)
+            self.inputs[f"member{i}_{k}:I_total"] = np.zeros(6)
+        m, L = 1e3, np.sqrt(2.0)  # member4 goes from (1, 0, 0) to (0, 0, 1)
+        self.inputs["member4_e:total_mass"] = np.array([m])
+        self.inputs["member4_e:displacement"] = np.array([1.0])
+        self.inputs["member4_e:I_total"] = m * L**2 / 12.0 * np.array([1.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+        self.inputs["transition_piece_mass"] = np.zeros(1)
+        # The turbine is a point mass
+        R = self.inputs["turbine_cg"] - self.inputs["transition_node"]
+        self.inputs["turbine_I"] = 1e4 * np.array([R @ R, R @ R, 0.0, 0.0, 0.0, 0.0])
+
+        for component in (sys.PlatformFrame, sys.PlatformTurbineSystem):
+            myobj = component(options=self.opt)
+            if component is sys.PlatformFrame:
+                myobj.node_mem2glob, myobj.node_glob2mem = {}, {}
+                myobj.compute(self.inputs, self.outputs, self.discrete_inputs, self.discrete_outputs)
+            else:
+                myobj.compute(self.inputs, self.outputs)
+            self.inputs.update(self.outputs)
+
+        u = np.array([-1.0, 0.0, 1.0]) / L
+        I_rod = m * L**2 / 12.0 * (np.eye(3) - np.outer(u, u))
+        self.assertGreater(I_rod[0, 2], 0.0)
+        npt.assert_allclose(util.assembleI(self.outputs["platform_I_hull"]), I_rod, atol=1e-9)
+
+        between = self.inputs["turbine_cg"] - np.array([0.5, 0.0, 0.5])
+        reduced = m * 1e4 / (m + 1e4)
+        I = I_rod + reduced * (between @ between * np.eye(3) - np.outer(between, between))
+        npt.assert_allclose(util.assembleI(self.outputs["system_I"]), I, rtol=1e-6, atol=1.0)
 
 
 class TestGroup(unittest.TestCase):
@@ -254,7 +291,7 @@ class TestGroup(unittest.TestCase):
         opt["floating"]["members"]["n_height"] = [2]
         opt["floating"]["members"]["n_bulkheads"] = [4]
         opt["floating"]["members"]["n_layers"] = [1]
-        opt["floating"]["members"]["n_ballasts"] = [0]
+        opt["floating"]["members"]["n_ballasts"] = n_member * [0]
         opt["floating"]["members"]["n_axial_joints"] = [1]
         opt["floating"]["members"]["outer_shape"] = n_member * ["circular"]
         opt["floating"]["members"]["name"] = [chr(ord('a') + i) for i in range(n_member)]  # a though f

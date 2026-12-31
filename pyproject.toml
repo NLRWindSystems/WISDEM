@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wisdem"
-version = "4.3.0"
+version = "4.4.0"
 description = "Wind-Plant Integrated System Design & Engineering Model"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -76,7 +76,7 @@ dependencies = [
 # projects.
 [project.optional-dependencies] # Optional
 dev = ["meson", "ninja", "swig", "black", "pre-commit", "isort"]
-test = ["coveralls", "pytest", "pytest-cov"]
+test = ["coveralls", "pytest", "pytest-cov", "pytest-xdist"]
 gui = ["dearpygui"]
 docs = [
   "sphinx",

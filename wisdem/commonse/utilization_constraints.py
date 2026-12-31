@@ -78,7 +78,7 @@ class GeometricConstraints(om.ExplicitComponent):
 
         # Check if the input was radii instead of diameters and convert if necessary
         if not diamFlag:
-            d *= 2.0
+            d = 2.0 * d
 
         dave, _ = nodal2sectional(d)
         d_ratio = d[1:] / d[:-1]
