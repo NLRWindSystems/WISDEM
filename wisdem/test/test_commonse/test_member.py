@@ -144,6 +144,12 @@ class TestInputs(unittest.TestCase):
         npt.assert_equal(outputs["s"], np.array([0.0, 0.25, 0.5, 0.9, 1.0]))
 
 
+    def test_mixture(self):
+        f = np.array([[0.25, 0.25], [0.75, 0.75]])
+        y = member.DiscretizationYAML._mixture(np.array([[2.0, 0.0], [4.0, 4.0]]), f)
+        npt.assert_allclose(y, [0.5 * (3.5 + 3.2), 0.5 * 3.0])
+
+
 class TestFullDiscretization(unittest.TestCase):
     def setUp(self):
         self.inputs = {}
@@ -624,6 +630,20 @@ class TestMemberComponent(unittest.TestCase):
         self.assertAlmostEqual(self.outputs["variable_ballast_capacity"], area * 32)
         npt.assert_almost_equal(self.outputs["variable_ballast_Vpts"], area * 32 / 9.0 * np.arange(10))
         npt.assert_almost_equal(self.outputs["variable_ballast_spts"], np.linspace(0.16, 0.48, 10))
+
+    def testTwoVariableTanks(self):
+        """Tanks fill up one after the other."""
+        self.inputs["ballast_volume"] = np.array([10 * np.pi, 0.0, 0.0])
+        self.mem.add_main_sections(self.inputs, self.outputs)
+        self.mem.add_circular_ballast_sections(self.inputs, self.outputs)
+        area = 0.25 * np.pi * 9.9**2
+        s = self.inputs["ballast_grid"]
+        first, second = 100 * area * np.diff(s[1:], axis=1).flatten()
+        self.assertGreater(s[2, 0], s[1, 0])
+        self.assertAlmostEqual(self.outputs["variable_ballast_capacity"], first + second)
+        V, spts = self.outputs["variable_ballast_Vpts"], self.outputs["variable_ballast_spts"]
+        npt.assert_allclose(V[:20], np.r_[np.linspace(0, first, 10), first + np.linspace(0, second, 10)])
+        npt.assert_allclose(spts[:20], np.r_[np.linspace(*s[1], 10), np.linspace(*s[2], 10)])
 
     def testBallastWithGhost(self):
         self.inputs["s_ghost1"] = 0.1

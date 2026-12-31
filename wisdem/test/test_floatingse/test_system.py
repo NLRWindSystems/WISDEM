@@ -7,6 +7,7 @@ import numpy.testing as npt
 import wisdem.floatingse.floating_system as sys
 from wisdem.commonse import gravity as g
 from wisdem.commonse.cylinder_member import NULL
+from wisdem.commonse.utilities import assembleI
 from wisdem.test.test_floatingse.partials import problem, set_inputs, assert_partials
 
 
@@ -251,6 +252,39 @@ class TestPlatform(unittest.TestCase):
 
         # The variable ballast in a vertical member is a cylinder along z
         npt.assert_allclose(self.outputs["member3_d:variable_ballast_I"][3:], 0.0, atol=1e-12)
+
+    def testInertia(self):
+        """Inertia of an inclined slender member and of the turbine, moved to the center of mass of the system."""
+        for k in "abcdef":
+            i = "abcdef".index(k)
+            for name in ("total_mass", "ballast_mass", "displacement", "variable_ballast_capacity"):
+                self.inputs[f"member{i}_{k}:{name}"] = np.zeros(1)
+            self.inputs[f"member{i}_{k}:I_total"] = np.zeros(6)
+        m, L = 1e3, np.sqrt(2.0)  # member4 goes from (1, 0, 0) to (0, 0, 1)
+        self.inputs["member4_e:total_mass"] = np.array([m])
+        self.inputs["member4_e:displacement"] = np.array([1.0])
+        self.inputs["member4_e:I_total"] = m * L**2 / 12.0 * np.array([1.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+        self.inputs["transition_piece_mass"] = np.zeros(1)
+        # The turbine is a point mass
+        R = self.inputs["turbine_cg"] - self.inputs["transition_node"]
+        self.inputs["turbine_I"] = 1e4 * np.array([R @ R, R @ R, 0.0, 0.0, 0.0, 0.0])
+
+        for component in (sys.PlatformFrame, sys.PlatformTurbineSystem):
+            prob = problem(component(options=self.opt), self.inputs)
+            self.outputs = {k: prob[k] for k in prob.model.comp._var_rel_names["output"]}
+            self.inputs.update(self.outputs)
+            if component is sys.PlatformFrame:
+                hull = assembleI(self.outputs["platform_I_hull"])
+
+        u = np.array([-1.0, 0.0, 1.0]) / L
+        I_rod = m * L**2 / 12.0 * (np.eye(3) - np.outer(u, u))
+        self.assertGreater(I_rod[0, 2], 0.0)
+        npt.assert_allclose(hull, I_rod, atol=1e-9)
+
+        between = self.inputs["turbine_cg"] - np.array([0.5, 0.0, 0.5])
+        reduced = m * 1e4 / (m + 1e4)
+        I = I_rod + reduced * (between @ between * np.eye(3) - np.outer(between, between))
+        npt.assert_allclose(assembleI(self.outputs["system_I"]), I, rtol=1e-6, atol=1.0)
 
     def testFillCenter(self):
         """Center of the water in two spaces, of which the first has four times the area of the second one."""

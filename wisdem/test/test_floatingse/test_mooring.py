@@ -5,6 +5,7 @@ import numpy.testing as npt
 
 import wisdem.floatingse.mooring as mm
 from wisdem.commonse import gravity
+from wisdem.glue_code.gc_WT_DataStruc import MooringProperties
 from wisdem.test.test_floatingse.partials import problem
 
 
@@ -28,6 +29,33 @@ def catenary(H, w, h, EA):
         z = (np.hypot(H, V) - H) / w + V**2 / (2.0 * w * EA)
         V -= (z - h) / (V / (w * np.hypot(H, V)) + V / (w * EA))
     return H / w * np.arcsinh(V / H) + H * V / (w * EA), V / w, np.hypot(H, V)
+
+
+class TestLines(unittest.TestCase):
+    def testMaterials(self):
+        """Lines get the properties of their own material, and custom lines do not change those of other lines."""
+        materials = ["custom", "wire", "chain", "polyester", "hmpe", "custom"]
+        d = 0.1 * np.arange(1.0, 7.0)
+        names = MooringProperties.properties + MooringProperties.coefficients
+        inputs = {k + "_coeff": (i + 1.0) * np.arange(6.0) for i, k in enumerate(names)}
+        inputs.update(line_diameter_in=d, unstretched_length_in=500.0 * np.ones(6))
+
+        def lines(materials):
+            options = dict(n_lines=6, symmetric=False, line_material=materials)
+            return problem(MooringProperties(mooring_init_options=options), inputs)
+
+        p = lines(materials)
+        for k in names:
+            npt.assert_allclose(p[k][[0, 5]], inputs[k + "_coeff"][[0, 5]] * d[[0, 5]] ** 2)
+        for i in range(1, 5):
+            alone = lines([materials[i]] * 6)
+            for k in names:
+                self.assertEqual(p[k][i], alone[k][i])
+        # Mass per volume of chain and wire is much larger than that of the ropes
+        rho = p["line_mass_density"] / (np.pi / 4 * d**2)
+        self.assertTrue(4e3 < rho[1] < 9e3 and 5e3 < rho[2] < 9e3 and 5e2 < rho[3] < 2e3 and 5e2 < rho[4] < 2e3)
+        with self.assertRaises(ValueError):
+            lines(["rope"] * 6)
 
 
 class TestMooring(unittest.TestCase):

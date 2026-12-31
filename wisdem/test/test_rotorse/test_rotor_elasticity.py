@@ -110,6 +110,24 @@ class TestRE(unittest.TestCase):
                 self.inputs[k] = np.array([ self.outputs[k] ])
         self.myobj = rel.TotalBladeProperties(modeling_options=self.options, opt_options={})
 
+    def test_input_is_kept(self):
+        # The airfoils do not start at x=0. RunPreComp moves them for its own use only
+        self.inputs["coord_xy_interp"][:, :, 0] += 0.25
+        before = self.inputs["coord_xy_interp"].copy()
+        self.run_precomp()
+        npt.assert_array_equal(self.inputs["coord_xy_interp"], before)
+
+    def test_twist_is_connected(self):
+        # The twist of the blade has to reach the component with the matrices K and I too
+        self.options["WISDEM"]["RotorSE"]["n_webs"] = 1
+        self.options["user_elastic"] = {"blade": False}
+        prob = om.Problem(rel.RotorElasticity(modeling_options=self.options, opt_options={}), reports=False)
+        prob.setup()
+        prob.final_setup()
+        names = [m["prom_name"] for _, m in prob.model.list_inputs(prom_name=True, out_stream=None)]
+        self.assertNotIn("generate_KI.theta", names)
+        self.assertEqual(names.count("theta"), 2)
+
     def test_no_pitch(self):
         self.run_precomp()
         self.myobj.compute(self.inputs, self.outputs, self.discrete_inputs, self.discrete_outputs)

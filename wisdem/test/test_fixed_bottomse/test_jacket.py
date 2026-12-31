@@ -144,6 +144,21 @@ class Test(unittest.TestCase):
             npt.assert_allclose(s @ both["tower_" + name + "_modes"][0], s @ expected, atol=1e-2)
         self.assertLess(soft[0], 0.99 * fixed.freq[0])
 
+    def testTransitionPiece(self):
+        """The mass of the transition piece counts at the top, together with that of the turbine."""
+        y = []
+        for m_turb, m_trans in ((1e6, 0.0), (0.0, 1e6), (6e5, 4e5), (1e6, 1e6)):
+            prob = self.problem(self.options())
+            prob["E_mat"], prob["G_mat"] = 2e11 * np.ones((1, 3)), 8e10 * np.ones((1, 3))
+            prob["turbine_mass"], prob["transition_piece_mass"] = m_turb, m_trans
+            prob["turbine_F"] = np.array([[0.0], [0.0], [-9.80665 * m_turb]])
+            prob.run_model()
+            y.append((prob["f1"][0], prob["jacket_base_F"][2, 0], prob["jacket_Fz"][:, 0].copy()))
+        for f1, F, Fz in y[1:3]:
+            npt.assert_allclose((f1, F), y[0][:2], rtol=1e-3)
+            npt.assert_allclose(Fz, y[0][2], rtol=1e-3, atol=1.0)
+        self.assertLess(y[3][0], 0.95 * y[0][0])
+
     def testPaintedArea(self):
         """The cost of painting counts all braces, also those of the mud line."""
         prob = self.problem(self.options())

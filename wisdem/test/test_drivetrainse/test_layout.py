@@ -348,6 +348,28 @@ class TestDirectLayout(unittest.TestCase):
         )
 
 
+class TestBedplateArc(unittest.TestCase):
+    def testMass(self):
+        """The mass of the curved bedplate is that of straight pieces between many points of the ellipse."""
+        for L_bedplate, H_bedplate in ((5.0, 3.0), (3.0, 5.0), (4.0, 4.0)):
+            p = om.Problem(reports=False)
+            p.model.add_subsystem("layout", lay.DirectLayout(), promotes=["*"])
+            p.setup()
+            p["L_12"], p["L_h1"], p["L_generator"], p["D_top"], p["tilt"] = 2.0, 1.0, 3.25, 6.0, 0.0
+            p["nose_diameter"], p["lss_diameter"] = 2.0, 3.0
+            p["nose_wall_thickness"] = p["lss_wall_thickness"] = p["bedplate_wall_thickness"] = 0.05
+            p["bedplate_rho"], p["lss_rho"], p["access_diameter"] = 7800.0, 7800.0, 1.0
+            p["drive_height"] = H_bedplate
+            p.run_model()
+            p["overhang"] = L_bedplate + p["L_drive"]
+            p.run_model()
+            npt.assert_allclose([p["L_bedplate"][0], p["H_bedplate"][0]], [L_bedplate, H_bedplate])
+            rad = np.linspace(0.0, 0.5 * np.pi, 11001)
+            arc = np.hypot(np.diff(L_bedplate * np.cos(rad)), np.diff(H_bedplate * np.sin(rad))).reshape((11, -1)).sum(axis=1)
+            area = np.pi * (p["D_bedplate"] - p["t_bedplate"]) * p["t_bedplate"]
+            npt.assert_allclose(p["bedplate_mass"], 7800.0 * np.sum(arc * 0.5 * (area[1:] + area[:-1])), rtol=1e-6)
+
+
 class TestGearedLayout(unittest.TestCase):
     def setUp(self):
         self.inputs = {}

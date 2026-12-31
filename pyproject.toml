@@ -4,7 +4,7 @@ requires = ["meson-python>=0.19", "nanobind>=2.4"]
 
 [project]
 name = "wisdem"
-version = "4.3.0"
+version = "4.4.0"
 description = "Wind-Plant Integrated System Design & Engineering Model"
 readme = "README.md"
 requires-python = ">=3.11"

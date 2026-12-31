@@ -818,6 +818,19 @@ class TestServo(unittest.TestCase):
         assert_partials(prob.model.gust)
         assert_partials(prob.model.aep)
 
+    def testFinePitch(self):
+        """The rotor reaches rated power at the rated wind speed with a pitch angle of region 2 that is not zero."""
+        prob = self.powercurve(
+            control_pitch=3.0,
+            min_pitch_limit=3.0,
+            peak_thrust_shaving=1.0,
+            max_allowable_blade_tip_speed=200.0,
+        )
+        i = np.argmin(np.abs(prob["V"] - prob["rated_V"]))
+        self.assertEqual(prob["pitch"][i], 3.0)
+        npt.assert_allclose(prob["P"][i], prob["rated_power"][0], rtol=1e-4)
+        self.assertAlmostEqual(prob["P"][-1] / prob["rated_power"][0], 1.0, 4)
+
     def testRegulationTrajectory_reindex(self):
         prob = om.Problem(reports=False)
 

@@ -3110,7 +3110,7 @@ class Mooring(om.Group):
 
 # Names in MoorPy of the types of lines in windIO
 LINE_MATERIALS = {"chain": "chain", "chain_stud": "chain_studlink", "nylon": "nylon", "polyester": "polyester", "wire": "wire",
-                  "wire_wire": "wire", "wire_fiber": "wire", "iwrc": "wire"}  # fmt: skip
+                  "wire_wire": "wire", "wire_fiber": "wire", "iwrc": "wire", "hmpe": "hmpe"}  # fmt: skip
 
 
 class MooringProperties(ExplicitComponent):

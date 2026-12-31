@@ -54,6 +54,14 @@ class TestRelativeJoints(unittest.TestCase):
         prob.run_model()
         return prob["joints_xyz"]
 
+    def test_input_is_kept(self):
+        """The component does not change its input, so that a second run gives the same positions."""
+        options = make_floating_init_options(["a", "b"], [False, False], ["origin", "a"], [None, [0, 1, 2]])
+        x, y = {"location": np.arange(6.0).reshape((2, 3))}, {"joints_xyz": np.zeros((2, 3))}
+        for _ in range(2):
+            AggregateJoints(floating_init_options=options).compute(x, y)
+            np.testing.assert_array_equal(y["joints_xyz"], [[0.0, 1.0, 2.0], [3.0, 5.0, 7.0]])
+
     def test_single_relative_cylindrical_joint(self):
         """
         anchor1 is relative to col_keel in the radial dimension only.
