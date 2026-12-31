@@ -59,6 +59,15 @@ class TestRegression(unittest.TestCase):
         npt.assert_almost_equal(wt_opt['drivetrain.uptilt'][0], 6.)
         npt.assert_almost_equal(wt_opt['drivetrain.overhang'][0], 12.0313)
         npt.assert_almost_equal(wt_opt['drivetrain.distance_tt_hub'][0], 5.614)
+
+        # The tower gets the mass and the loads of the RNA
+        mass = 69360.0 + 675175.0 + wt_opt["rotorse.mass_all_blades"][0]
+        npt.assert_allclose(wt_opt["towerse.rna_mass"][0], mass)
+        self.assertLess(wt_opt["towerse.rna_cg"][0], -4.528)
+        F = wt_opt["towerse.tower.rna_F"][:, 0]
+        thrust = wt_opt["rotorse.rs.aero_hub_loads.Fhub"][0]
+        npt.assert_allclose(F[0], thrust, rtol=0.05)
+        npt.assert_allclose(F[2], -mass * 9.80665, rtol=0.05)
         
 if __name__ == "__main__":
     unittest.main()

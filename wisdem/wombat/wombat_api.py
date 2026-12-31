@@ -1,5 +1,8 @@
 """Provides WISDEM's WOMBAT API."""
 
+from copy import deepcopy
+from uuid import uuid4
+
 import openmdao.api as om
 from wombat import Simulation
 from wombat.core.library import DEFAULT_DATA, load_yaml, load_weather
@@ -667,7 +670,9 @@ class WombatWisdem(om.ExplicitComponent):
 
     def create_layout(self, inputs, outputs, discrete_inputs, discrete_outputs):
         """Creates the WOMBAT layout DataFrame from the ORBIT outputs."""
-        layout = discrete_inputs["layout"]
+        layout = discrete_inputs["layout"].copy()
+        # In whole meters: even rounding errors, which depend on the computer, change the order of the simulated events
+        layout[["longitude", "latitude"]] = layout[["longitude", "latitude"]].astype(float).round()
         layout[["type", "subassembly", "upstream_cable"]] = ["turbine", "base_turbine", "base_array"]
         layout.loc[layout.id.isin(layout.substation_id), ["type", "subassembly", "upstream_cable"]] = [
             "substation",
@@ -680,7 +685,12 @@ class WombatWisdem(om.ExplicitComponent):
         """Creates the WOMBAT configuration file."""
 
         scenario = self.options["scenario"]
-        config = self._wombat_config
+        # The next lines change the costs of the defaults, so that every evaluation needs its own copy
+        weather = self._wombat_config["weather"]
+        config = deepcopy({k: v for k, v in self._wombat_config.items() if k != "weather"})
+        config["weather"] = weather
+        # WOMBAT names its log files after the project and the time in seconds
+        config["name"] = f"{config['name']}_{uuid4().hex}"
         config["layout"] = self.create_layout(inputs, outputs, discrete_inputs, discrete_outputs)
         config["workday_start"] = discrete_inputs["workday_start"]
         config["workday_end"] = discrete_inputs["workday_end"]
@@ -690,10 +700,6 @@ class WombatWisdem(om.ExplicitComponent):
         start = None if start == "None" else start
         if start is not None:
             config["maintenance_start"] = f'{start}/{config["start_year"]}'
-
-        start = discrete_inputs["non_operational_start"]
-        start = None if start == "None" else start
-        config["non_operational_start"] = start
 
         start = discrete_inputs["non_operational_start"]
         start = None if start == "None" else start

@@ -23,6 +23,7 @@ Fatigue uses supplied damage equivalent moments, which are converted to stress f
 Using the stress, and inputs for the number of cycles and slope of the S-N curve allows for a damage calculation.
 
 Computation of drag loads is done assuming drag over a smooth circular cylinder as a function of Reynolds number :cite:`Roshko`.
+With a geometry yaml file, the tower uses the drag coefficients of the file (``cd`` in the ``outer_shape`` of the tower) instead.  Negative values select the coefficients that depend on the Reynolds number.
 Wave drag loads are computed using Morrison's equation.
 Morrison's equation predicts the hydrodynamic loads on a cylinder with three terms.
 These terms correspond to a drag force and the inertial forces due to wave motion and cylinder motion.
@@ -33,9 +34,13 @@ With that assumption the two remaining forces per unit length are given as
 
 .. math:: {{F_d}^\prime_{max}} = \frac{1}{2} \rho_{water} U_{current}^2 c_d  d
 
+The inertia coefficient is :math:`c_m = 1 + c_a`.  The added mass coefficient :math:`c_a` (``ca_usr``) is 1 by default, so that :math:`c_m = 2`.  The diffraction of waves by monopiles with a large diameter relative to the wave length, which reduces :math:`c_m`, is not included.
+
 The calculation of the resulting drag is separated from the actual velocity distributions, which are handled in the commonse.environment module.
 The environment model provides default implementations for power-law wind profiles, logarithmic-law wind profiles, and linear wave theory.
-A textbook model is used for soil stiffness properties :cite:`Arya1979`.
+Without the option :code:`soil_springs`, all nodes from the tip of the monopile to the sea floor are fixed.
+With it, the soil acts sideways as a bed of springs along the embedded pile (Winkler foundation) with a stiffness per length of pile of :math:`2 E_s`, where :math:`E_s = 2 G (1 + \nu)` with the shear modulus :math:`G` and Poisson's ratio :math:`\nu` of the soil.
+A single vertical and a single torsional spring at the tip of the pile stand for the whole pile, with the stiffness from a textbook model :cite:`Arya1979`.
 
 .. bibliography:: ../../references.bib
    :filter: docname in docnames

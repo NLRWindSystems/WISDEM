@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 
 import pytest
+import yaml
+from numpy.testing import assert_allclose
 
 import wisdem.inputs as sch
 from wisdem.glue_code.runWISDEM import run_wisdem
@@ -33,11 +35,11 @@ def test_5MW():
 
     assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(23.8931681739, abs=0.01)
     assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
-        16485.0072740210, abs=0.01
+        16485.735184961, abs=0.01
     )  # new value: improved interpolation
-    assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(54.07483619479791, abs=0.1)
-    assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(4.4785104986, abs=0.1)
-    assert wt_opt["towerse.z_param"][-1] == pytest.approx(87.7, abs=0.01)
+    assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(53.90308152884386, abs=0.1)
+    assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(4.448203, abs=0.1)
+    assert wt_opt["towerse.z_param"][-1] == pytest.approx(87.6, abs=0.01)
 
 
 @pytest.mark.parametrize("model_file", ["modeling_options_iea15.yaml"])
@@ -52,7 +54,7 @@ def test_15MW(no_wombat_model_file, subtests):
         assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
             68233.0936092383, abs=1
         )  # new value: improved interpolation
-        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(73.16050426430054, abs=1.0)
+        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(71.48950264544935, abs=1.0)
         assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(25.98145796253223, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(144.386, abs=0.001)
 
@@ -77,18 +79,48 @@ def test_3p4MW(no_wombat_model_file, subtests):
     with subtests.test("Check WOMBAT-based OpEx effects on LCOE"):
         assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(13.591140338759166, abs=0.1)
         assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
-            14534.711602944584, abs=0.1
+            14534.846097224, abs=0.1
         )  # new value: improved interpolation
-        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(36.66569502755669, abs=0.1)
-        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(8.031667548036724, abs=0.1)
-        assert wt_opt["towerse.z_param"][-1] == pytest.approx(108.0, abs=0.001)
+        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(36.94202026, abs=0.1)
+        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(8.031667, abs=0.1)
+        assert wt_opt["towerse.z_param"][-1] == pytest.approx(107.563, abs=0.001)
 
     wt_opt, _, _ = run_wisdem(fname_wt_input, no_wombat_model_file, fname_analysis_options)
     with subtests.test("Check fixed assumption OpEx effects on LCOE"):
         assert wt_opt["rotorse.rp.AEP"][0] * 1.0e-6 == pytest.approx(13.591140338759166, abs=0.1)
         assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
-            14534.711602944584, abs=0.1
+            14534.846097224, abs=0.1
         )  # new value: improved interpolation
-        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(39.62144631809757, abs=0.1)
-        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(8.031667548036724, abs=0.1)
-        assert wt_opt["towerse.z_param"][-1] == pytest.approx(108.0, abs=0.001)
+        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(39.68918621833398, abs=0.1)
+        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(8.031667, abs=0.1)
+        assert wt_opt["towerse.z_param"][-1] == pytest.approx(107.563, abs=0.001)
+
+
+@pytest.mark.parametrize("model_file", ["modeling_options_iea15.yaml"])
+def test_downwind(no_wombat_model_file, tmp_path):
+    """The same rotor on the other side of the tower is a mirror image."""
+    turbine = yaml.safe_load((test_dir / "IEA-15-240-RWT.yaml").read_text())
+    turbine["assembly"]["rotor_orientation"] = "Downwind"
+    prebend = turbine["components"]["blade"]["reference_axis"]["x"]
+    prebend["values"] = [-x for x in prebend["values"]]
+    fname_downwind = tmp_path / "downwind.yaml"
+    fname_downwind.write_text(yaml.safe_dump(turbine))
+
+    up, _, _ = run_wisdem(test_dir / "IEA-15-240-RWT.yaml", no_wombat_model_file, fname_analysis_options)
+    down, _, _ = run_wisdem(str(fname_downwind), no_wombat_model_file, fname_analysis_options)
+
+    # The aerodynamics are the same, seen from above
+    assert_allclose(down["rotorse.rp.AEP"], up["rotorse.rp.AEP"], rtol=1e-6)
+    side = [1.0, 1.0, -1.0]
+    assert_allclose(down["rotorse.rs.aero_hub_loads.Fhub"], up["rotorse.rs.aero_hub_loads.Fhub"] * side, rtol=1e-6)
+    assert_allclose(down["rotorse.rs.aero_hub_loads.Mhub"], up["rotorse.rs.aero_hub_loads.Mhub"] * side, rtol=1e-6)
+
+    # So are the places of the masses
+    assert_allclose(down["drivese.blades_cm"], up["drivese.blades_cm"], rtol=1e-6)
+    assert_allclose(down["drivese.rna_cm"][0], -up["drivese.rna_cm"][0], rtol=2e-3)
+    assert_allclose(down["drivese.rna_cm"][2], up["drivese.rna_cm"][2], rtol=2e-3)
+    assert_allclose(down["tcons.blade_tip_tower_clearance"], up["tcons.blade_tip_tower_clearance"], rtol=1e-6)
+
+    # The centrifugal loads relieve the blades, and the wind bends them away from the tower
+    assert abs(down["rotorse.rs.frame.root_M"][1]) < 0.9 * abs(up["rotorse.rs.frame.root_M"][1])
+    assert up["tcons.tip_deflection_ratio"][0] > 0.0 > down["tcons.tip_deflection_ratio"][0]

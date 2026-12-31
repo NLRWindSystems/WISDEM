@@ -58,19 +58,25 @@ cd_pt = [
 # This assumes that the CD only depends on the aspect ratio
 # No consideration on the KC number and Reynolds (assuming it's not sensitive to Re bc of sharp corners)
 AR_pt = [
-    2.0,
+    0.5,
     1,
-    0.5
+    2.0
 ]
 
 cd_AR_pt = [
-    2.2,
+    1.4,
     2.0,
-    1.4
+    2.2
 ]
+
+# Added mass of rectangles, which only depends on the aspect ratio (depth along the flow / width across it)
+# Reference: Brennen, An Internet Book on Fluid Dynamics
+AR_ca_pt = [0, 0.025, 0.111, 0.298, 0.676, 1.478, 3.555, 9.007, 40.03]
+ca_AR_pt = [1.0, 1.05, 1.16, 1.29, 1.42, 1.65, 2.0, 2.5, 3.5]
 
 drag_spline = Akima(np.log10(Re_pt), cd_pt, delta_x=0.0)  # exact akima because control points do not change
 drag_AR_spline = Akima(AR_pt, cd_AR_pt, delta_x=0.0)  # exact akima because control points do not change
+ca_AR_spline = Akima(AR_ca_pt, ca_AR_pt, delta_x=0.0)  # exact akima because control points do not change
 
 
 def cylinderDrag(Re):
@@ -116,9 +122,47 @@ def rectangular_cylinderDrag(AR):
     cd = np.zeros_like(AR)
     dcd_dAR = np.zeros_like(AR)
     idx = AR > 0
-    cd[idx], dcd_dAR[idx], _, _ = drag_AR_spline.interp(AR)
+    cd[idx], dcd_dAR[idx], _, _ = drag_AR_spline.interp(AR[idx])
 
     return cd, dcd_dAR
+
+
+def rectangular_Ca(AR):
+    """Added mass coefficient for a rectangular cylinder.
+
+    Parameters
+    ----------
+    AR : array_like
+        Aspect ratio (depth along the flow / width across it)
+
+    Returns
+    -------
+    ca : array_like
+        Added mass relative to that of a circle with the width as its diameter
+    dca_dAR : array_like
+        Derivative with respect to the aspect ratio
+
+    """
+
+    ca = np.zeros_like(AR)
+    dca_dAR = np.zeros_like(AR)
+    idx = AR > 0
+    ca[idx], dca_dAR[idx], _, _ = ca_AR_spline.interp(AR[idx])
+
+    return ca, dca_dAR
+
+
+def circle_inertia_coefficient(ca_usr):
+    """Inertia coefficient of Morison's equation, 1 + the added mass coefficient, which is 1 by default."""
+    return 2.0 if np.any(ca_usr < 0.0) else 1.0 + ca_usr
+
+
+def rectangle_inertia_area(depth, width, ca_usr):
+    """Area of the displaced water and the added mass of a rectangle, for flow along its depth."""
+    if np.any(ca_usr < 0.0):
+        ca, _ = rectangular_Ca(depth / width)
+        return depth * width + ca * 0.25 * np.pi * width**2
+    return (1.0 + ca_usr) * depth * width
 
 
 # -----------------
@@ -587,8 +631,8 @@ class CylinderWaveDrag(om.ExplicitComponent):
         water density
     mu_water : float, [kg/(m*]
         dynamic viscosity of water
-    ca_usr : float
-        added mass coefficient
+    ca_usr : numpy array[nPoints]
+        User input added mass coefficient.  The inertia force uses 1 + ca_usr.  The default with negative values is 1
     cd_usr : float
         User input drag coefficient to override Reynolds number based one
 
@@ -677,13 +721,9 @@ class CylinderWaveDrag(om.ExplicitComponent):
             Re = 1.0
             dcd_dRe = 0.0
 
-        if np.any(inputs["ca_usr"] < 0.0):
-            ca = 1.0
-        else:
-            ca = inputs["ca_usr"]
-
         # inertial and drag forces
-        Fi = rho * ca * math.pi / 4.0 * d**2 * inputs["A"]  # Morrison's equation
+        cm = circle_inertia_coefficient(inputs["ca_usr"])
+        Fi = rho * cm * math.pi / 4.0 * d**2 * inputs["A"]  # Morrison's equation
         Fd = q * cd * d
         Fp = Fi + Fd
 
@@ -727,54 +767,13 @@ class CylinderWaveDrag(om.ExplicitComponent):
         outputs["waveLoads_beta"] = beta
 
     def compute_partials(self, inputs, J):
-        # wlevel = inputs['wlevel']
-        # if wlevel > 0.0: wlevel *= -1.0
-
         rho = inputs["rho_water"]
-        U = inputs["U"]
-        # U0 = inputs['U0']
-        d = inputs["d"]
-        # zrel= inputs['z']-wlevel
-        mu = inputs["mu_water"]
         beta = inputs["beta_wave"]
-        # beta0 = inputs['beta0']
+        inertia = rho * circle_inertia_coefficient(inputs["ca_usr"]) * math.pi / 4.0 * inputs["d"] ** 2
 
-        # dynamic pressure
-        q = 0.5 * rho * U**2
-        # q0= 0.5*rho*U0**2
-
-        # Reynolds number and drag
-        if np.any(inputs["cd_usr"] < 0.0):
-            cd = inputs["cd_usr"] * np.ones_like(d)
-            Re = 1.0
-            dcd_dRe = 0.0
-        else:
-            Re = rho * U * d / mu
-            cd, dcd_dRe = cylinderDrag(Re)
-
-        if np.any(inputs["ca_usr"] < 0.0):
-            ca = 1.0
-        else:
-            ca = inputs["ca_usr"]
-
-        # derivatives
-        dq_dU = rho * U
-        const = (dq_dU * cd + q * dcd_dRe * rho * d / mu) * d
-        dPx_dU = const * cosd(beta)
-        dPy_dU = const * sind(beta)
-
-        const = (cd + dcd_dRe * Re) * q + rho * ca * math.pi / 4.0 * 2 * d * inputs["A"]
-        dPx_dd = const * cosd(beta)
-        dPy_dd = const * sind(beta)
-
-        const = rho * ca * math.pi / 4.0 * d**2
-        dPx_dA = const * cosd(beta)
-        dPy_dA = const * sind(beta)
-
-        J["waveLoads_Px", "A"] = dPx_dA
-        J["waveLoads_Py", "A"] = dPy_dA
-        J["waveLoads_qdyn", "U"] = dq_dU
-        J["waveLoads_pt", "U"] = dq_dU
+        J["waveLoads_Px", "A"] = inertia * cosd(beta)
+        J["waveLoads_Py", "A"] = inertia * sind(beta)
+        J["waveLoads_qdyn", "U"] = J["waveLoads_pt", "U"] = rho * np.abs(inputs["U"])
 
 
 class RectangularCylinderWaveDrag(om.ExplicitComponent):
@@ -801,8 +800,9 @@ class RectangularCylinderWaveDrag(om.ExplicitComponent):
         water density
     mu_water : float, [kg/(m*]
         dynamic viscosity of water
-    cax, cay : float
-        mass coefficient
+    ca_usr, cay_usr : numpy array[nPoints]
+        User input added mass coefficients along x and y, relative to the mass of the displaced water.  The inertia forces
+        use 1 + ca_usr and 1 + cay_usr.  With negative values the added mass depends on the aspect ratio
     cd_usr : float
         User input drag coefficient to override Reynolds number based one
 
@@ -902,27 +902,13 @@ class RectangularCylinderWaveDrag(om.ExplicitComponent):
             cdy = inputs["cdy_usr"]
 
 
-        if np.any(inputs["ca_usr"] < 0.0):
-            # TODO: add the correct internal calculation
-            cax = 2.0
-        else:
-            cax = inputs["ca_usr"]
-
-        if np.any(inputs["cay_usr"] < 0.0):
-            # TODO: add the correct internal calculation
-            cay = 2.0
-        else:
-            cay = inputs["cay_usr"]
-
-
-        # inertial and drag forces
-        Fix = rho * cax * a * b * inputs["A"] * cosd(beta)  # Morrison's equation
-        Fiy = rho * cay * a * b * inputs["A"] * sind(beta) # Morrison's equation
-        
+        # inertial forces with Morison's equation
+        Fix = rho * rectangle_inertia_area(a, b, inputs["ca_usr"]) * inputs["A"] * cosd(beta)
+        Fiy = rho * rectangle_inertia_area(b, a, inputs["cay_usr"]) * inputs["A"] * sind(beta)
 
         # components of distributed loads
         Px = qx * cdx * b + Fix
-        Py =  qy * cdy * b + Fiy
+        Py = qy * cdy * a + Fiy
         Pz = 0.0 * q
 
         # pack data
@@ -935,94 +921,14 @@ class RectangularCylinderWaveDrag(om.ExplicitComponent):
         outputs["waveLoads_beta"] = beta
 
     def compute_partials(self, inputs, J):
-        # wlevel = inputs['wlevel']
-        # if wlevel > 0.0: wlevel *= -1.0
-
         rho = inputs["rho_water"]
-        U = inputs["U"]
-        # U0 = inputs['U0']
-        a = inputs["a"]
-        b = inputs["b"]
-        # zrel= inputs['z']-wlevel
-        mu = inputs["mu_water"]
         beta = inputs["beta_wave"]
-        # beta0 = inputs['beta0']
+        a, b = inputs["a"], inputs["b"]
 
-        # dynamic pressure
-        q = 0.5 * rho * U * np.abs(U)
-        if U > 0:
-            dq_dU = rho*U
-        else:
-            dq_dU = - rho*U
-    
-        dqx_dU = dq_dU * cosd(beta) * np.abs(cosd(beta))
-        dqy_dU = dq_dU * sind(beta) * np.abs(sind(beta))
+        J["waveLoads_Px", "A"] = rho * rectangle_inertia_area(a, b, inputs["ca_usr"]) * cosd(beta)
+        J["waveLoads_Py", "A"] = rho * rectangle_inertia_area(b, a, inputs["cay_usr"]) * sind(beta)
+        J["waveLoads_qdyn", "U"] = J["waveLoads_pt", "U"] = rho * np.abs(inputs["U"])
 
-        # Aspect ratio and drag
-        if np.any(inputs["cd_usr"] < 0.0):
-            ARx = b/a
-            dARx_da = -1/a**2
-            dARx_db = 1/a
-            cdx, dcdx_dARx = rectangular_cylinderDrag(ARx)
-        else:
-            # 
-            cdx = inputs["cd_usr"]
-            ARx = 1.0
-            dcdx_dARx = 0.0
-
-        if np.any(inputs["cdy_usr"] < 0.0):
-            ARy = a/b
-            dARy_da = 1/b
-            dARy_db = -1/b**2
-            cdy, dcdy_dARy = rectangular_cylinderDrag(ARy)
-        else:
-            # 
-            cdy = inputs["cdy_usr"]
-            ARy = 1.0
-            dcdy_dARy = 0.0
-
-        if np.any(inputs["ca_usr"] < 0.0):
-        # TODO: add the correct internal calculation
-            cax = 2.0
-        else:
-            cax = inputs["ca_usr"]
-
-        if np.any(inputs["cay_usr"] < 0.0):
-        # TODO: add the correct internal calculation
-            cay = 2.0
-        else:
-            cay = inputs["cay_usr"]
-
-        # inertial and drag forces
-        # Fix = rho * inputs["cmx"] * a * b * inputs["A"] * cosd(beta)  # Morrison's equation
-        # Fiy = rho * inputs["cmy"] * a * b * inputs["A"] * sind(beta) # Morrison's equation
-        
-
-        # components of distributed loads
-        # Px = qx * cdx * b + Fix
-        # Py =  qy * cdy * b + Fiy
-        # Pz = 0.0 * q
-            
-        dFix_da = rho * cax * b * inputs["A"] * cosd(beta)
-        dFix_db = rho * cax * a * inputs["A"] * cosd(beta)
-        dFiy_da = rho * cay * b * inputs["A"] * sind(beta)
-        dFiy_db = rho * cay * a * inputs["A"] * sind(beta)
-
-        dPx_dU = dqx_dU * cdx * b
-        dPy_dU = dqy_dU * cdy * a
-
-        dPx_da = q * b * (dcdx_dARx * dARx_da) + dFix_da
-        dPx_db = q * b * (dcdx_dARx * dARx_db) + dFix_db
-        dPy_da = q * b * (dcdy_dARy * dARy_da) + dFiy_da
-        dPy_db = q * b * (dcdy_dARy * dARy_db) + dFiy_db
-
-        dPx_dA = rho * cax * a * b * cosd(beta)
-        dPy_dA = rho * cay * a * b * cosd(beta)
-
-        J["waveLoads_Px", "A"] = dPx_dA
-        J["waveLoads_Py", "A"] = dPy_dA
-        J["waveLoads_qdyn", "U"] = dq_dU
-        J["waveLoads_pt", "U"] = dq_dU
 
 # ___________________________________________#
 

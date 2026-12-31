@@ -936,7 +936,7 @@ components:
     drivetrain:
         outer_shape:
             uptilt: 4.999629720311564
-            distance_tt_hub: 2.3
+            distance_tt_hub: 2.4
             overhang: 5.0
         gearbox:
             gear_ratio: 96

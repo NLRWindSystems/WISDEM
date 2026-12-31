@@ -12,64 +12,11 @@ import wisdem.commonse.utilization_dnvgl as util_dnvgl
 import wisdem.commonse.utilization_eurocode as util_euro
 import wisdem.commonse.utilization_constraints as util_con
 from wisdem.commonse import eps, gravity
-from wisdem.commonse.wind_wave_drag import CylinderEnvironment
-from wisdem.commonse.akima import Akima
+from wisdem.commonse.wind_wave_drag import CylinderEnvironment, rectangular_Ca
 
 NULL = -9999
 MEMMAX = 200
 NREFINE_DEFAULT = 1
-
-# For rectangular
-# This assumes that the Ca only depends on the aspect ratio
-# Reference Brennen An internet bool on fluid dynamics
-AR_pt = [
-    0,
-    0.025,
-    0.111,
-    0.298,
-    0.676,
-    1.478,
-    3.555,
-    9.007,
-    40.03
-]
-
-ca_AR_pt = [
-    1.0,
-    1.05,
-    1.16,
-    1.29,
-    1.42,
-    1.65,
-    2.0,
-    2.5,
-    3.5
-]
-
-ca_AR_spline = Akima(AR_pt, ca_AR_pt, delta_x=0.0)  # exact akima because control points do not change
-
-
-def rectangular_Ca(AR):
-    """Drag coefficient for a rectangular cylinder.
-
-    Parameters
-    ----------
-    AR : array_like
-        Aspect ratio
-
-    Returns
-    -------
-    ca : array_like
-        drag coefficient (normalized by frontal project area)
-
-    """
-
-    ca = np.zeros_like(AR)
-    dca_dAR = np.zeros_like(AR)
-    idx = AR > 0
-    ca[idx], dca_dAR[idx], _, _ = ca_AR_spline.interp(AR)
-
-    return ca, dca_dAR
 
 def make_float(x):
     #return x if isinstance(x, float) else float(x[0])
@@ -153,6 +100,13 @@ def I_cyl(r_i, r_o, h, m):
     Ixx = Iyy = (m / 12.0) * (3.0 * (r_i**2.0 + r_o**2.0) + h**2.0)
     J0 = 0.5 * m * (r_i**2.0 + r_o**2.0)
     return np.c_[Ixx, Iyy, J0, np.zeros((n, 3))]
+
+
+def mixture(x, f):
+    """Mean of the upper and lower bound of a mixture with the volume fractions f.  The lower bound is zero if a layer is."""
+    zero = x == 0.0
+    lower = np.where(np.any(zero, axis=0), 0.0, 1.0 / np.sum(f / np.where(zero, 1.0, x), axis=0))
+    return 0.5 * (np.sum(f * x, axis=0) + lower)
 
 
 class DiscretizationYAML(om.ExplicitComponent):
@@ -379,7 +333,7 @@ class DiscretizationYAML(om.ExplicitComponent):
         if s1 > 0:
             icheck = np.where(s_param < s1 - 1e-3)[0][-1]
             s_param = np.r_[
-                s_param[: (icheck + 1)], np.flipud(np.linspace(s1, s_param[icheck], n_height - icheck - 1)), 1.0
+                s_param[:icheck], np.flipud(np.linspace(s1, s_param[icheck], n_height - icheck - 1)), 1.0
             ]
 
         outputs["s"] = s_param
@@ -467,12 +421,12 @@ class DiscretizationYAML(om.ExplicitComponent):
         vol_frac = twall / twall.sum(axis=0)[np.newaxis, :]
 
         # Average of upper and lower bounds
-        E_param = 0.5 * np.sum(vol_frac * E_param, axis=0) + 0.5 / np.sum(vol_frac / E_param, axis=0)
-        G_param = 0.5 * np.sum(vol_frac * G_param, axis=0) + 0.5 / np.sum(vol_frac / G_param, axis=0)
-        sigy_param = 0.5 * np.sum(vol_frac * sigy_param, axis=0) + 0.5 / np.sum(vol_frac / sigy_param, axis=0)
-        sigu_param = 0.5 * np.sum(vol_frac * sigu_param, axis=0) + 0.5 / np.sum(vol_frac / sigu_param, axis=0)
-        m_param = 0.5 * np.sum(vol_frac * m_param, axis=0) + 0.5 / np.sum(vol_frac / m_param, axis=0)
-        A_param = 0.5 * np.sum(vol_frac * A_param, axis=0) + 0.5 / np.sum(vol_frac / A_param, axis=0)
+        E_param = mixture(E_param, vol_frac)
+        G_param = mixture(G_param, vol_frac)
+        sigy_param = mixture(sigy_param, vol_frac)
+        sigu_param = mixture(sigu_param, vol_frac)
+        m_param = mixture(m_param, vol_frac)
+        A_param = mixture(A_param, vol_frac)
 
         # Store values
         outputs["E"] = E_param
@@ -522,7 +476,7 @@ class DiscretizationYAML(om.ExplicitComponent):
         ax_load2stress = np.zeros([n_height - 1, 6])
         sh_load2stress = np.zeros([n_height - 1, 6])
         if cross_section_xz == 0.0:
-            breakpoint()
+            raise ValueError("The member has no wall thickness")
         ax_load2stress[:, 0] = 1.0 / cross_section_xz
         ax_load2stress[:, 1] = 1.0 / cross_section_xz
         ax_load2stress[:, 2] = 1.0 / isection.Area
@@ -1217,8 +1171,8 @@ class MemberComplex(om.ExplicitComponent):
         self.add_output("ballast_z_cg", 0.0, units="m")
         self.add_output("ballast_I_base", np.zeros(6), units="kg*m**2")
         self.add_output("variable_ballast_capacity", 0.0, units="m**3")
-        self.add_output("variable_ballast_Vpts", val=np.zeros(10), units="m**3")
-        self.add_output("variable_ballast_spts", val=np.zeros(10))
+        self.add_output("variable_ballast_Vpts", val=np.zeros(10 * max(n_ball, 1)), units="m**3")
+        self.add_output("variable_ballast_spts", val=np.zeros(10 * max(n_ball, 1)))
         self.add_output("constr_ballast_capacity", np.zeros(n_ball))
 
         self.add_output("total_mass", 0.0, units="kg")
@@ -1909,6 +1863,7 @@ class MemberComplex(om.ExplicitComponent):
         s_end = s_ballast[:, 0].copy()
         z_cg = np.zeros(n_ballast)
         V_avail = np.zeros(n_ballast)
+        variable = []  # points along the member and volumes between them, for each space with variable ballast
         for k in range(n_ballast):
             # Find geometry of the ballast space
             sinterp = np.linspace(s_ballast[k, 0], s_ballast[k, 1], npts)
@@ -1951,9 +1906,9 @@ class MemberComplex(om.ExplicitComponent):
                     I_temp += Icg + V_pts[ii] * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
                 I_ballast += rho_ballast[k] * util.unassembleI(I_temp)
             else:
-                outputs["variable_ballast_capacity"] = V_avail[k]
-                outputs["variable_ballast_Vpts"] = np.cumsum(np.r_[0, V_pts])
-                outputs["variable_ballast_spts"] = sinterp
+                variable.append((sinterp, V_pts))
+        if variable:
+            self.join_variable_ballast(variable, outputs)
 
         # Save permanent ballast mass and variable height
         outputs["ballast_mass"] = m_ballast.sum()
@@ -1992,6 +1947,7 @@ class MemberComplex(om.ExplicitComponent):
         s_end = s_ballast[:, 0].copy()
         z_cg = np.zeros(n_ballast)
         V_avail = np.zeros(n_ballast)
+        variable = []  # points along the member and volumes between them, for each space with variable ballast
         for k in range(n_ballast):
             # Find geometry of the ballast space
             sinterp = np.linspace(s_ballast[k, 0], s_ballast[k, 1], npts)
@@ -2041,9 +1997,9 @@ class MemberComplex(om.ExplicitComponent):
                     I_temp += Icg + V_pts[ii] * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
                 I_ballast += rho_ballast[k] * util.unassembleI(I_temp)
             else:
-                outputs["variable_ballast_capacity"] = V_avail[k]
-                outputs["variable_ballast_Vpts"] = np.cumsum(np.r_[0, V_pts])
-                outputs["variable_ballast_spts"] = sinterp
+                variable.append((sinterp, V_pts))
+        if variable:
+            self.join_variable_ballast(variable, outputs)
 
         # Save permanent ballast mass and variable height
         outputs["ballast_mass"] = m_ballast.sum()
@@ -2052,6 +2008,20 @@ class MemberComplex(om.ExplicitComponent):
         outputs["ballast_cost"] = np.dot(km_ballast, m_ballast)
         outputs["ballast_height"] = s_end - s_ballast[:, 0]
         outputs["constr_ballast_capacity"] = V_ballast / V_avail
+
+    def join_variable_ballast(self, spaces, outputs):
+        """One curve of the volume along the member for all spaces with variable ballast.  They fill up one after the other,
+        from the first joint on.  The curve ends with repeated points if there are also spaces with permanent ballast."""
+        spaces = sorted(spaces, key=lambda space: space[0][0])
+        full, s_pts, V_pts = 0.0, [], []
+        for s_space, V_space in spaces:
+            s_pts.append(s_space)
+            V_pts.append(full + np.cumsum(np.r_[0, V_space]))
+            full = V_pts[-1][-1]
+        n_more = outputs["variable_ballast_spts"].size - 10 * len(spaces) if "variable_ballast_spts" in outputs else 0
+        outputs["variable_ballast_capacity"] = full
+        outputs["variable_ballast_Vpts"] = np.concatenate(V_pts + [np.full(n_more, full)])
+        outputs["variable_ballast_spts"] = np.concatenate(s_pts + [np.full(n_more, s_pts[-1][-1])])
 
     def compute_mass_properties(self, inputs, outputs):
         # Unpack variables
@@ -2538,8 +2508,8 @@ class RectangularMemberHydro(om.ExplicitComponent):
         cax, dcax_dARx = rectangular_Ca(ARx_under)
         cay, dcay_dARx = rectangular_Ca(ARy_under)
 
-        ma_x = (0.5*(cax[:-1]+cax[1:]))*0.25*np.pi*(0.5*(b_under[:-1]+b_under[1:]))**2*dz_under
-        ma_y = (0.5*(cay[:-1]+cay[1:]))*0.25*np.pi*(0.5*(b_under[:-1]+b_under[1:]))**2*dz_under
+        ma_x = rho_water*(0.5*(cax[:-1]+cax[1:]))*0.25*np.pi*(0.5*(b_under[:-1]+b_under[1:]))**2*dz_under
+        ma_y = rho_water*(0.5*(cay[:-1]+cay[1:]))*0.25*np.pi*(0.5*(a_under[:-1]+a_under[1:]))**2*dz_under
 
         m_a[0] = np.sum(ma_x)
         m_a[1] = np.sum(ma_y)
@@ -2555,7 +2525,7 @@ class RectangularMemberHydro(om.ExplicitComponent):
             # Borrow idea from Reference: https://www.orcina.com/webhelp/OrcaFlex/Content/html/6Dbuoys,Hydrodynamicpropertiesofarectangularbox.htm
             # Make an equivalent elliptical cylinder
             # yaw added mass per unit length
-            m_a[5] = np.trapezoid(1.0/8.0*rho_water*np.pi*(a_under**2-b_under**2)**2,z_under) # A66 yaw
+            m_a[5] = np.trapezoid(1.0/128.0*rho_water*np.pi*(a_under**2-b_under**2)**2,z_under) # A66 yaw
         except AttributeError:
             m_a[3:5] = (
                 rho_water * np.trapz((z_under - z_cb) ** 2.0 * a_under * b_under, z_under)
@@ -2563,7 +2533,7 @@ class RectangularMemberHydro(om.ExplicitComponent):
             # Borrow idea from Reference: https://www.orcina.com/webhelp/OrcaFlex/Content/html/6Dbuoys,Hydrodynamicpropertiesofarectangularbox.htm
             # Make an equivalent elliptical cylinder
             # yaw added mass per unit length
-            m_a[5] = np.trapz(1.0/8.0*rho_water*np.pi*(a_under**2-b_under**2)**2,z_under) # A66 yaw
+            m_a[5] = np.trapz(1.0/128.0*rho_water*np.pi*(a_under**2-b_under**2)**2,z_under) # A66 yaw
         outputs["added_mass"] = m_a
 
 class Global2MemberLoads(om.ExplicitComponent):
@@ -2648,9 +2618,8 @@ class Global2MemberLoads(om.ExplicitComponent):
             Px_g, Py_g, Pz_g = inputs["Px_global"], inputs["Py_global"], inputs["Pz_global"]
             qdyn_g = inputs["qdyn_global"]
 
-        # Get rotation matrix that puts x along member axis
-        unit_x = np.array([1.0, 0.0, 0.0])
-        R = util.rotate_align_vectors(dxyz, unit_x)
+        # Directions of the member, the same as in Frame3DD, which takes these loads
+        R = util.member_axes(dxyz)
         P_local = R @ np.c_[Px_g, Py_g, Pz_g].T
 
         # Store local loads
@@ -2832,7 +2801,6 @@ class CylinderPostFrame(om.ExplicitComponent):
         self.add_input("section_rho", np.zeros(n_full - 1), units="kg/m**3")
         self.add_input("section_E", np.zeros(n_full - 1), units="Pa")
         self.add_input("section_G", np.zeros(n_full - 1), units="Pa")
-        self.add_input("section_L", np.zeros(n_full - 1), units="m")
 
         # Processed Frame3DD/OpenFAST outputs
         self.add_input("cylinder_Fz", val=np.zeros((n_full - 1, n_dlc)), units="N")

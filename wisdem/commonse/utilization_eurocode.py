@@ -427,287 +427,48 @@ def _buckling_reduction_factor(alpha, beta, eta, lambda_0, lambda_bar):
 
 class memberBuckling:
     """
-    class for calculating member buckling based on EN 1993 1-1
+    Buckling of members with a thin-walled rectangular section under compression and bending about both axes, from
+    EN 1993-1-1, 6.3.3 and Annex A, for elastic cross sections (class 3).
 
+    Side a is along x and side b along y.  Moments are taken as uniform along the member, which is on the safe side.
     """
 
-    def __init__(
-        self,
-        a,
-        b,
-        l,
-        A,
-        Ixx,
-        Iyy,
-        Fz,
-        Mx,
-        My,
-        I_T,
-        E=200e9,
-        G=79.3e9,
-        sigma_y=345e6,
-        gamma_m=1.1,
-        kw=0.5,
-        Iw=0,
-        k=0.5,
-        **kwargs,
-    ):
+    def __init__(self, a, b, t, l, A, Ixx, Iyy, E=200e9, G=79.3e9, sigma_y=345e6, gamma_m=1.1, k=0.5, alpha_imperf=0.49):
         """
-        create an instance of memberBuckling
-
-        Args:
-            l   (np.array): section length
-            A   (np.array): Areas of rectangular member section
-            Ixx (np.array): Moment of inertia x
-            Iyy (np.array): Moment of inertia y
-            IT (float): St Venent torsional constant
-            kw (float): factor allowing for end constraint, default to full fixity 0.5
-            E   (float): Isotropic Young's modulus [Pa]. Defaults to 200e9.
-            G   (float, optional): Shear modulus [Pa]. Defaults to 79.3e9.
-            sigma_y (float): Yield strength [Pa]. Defaults to 345e6.
-            gamma_m (float, optional): Partial factor for resistance of members to instability. Defaults to 1.1 by DNVGL.
+        Parameters
+        ----------
+        a, b, t : side lengths and wall thickness (m)
+        l : length of the member (m)
+        A, Ixx, Iyy : area and moments of inertia of the section
+        E, G, sigma_y : Young's modulus, shear modulus and yield strength (Pa)
+        gamma_m : partial factor for the resistance to instability
+        k : buckling length over member length, 0.5 with both ends clamped
+        alpha_imperf : imperfection factor
         """
-        self.a = a
-        self.b = b
-        self.A = A
-        self.Ixx = Ixx
-        self.Iyy = Iyy
-        self.Fz = Fz
-        self.Mx = Mx
-        self.My = My
-        self.E = E
-        self.l = l
-        self.I_T = I_T
-        self.Iw = Iw
-        self.k = k
-        self.kw = kw
-        self.G = G
-        self.sigma_y = sigma_y
-        self.gamma_m = gamma_m
+        Wx, Wy = 2.0 * Ixx / b, 2.0 * Iyy / a
+        self.N_rd, self.Mx_rd, self.My_rd = (v * sigma_y / gamma_m for v in (A, Wx, Wy))
+        self.Ncrx, self.Ncry = (np.pi**2 * E * I / (k * l) ** 2 for I in (Ixx, Iyy))
+        self.Chi_x, self.Chi_y = (self._reduction_factor(np.sqrt(A * sigma_y / N), alpha_imperf) for N in (self.Ncrx, self.Ncry))
 
-        self.k = 0.5 # factor due to end constraint
-        # The design mormal force is compression
-        self.Ned = Fz # Might need to do Fz[:-1]-Fz[1:] as axial loads
+        # Lateral-torsional buckling: bending about one axis with buckling about the other one, and no warping stiffness
+        t = np.minimum(t, 0.5 * np.minimum(a, b))  # solid sections, such as bulkheads
+        I_T = 2.0 * t * (a - t) ** 2 * (b - t) ** 2 / (a + b - 2.0 * t)
+        Mcrx, Mcry = (np.sqrt(N * G * I_T) for N in (self.Ncry, self.Ncrx))
+        self.Chi_LTx, self.Chi_LTy = (
+            self._reduction_factor(np.sqrt(W * sigma_y / M), alpha_imperf) for W, M in ((Wx, Mcrx), (Wy, Mcry))
+        )
 
-        # Elastic section modulus =  ratio of the second moment of area and the distance from the neutral axis
-        # to any given fiber
-        self.Welx = self.Ixx/(self.a/2)
-        self.Wely = self.Iyy/(self.b/2)
+    @staticmethod
+    def _reduction_factor(slenderness, alpha_imperf):
+        Phi = 0.5 * (1.0 + alpha_imperf * (slenderness - 0.2) + slenderness**2)
+        return np.minimum(1.0 / (Phi + np.sqrt(Phi**2 - slenderness**2)), 1.0)
 
-        # gyration radius
-        self.ix = np.sqrt((self.Ixx/self.A))
-        self.iy = np.sqrt((self.Iyy/self.A))
-
-        # distance to shear center
-        self.x0 = 0
-        self.y0 = 0
-
-        self.elastic_section_modulus()
-        self.critical_loads()
-        self.characteristic_resistance()
-        self.reduction_factor()
-        self.interaction_factor()
-        
-
-    def critical_loads(self):
-
-        self.Ncrx = np.pi**2*self.E*self.Ixx/(self.k*self.l)
-        self.Ncry = np.pi**2*self.E*self.Iyy/(self.k*self.l)
-        # NcrT: elastic torsional-flexural buckling force
-        # Reference: https://help.scia.net/19.1/en/pvt/steelcodechecktb/en/torsional_flexural_buckling.htm
-        self.i02 = self.ix**2+self.iy**2+self.x0**2+self.y0**2
-        self.NcrT = 1.0/self.i02*(self.G*self.I_T+np.pi**2*self.E*self.Iw/(self.k*self.l)**2)
-        fak = fsolve(self.NcrTF_eqn, self.NcrT, xtol=1e-4, maxfev=50)
-        self.NcrTF = fak
-
-        # I_T is the St Venent torsinal constant
-        # For rectangular thin-walled with uniform thickness I_T = 2*t**2*(a-t)**2*(b-t)**2/(a*t+b*t-2*t**2)
-        # Iw is the warping constant
-        # For rectangular, Iw is usually zero
-        # kw is factor allowing for end constraint, refers to end support warping, 1 for no fixity and 0.5 for full fixity
-        self.Mcrx = self.Ncrx*np.sqrt(self.k/self.kw*self.Iw/self.Ixx+1/self.Ncrx*self.G*self.I_T/self.Ixx)
-        self.Mcry = self.Ncry*np.sqrt(self.k/self.kw*self.Iw/self.Iyy+1/self.Ncry*self.G*self.I_T/self.Iyy)
-
-    def NcrTF_eqn(self, Nload):
-        return self.i02*(Nload-self.Ncrx)*(Nload-self.NcrT) - Nload**2*self.y0**2*(Nload-self.Ncrx) - Nload**2*self.x0**2*(Nload-self.Ncry)
-
-    def elastic_section_modulus(self):
-        self.Wx = self.Ixx*2/self.b
-        self.Wy = self.Iyy*2/self.a
-
-    def characteristic_resistance(self):
-        self.Nrk = self.A*self.sigma_y
-        self.Mxrk = self.Ixx*self.sigma_y
-        self.Myrk = self.Iyy*self.sigma_y
-
-    def interaction_factor(self):
-        alpha_LT_x = np.max(1-self.I_T/self.Ixx, 0)
-        alpha_LT_y = np.max(1-self.I_T/self.Iyy, 0)
-
-        # Equivalent uniform moment, EN 1993 1-1 Table A.2
-        # Psi_x = self.Mx[1:]/self.Mx[:-1]
-        # Psi_y = self.My[1:]/self.My[:-1]
-        Psi_x = np.ones(len(self.a))
-        Psi_y = np.ones_like(Psi_x)
-
-        cmx0 = 0.79+0.21*Psi_x+0.36*(Psi_x-0.33)*self.Ned/self.Ncrx
-        cmy0 = 0.79+0.21*Psi_y+0.36*(Psi_y-0.33)*self.Ned/self.Ncry
-
-        mux = (1-self.Ned/self.Ncrx)/(1-self.Chi_x*self.Ned/self.Ncrx)
-        muy = (1-self.Ned/self.Ncry)/(1-self.Chi_y*self.Ned/self.Ncry)
-
-
-        kc_x = 1/(1.33-0.33*Psi_x)
-        kc_y = 1/(1.33-0.33*Psi_y)
-
-        C1_x = kc_x**(-2) # is a factor depending on the loading and end conditions
-        C1_y = kc_y**(-2) # is a factor depending on the loading and end conditions
-
-        lambda_crit_x = 0.2*np.sqrt(C1_x)*((1-self.Ned/self.Ncry)*(1-self.Ned/self.NcrT))**0.25
-        lambda_crit_y = 0.2*np.sqrt(C1_x)*((1-self.Ned/self.Ncrx)*(1-self.Ned/self.NcrT))**0.25
-
-        lambda_0_x =  0.2*((1-self.Ned/self.Ncry)*(1-self.Ned/self.NcrT))**0.25
-        lambda_0_y =  0.2*((1-self.Ned/self.Ncrx)*(1-self.Ned/self.NcrT))**0.25
-
-        # Take the moments directly as the maximum design values of bending moments
-        Mxed = self.Mx
-        Myed = self.My
-
-        esp_x = Mxed/self.Ned*self.A/self.Welx
-        esp_y = Myed/self.Ned*self.A/self.Wely
-
-        self.kxx = np.zeros_like(self.Ned)
-        self.kyy = np.zeros_like(self.kxx)
-        self.kxy = np.zeros_like(self.kxx)
-        self.kyx = np.zeros_like(self.kxx)
-
-
-        for i in range(len(cmx0)):
-
-            if lambda_0_x[i] <= lambda_crit_x[i]:
-                cmx = cmx0[i]
-                cmy = cmy0[i]
-                cmLT=1.0
-
-            else:
-                cmx = cmx0[i]+(1-cmx0[i])*np.sqrt(esp_x[i])*alpha_LT_x[i]/(1+np.sqrt(esp_x[i])*alpha_LT_x[i])
-                cmy = cmy0[i]
-                cmLT = cmy**2*alpha_LT_x[i]/(np.sqrt((1-self.Ned[i]/self.Ncry[i])*(1-self.Ned[i]/self.NcrTF[i])))
-
-            self.kxx[i] = cmx*cmLT*mux[i]/(1-self.Ned[i]/self.Ncrx[i])
-            self.kxy[i] = cmy*mux[i]/(1-self.Ned[i]/self.Ncry[i])
-
-            if lambda_0_y[i] <= lambda_crit_y[i]:
-                cmx = cmx0[i]
-                cmy = cmy0[i]
-                cmLT=1.0
-
-            else:
-                cmx = cmx0[i]
-                cmy = cmy0[i]+(1-cmy0[i])*np.sqrt(esp_y[i])*alpha_LT_y[i]/(1+np.sqrt(esp_y[i])*alpha_LT_y[i])
-                cmLT = cmy**2*alpha_LT_y[i]/(np.sqrt((1-self.Ned[i]/self.Ncrx[i])*(1-self.Ned[i]/self.NcrTF[i])))
-
-            self.kyx[i] = cmx*cmLT*muy[i]/(1-self.Ned[i]/self.Ncrx[i])
-            self.kyy[i] = cmy*muy[i]/(1-self.Ned[i]/self.Ncry[i])
-
-    def _reduction_factor(self, lambda_slender, Psi, alpha_imperf=0.49):
-        """
-        Compute the reduction factor due to flexural buckling or lateral torsion buckling
-
-        Args:
-            lambda_slender (float): Slenderness due to flexural buckling or lateral torsion
-            alpha_imperf (float): Imperfection factor, default 0.49, EN1993 1-1 Table 6.1 and 6.2
-        retuun:
-            reduction factors
-        """
-
-        Phi = 0.5*(1+alpha_imperf*(lambda_slender-0.2)+lambda_slender**2)
-        Chi = 1/(Phi+np.sqrt(Phi**2-lambda_slender**2))
-
-        # kc is the correction factor
-        # Taking into account the moment distribution between the lateral restraints of members
-        # See Table 6.6 in Eurocode 
-        # the reduction factor may be modified as follows
-        # Only consider linear variation
-        kc = 1/(1.33-0.33*Psi)
-
-        f = 1.0 - 0.5*(1-kc)*(1-2.0*(lambda_slender-0.8)**2)
-
-        return Chi
-    
-    def reduction_factor(self, alpha_imperf=0.49):
-
-        # Reduction factors
-        # Because the moments are on the sections, there is not end moment compute Psi
-        # Currecntly assume uniform distribution, so Psi=1
-        # Psi_x = self.Mx[1:]/self.Mx[:-1]
-        # Psi_y = self.My[1:]/self.My[:-1]
-        Psi_x = np.ones(len(self.a))
-        Psi_y = np.ones_like(Psi_x)
-        lambda_slender_x, lambda_slender_y = self.flexural_slender()
-        self.Chi_x = self._reduction_factor(lambda_slender_x, Psi=Psi_x, alpha_imperf=alpha_imperf)
-        self.Chi_y = self._reduction_factor(lambda_slender_y, Psi=Psi_y, alpha_imperf=alpha_imperf)
-        lambda_slender_x, lambda_slender_y = self.lateral_torsion_slender()
-        self.Chi_LT_x = self._reduction_factor(lambda_slender_x, Psi=Psi_x, alpha_imperf=alpha_imperf)
-        self.Chi_LT_y = self._reduction_factor(lambda_slender_y, Psi=Psi_y, alpha_imperf=alpha_imperf)
-
-
-    def utilization(self, Ned, N_rk, Mx_ed, Mx_rk, My_ed, My_rk):
-        """
-        Compute the buckling constraints
-
-        Args:
-            Ned (np.array): Design values of the compression force and the maximum moments about the x-x and y-y axes
-            N_rk (float): Characteristic resistance to normal force of the critical cross sections
-            Mx_ed (float):  Design bending moment
-            Mx_rk (float): Characteristic moment resistance of the critical cross sections
-            My_ed (float): Design bending moment
-            My_rk (float): Characteristic moment resistance of the critical cross sections
-        """
-        # Ignore the shift of the centroidal axes
-        # The subscript of force and moment are modified from EN 1993 definition to be consistent within
-        # WISDEM
-
-        a = Ned*self.gamma_m/self.Chi_x/N_rk
-        b = self.kxx*Mx_ed*self.gamma_m/self.Chi_LT_x/Mx_rk
-        c = self.kxy*My_ed*self.gamma_m/self.Chi_LT_x/My_rk
-
-        utilization_x = a + b + c
-
-        a = Ned*self.gamma_m/self.Chi_y/N_rk
-        b = self.kyx*Mx_ed*self.gamma_m/self.Chi_LT_y/Mx_rk
-        c = self.kyy*My_ed*self.gamma_m/self.Chi_LT_y/My_rk
-
-        utilization_y = a + b + c
-
-        return utilization_x, utilization_y
-    
-    def run_buckling_checks(self, Fz, Mxx, Myy):
-
-        Ned = Fz
-        N_rk = self.A*self.sigma_y/self.gamma_m
-        Mx_ed = Mxx
-        My_ed = Myy
-        Mx_rk = self.Welx*self.sigma_y/self.gamma_m
-        My_rk = self.Wely*self.sigma_y/self.gamma_m
-
-        utilization_x, utilization_y = self.utilization(Ned, N_rk, Mx_ed, Mx_rk, My_ed, My_rk)
-
-        return np.maximum(utilization_x, utilization_y)
-
-    
-    def flexural_slender(self):
-
-        lambda_slender_x = np.sqrt(self.A*self.sigma_y/self.Ncrx)
-        lambda_slender_y = np.sqrt(self.A*self.sigma_y/self.Ncry)
-        
-        return lambda_slender_x, lambda_slender_y
-    
-    def lateral_torsion_slender(self):
-
-        lambda_slender_x = np.sqrt(self.Wx*self.sigma_y/self.Mcrx)
-        lambda_slender_y = np.sqrt(self.Wy*self.sigma_y/self.Mcry)
-
-        return lambda_slender_x, lambda_slender_y
-    
-
+    def utilization(self, Fz, Mxx, Myy):
+        """Largest utilization of both axes for an axial force Fz (negative in compression) and moments, with load factors."""
+        N = np.maximum(-Fz, 0.0)
+        nx, ny = N / self.Ncrx, N / self.Ncry
+        reserve_x, reserve_y = np.maximum(1.0 - nx, 1e-2), np.maximum(1.0 - ny, 1e-2)  # below zero after Euler buckling
+        Cmx, Cmy = 1.0 + 0.36 * 0.67 * nx, 1.0 + 0.36 * 0.67 * ny
+        bending = Cmx * np.abs(Mxx) / (self.Chi_LTx * self.Mx_rd * reserve_x) + Cmy * np.abs(Myy) / (self.Chi_LTy * self.My_rd * reserve_y)
+        mux, muy = reserve_x / np.maximum(1.0 - self.Chi_x * nx, 1e-2), reserve_y / np.maximum(1.0 - self.Chi_y * ny, 1e-2)
+        return np.maximum(N / (self.Chi_x * self.N_rd) + mux * bending, N / (self.Chi_y * self.N_rd) + muy * bending)

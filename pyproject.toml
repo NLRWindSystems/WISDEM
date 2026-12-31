@@ -76,7 +76,7 @@ dependencies = [
 # projects.
 [project.optional-dependencies] # Optional
 dev = ["meson", "ninja", "swig", "black", "pre-commit", "isort"]
-test = ["coveralls", "pytest", "pytest-cov"]
+test = ["coveralls", "pytest", "pytest-cov", "pytest-xdist"]
 gui = ["dearpygui"]
 docs = [
   "sphinx",

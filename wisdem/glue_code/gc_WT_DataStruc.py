@@ -3,11 +3,11 @@ import logging
 
 import numpy as np
 import openmdao.api as om
-from moorpy.helpers import getLineProps
 from scipy.interpolate import PchipInterpolator
 
 from wisdem.ccblade.Polar import Polar
 from wisdem.commonse.utilities import arc_length, arc_length_deriv
+from wisdem.floatingse.mooring import library_line
 from wisdem.rotorse.parametrize_rotor import ComputeReynolds, ParametrizeBladeAero, ParametrizeBladeStruct
 from wisdem.rotorse.geometry_tools.geometry import remap2grid, trailing_edge_smoothing
 
@@ -154,6 +154,7 @@ class WindTurbineOntologyOpenMDAO(om.Group):
             ctrl_ivc.add_output("max_allowable_blade_tip_speed", val=0.0, units="m/s", desc="Maximum allowed blade tip speed.")
             ctrl_ivc.add_output("rated_TSR", val=0.0, desc="Constant tip speed ratio in region II.")
             ctrl_ivc.add_output("rated_pitch", val=0.0, units="deg", desc="Constant pitch angle in region II.")
+            ctrl_ivc.add_output("min_pitch_limit", val=0.0, units="deg", desc="Smallest pitch angle outside of region II.")
             if "ROSCO" not in modeling_options:  # If using WEIS, peak_thrust_shaving will be set there
                 ctrl_ivc.add_output(
                     "peak_thrust_shaving",
@@ -231,9 +232,6 @@ class WindTurbineOntologyOpenMDAO(om.Group):
             drivese_ivc.add_output("above_yaw_I", np.zeros(6), units="kg*m**2")
             drivese_ivc.add_output("above_yaw_I_TT", np.zeros(6), units="kg*m**2")
             drivese_ivc.add_output("yaw_mass", val=0.0, units="kg")
-            drivese_ivc.add_output("rna_mass", 0.0, units="kg")
-            drivese_ivc.add_output("rna_cm", np.zeros(3), units="m")
-            drivese_ivc.add_output("rna_I_TT", np.zeros(6), units="kg*m**2")
             drivese_ivc.add_output("generator_rotor_I", val=np.zeros(3), units="kg*m**2")
             self.add_subsystem("drivese", drivese_ivc)
 
@@ -1865,7 +1863,6 @@ class Generator(om.Group):
         # Generator inputs
         ivc.add_output("L_generator", val=0.0, units="m", desc="Generator length along shaft")
         ivc.add_output("generator_mass_user", val=0.0, units="kg")
-        ivc.add_output("generator_rotor_I_user", val=np.zeros(3), units="kg*m**2")
 
         if not self.options["flags"]["generator"]:
             # If using simple (regression) generator scaling, this is an optional input to override default values
@@ -2328,7 +2325,7 @@ class NodeDVs(om.ExplicitComponent):
     def compute(self, inputs, outputs):
         opt = self.options["options"]
 
-        xyz = inputs["location_in"]
+        xyz = inputs["location_in"].copy()
         for i, linked_node_dict in enumerate(opt["design_variable_data"]):
             idx = linked_node_dict["indices"]
             dim = linked_node_dict["dimension"]
@@ -2452,7 +2449,7 @@ class AggregateJoints(om.ExplicitComponent):
         NULL = -9999.0
 
         # Unpack inputs
-        locations = inputs["location"]
+        locations = inputs["location"].copy()
         joints_xyz = NULL * np.ones(outputs["joints_xyz"].shape)
 
         # Handle relative joints
@@ -2509,7 +2506,7 @@ class AggregateJoints(om.ExplicitComponent):
                     continue
 
                 iname = memopt["name"][k]
-                s = 0.5 * inputs[f"member{k}_{iname}:s"]
+                s = inputs[f"member{k}_{iname}:s"]
                 Rk = 0.5 * inputs[f"member{k}_{iname}:outer_diameter"]
                 dxyz = joint2xyz - joint1xyz
 
@@ -2660,13 +2657,11 @@ class MooringProperties(om.ExplicitComponent):
                     "line_tangential_drag",
                 ]
                 for var in varlist:
-                    outputs[var] = d2 * inputs[var + "_coeff"]
+                    outputs[var][i_line] = d2[i_line] * inputs[var + "_coeff"][i_line]
                 line_props = None
 
-            elif lm == "chain_stud":
-                line_props = getLineProps(1e3 * d[i_line] / 1.89, material="chain_studlink", source="default")
             else:
-                line_props = getLineProps(1e3 * d[i_line] / 1.8, material="chain", source="default")
+                line_props = library_line(lm, d[i_line])
             if line_props is not None:
                 outputs["line_mass_density"][i_line] = line_props["m"]
                 outputs["line_stiffness"][i_line] = line_props["EA"]
@@ -2706,7 +2701,7 @@ class MooringJoints(om.ExplicitComponent):
         n_nodes = mooring_init_options["n_nodes"]
 
         node_joints = discrete_inputs["nodes_joint_name"]
-        node_loc = inputs["nodes_location"]
+        node_loc = inputs["nodes_location"].copy()
         joints_loc = inputs["joints_xyz"]
         idx_map = self.options["options"]["floating"]["joints"]["name2idx"]
 

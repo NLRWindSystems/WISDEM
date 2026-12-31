@@ -5,6 +5,12 @@ import pytest
 TEST_ROOT = Path(__file__).parent
 
 
+@pytest.fixture(autouse=True)
+def own_folder(tmp_path, monkeypatch):
+    """Output such as the folders of OpenMDAO goes to a temporary folder, so that parallel tests do not share files."""
+    monkeypatch.chdir(tmp_path)
+
+
 def pytest_addoption(parser):  # noqa: D103
     parser.addoption(
         "--unit",
@@ -42,7 +48,7 @@ def pytest_configure(config):  # noqa: D103
     # If both, run them all; if neither skip any modifications; otherwise run just the
     # appropriate subset
     if integration and unit:
-        config.args = unit_tests + regression_tests
+        config.args = unit_tests + integration_tests
     elif integration:
         config.args = integration_tests
     elif unit:

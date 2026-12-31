@@ -5,10 +5,25 @@ import wisdem.commonse.utilities as util
 import wisdem.pyframe3dd.pyframe3dd as pyframe3dd
 import wisdem.commonse.cylinder_member as mem
 from wisdem.commonse import NFREQ, gravity
-from wisdem.commonse.environment import TowerSoil
+from wisdem.commonse.environment import MonopileSoil
 
 RIGID = 1e30
-NPTS_SOIL = 10
+
+
+def pile_node_lengths(z):
+    """Lengths of pile that the springs at evenly spaced nodes stand for.
+
+    With half of the length of the elements at each side, springs at a few nodes resist the rotation of the pile too much.
+    The closest lengths that integrate polynomials up to degree 3 exactly (2 or 1 for fewer nodes) do not have this error.
+    For 3 and 4 nodes they are Simpson's rules.
+    """
+    h = 0.5 * (z[-1] - z[0])
+    half = 0.5 * np.diff(z) / h
+    lengths = np.r_[half, 0.0] + np.r_[0.0, half]
+    degree = np.arange(min(4, len(z)))
+    powers = ((z - z[0]) / h - 1.0) ** degree[:, np.newaxis]
+    exact = np.where(degree % 2 == 0, 2.0 / (degree + 1.0), 0.0)
+    return h * (lengths + np.linalg.pinv(powers) @ (exact - powers @ lengths))
 
 class PreDiscretization(om.ExplicitComponent):
     """
@@ -269,8 +284,10 @@ class MonopileFrame(om.ExplicitComponent):
         self.frame = None
 
         # Monopile handling
-        self.add_input("z_soil", np.zeros(NPTS_SOIL), units="N/m")
-        self.add_input("k_soil", np.zeros((NPTS_SOIL, 6)), units="N/m")
+        if self.options["soil_springs"]:
+            self.add_input("k_soil_lateral", 0.0, units="N/m**2")
+            self.add_input("k_soil_z", 0.0, units="N/m")
+            self.add_input("k_soil_phi", 0.0, units="N*m/rad")
 
         # cross-sectional data along monopile
         self.add_input("nodes_xyz", np.zeros((n_full, 3)), units="m")
@@ -411,37 +428,21 @@ class MonopileFrame(om.ExplicitComponent):
 
         # ------ reaction data ------------
         if not self.options["gravity_foundation"]:
+            z_pile = z[z <= (z[0] + 1e-1 + inputs["suctionpile_depth"])]
+            npile = z_pile.size
+            if npile != nref + 1:
+                print(z)
+                print(z_pile)
+                print(inputs["suctionpile_depth"])
+                raise ValueError("Please use only one section for submerged pile for now")
+            kidx = np.arange(npile, dtype=np.int_)
             if self.options["soil_springs"]:
-                z_soil = inputs["z_soil"]
-                k_soil = inputs["k_soil"]
-                depth = float(inputs["water_depth"][0])
-                z_pile = z[z <= (z[0] + 1e-1 + np.abs(z_soil[0]))]
-                if z_pile.size != nref + 1:
-                    print(z)
-                    print(z_soil)
-                    print(z_pile)
-                    raise ValueError("Please use only one section for submerged pile for now")
-                k_mono = np.zeros((z_pile.size, 6))
-                for k in range(6):
-                    k_mono[:, k] = np.interp(z_pile + np.abs(depth), z_soil, k_soil[:, k])
-                kidx = np.arange(len(z_pile), dtype=np.int_)
-                kx = k_mono[:, 0]
-                ky = k_mono[:, 2]
-                kz = np.zeros(k_mono.shape[0])
-                kz[0] = k_mono[0, 4]
-                ktx = k_mono[:, 1]
-                kty = k_mono[:, 3]
-                ktz = k_mono[:, 5]
-
+                # The soil holds the pile sideways along its length, and vertically and against twist at its tip
+                kx = ky = inputs["k_soil_lateral"] * pile_node_lengths(z_pile)
+                ktx = kty = np.zeros(npile)
+                kz, ktz = np.zeros(npile), np.zeros(npile)
+                kz[0], ktz[0] = inputs["k_soil_z"][0], inputs["k_soil_phi"][0]
             else:
-                z_pile = z[z <= (z[0] + 1e-1 + inputs["suctionpile_depth"])]
-                npile = z_pile.size
-                if npile != nref + 1:
-                    print(z)
-                    print(z_pile)
-                    print(inputs["suctionpile_depth"])
-                    raise ValueError("Please use only one section for submerged pile for now")
-                kidx = np.arange(npile, dtype=np.int_)
                 kx = ky = kz = RIGID * np.ones(npile)
                 ktx = kty = ktz = RIGID * np.ones(npile)
 
@@ -522,7 +523,9 @@ class MonopileFrame(om.ExplicitComponent):
         lump = 0
         shift = 1e2 if self.options["soil_springs"] else 0.0
         # Run twice the number of modes to ensure that we can ignore the torsional modes and still get the desired number of fore-aft, side-side modes
-        self.frame.enableDynamics(2 * NFREQ, frame3dd_opt["modal_method"], lump, frame3dd_opt["tol"], shift)
+        # The subspace method (1) of Frame3DD can miss modes or give nan for a pile on springs, but the Stodola method (2) works
+        method = 2 if self.options["soil_springs"] else frame3dd_opt["modal_method"]
+        self.frame.enableDynamics(2 * NFREQ, method, lump, frame3dd_opt["tol"], shift)
         # ----------------------------
 
         # ------ static load case 1 ------------
@@ -539,7 +542,7 @@ class MonopileFrame(om.ExplicitComponent):
                 rna_F = inputs["rna_F"][:, k]
                 rna_M = inputs["rna_M"][:, k]
                 load.changePointLoads(
-                    np.array([n-1], dtype=np.int_),  # -1 b/c same reason as above
+                    np.array([n], dtype=np.int_),
                     np.array([rna_F[0]]).flatten(),
                     np.array([rna_F[1]]).flatten(),
                     np.array([rna_F[2]]).flatten(),
@@ -548,19 +551,19 @@ class MonopileFrame(om.ExplicitComponent):
                     np.array([rna_M[2]]).flatten(),
                 )
 
-                # distributed loads
-                Px = np.r_[inputs["Px"][:, k], inputs["tower_Px"][:, k]]
-                Py = np.r_[inputs["Py"][:, k], inputs["tower_Py"][:, k]]
-                Pz = np.r_[inputs["Pz"][:, k], inputs["tower_Pz"][:, k]]                
+                # distributed loads: the node at the tower base has the loads of the tower
+                Px = np.r_[inputs["Px"][:-1, k], inputs["tower_Px"][:, k]]
+                Py = np.r_[inputs["Py"][:-1, k], inputs["tower_Py"][:, k]]
+                Pz = np.r_[inputs["Pz"][:-1, k], inputs["tower_Pz"][:, k]]
 
             else:
                 turb_F = inputs["turbine_F"][:, k]
                 turb_M = inputs["turbine_M"][:, k]
                 load.changePointLoads(
-                    np.array([n-1], dtype=np.int_),  # -1 b/c same reason as above
+                    np.array([n], dtype=np.int_),
                     np.array([turb_F[0]]).flatten(),
                     np.array([turb_F[1]]).flatten(),
-                    np.array([turb_F[2]]).flatten(),
+                    np.array([turb_F[2] - gravity * inputs["transition_piece_mass"][0]]).flatten(),
                     np.array([turb_M[0]]).flatten(),
                     np.array([turb_M[1]]).flatten(),
                     np.array([turb_M[2]]).flatten(),
@@ -572,7 +575,7 @@ class MonopileFrame(om.ExplicitComponent):
             # trapezoidally distributed loads
             EL = element
             xx1 = xy1 = xz1 = np.zeros(EL.shape)
-            xx2 = xy2 = xz2 = 0.99 * L  # subtract small number b.c. of precision
+            xx2 = xy2 = xz2 = (1.0 - 1e-5) * L  # subtract small number b.c. of precision
             wx1 = Px[:-1]
             wx2 = Px[1:]
             wy1 = Py[:-1]
@@ -601,19 +604,20 @@ class MonopileFrame(om.ExplicitComponent):
         cg_rna = inputs["rna_cg"].flatten()
         I_rna = inputs["rna_I"].flatten()
 
-        # Note, need len()-1 because Frame3DD crashes if mass add at end
         if tower_flag:
-            midx = np.array([n-1, n_mono, 1], dtype=np.int_)
+            midx = np.array([n, n_mono, 1], dtype=np.int_)
             m_add = np.r_[m_rna, m_trans, m_grav]
             mI = np.c_[I_rna, I_trans, I_grav]
             mrho = np.c_[cg_rna, np.zeros(3), np.zeros(3)]
             add_gravity = [False, True, True]
         else:
-            midx = np.array([n_mono - 1, n_mono - 2, 1], dtype=np.int_)
-            m_add = np.r_[m_turb, m_trans, m_grav]
-            mI = np.c_[I_turb, I_trans, I_grav]
-            mrho = np.c_[cg_turb, np.zeros(3), np.zeros(3)]
-            add_gravity = [False, True, True]
+            # Frame3DD keeps one mass per node, so that the transition piece is added to the turbine at the top node.  Its
+            # weight is a load, because the weight of the turbine is already part of the loads at the top
+            midx = np.array([n_mono, 1], dtype=np.int_)
+            m_add = np.r_[m_turb + m_trans, m_grav]
+            mI = np.c_[I_turb + I_trans, I_grav]
+            mrho = np.c_[cg_turb * m_turb / max(m_turb + m_trans, 1e-16), np.zeros(3)]
+            add_gravity = [False, True]
         self.frame.changeExtraNodeMass(
             midx,
             m_add,
@@ -664,7 +668,7 @@ class MonopileFrame(om.ExplicitComponent):
 
         if tower_flag:
             # Evaluate full mode shape coefficients at tower points only
-            zn = z[-n_tow:] / (z[-1] - z[0])
+            zn = (z[-n_tow:] - z[nref]) / (z[-1] - z[nref])
             cmat_high = np.vstack( (mshapes_x[:NFREQ2, :],
                                     mshapes_y[:NFREQ2, :],
                                     mshapes_z[:NFREQ2, :]) )
@@ -833,7 +837,7 @@ class MonopileSEProp(om.Group):
         if mod_opt["soil_springs"]:
             self.add_subsystem(
                 "soil",
-                TowerSoil(npts=NPTS_SOIL),
+                MonopileSoil(),
                 promotes=[("G", "G_soil"), ("nu", "nu_soil"), ("depth", "suctionpile_depth")],
             )
             self.connect("outer_diameter_full", "soil.d0", src_indices=[0])
@@ -1028,7 +1032,7 @@ class MonopileSE(om.Group):
         self.add_subsystem("perf", MonopileSEPerf(modeling_options=self.options["modeling_options"]), promotes=["*"])
 
         if mod_opt["soil_springs"]:
-            self.connect("soil.z_k", "monopile.z_soil")
-            self.connect("soil.k", "monopile.k_soil")
+            for k in ("lateral", "z", "phi"):
+                self.connect("soil.k_" + k, "monopile.k_soil_" + k)
             
         self.set_input_defaults("rho_water", 1025.0, units="kg/m**3")

@@ -54,10 +54,9 @@ Soil
 ====
 
 The soil is assumed to not contribute any inertial or applied forces and only affects the stiffness of the foundation.
-The user may specify directions which are considered rigid.
-For the other directions, effective spring constants are estimated based on the soil properties (:class:`TowerSoil`).
-A simple textbook model is used in this implementation [1]_.
-The model allows for computation of an effective spring constant for all six degrees of freedom, each computed as a function of the shear modulus and Poisson's ratio of the soil.
+Spring constants are estimated based on the soil properties (:class:`MonopileSoil`).
+Sideways, the soil is a bed of springs along the embedded pile, and single springs at the tip of the pile act vertically and against twist.
+Their stiffness is from a simple textbook model [1]_ and a function of the shear modulus and Poisson's ratio of the soil.
 
 For example:
 
@@ -66,8 +65,7 @@ For example:
 where h is the depth of the foundation below the soil.
 
 
-.. class:: SoilBase
-.. class:: TowerSoil
+.. class:: MonopileSoil
 
 
 .. [1] Suresh C Arya, Michael O’Neil, and George Pincus. Design of Structures and Foundations for Vibrating Machines. BPR cumulative. Gulf Publishing Co, June 1979.

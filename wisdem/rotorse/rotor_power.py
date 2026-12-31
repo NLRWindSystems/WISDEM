@@ -41,6 +41,7 @@ class RotorPower(Group):
                 "max_allowable_blade_tip_speed",
                 "tsr_operational",
                 "control_pitch",
+                "min_pitch_limit",
                 "drivetrainType",
                 "r",
                 "chord",
@@ -167,6 +168,12 @@ class ComputePowerCurve(ExplicitComponent):
             val=0.0,
             units="deg",
             desc="pitch angle in region 2 (and region 3 for fixed pitch machines)",
+        )
+        self.add_input(
+            "min_pitch_limit",
+            val=0.0,
+            units="deg",
+            desc="smallest pitch angle in the regions where the pitch angle is searched for. No effect if larger than control_pitch",
         )
         self.add_input("peak_thrust_shaving", val=1.0, desc="Scalar applied to the max torque within RotorSE for peak thrust shaving. Only used if `peak_thrust_shaving` is True.")
 
@@ -298,6 +305,7 @@ class ComputePowerCurve(ExplicitComponent):
                 peak_thrust_shaving=inputs["peak_thrust_shaving"],
                 tsr_operational=inputs["tsr_operational"],
                 control_pitch=inputs["control_pitch"],
+                min_pitch_limit=inputs["min_pitch_limit"],
                 gearbox_efficiency=inputs["gearbox_efficiency"],
                 generator_efficiency=inputs["generator_efficiency"],
                 lss_rpm=inputs["lss_rpm"],
@@ -377,8 +385,9 @@ class ComputePowerCurve(ExplicitComponent):
         T = np.zeros(Uhub.shape)
         Q = np.zeros(Uhub.shape)
         M = np.zeros(Uhub.shape)
-        min_pitch = inputs["control_pitch"][0]
-        pitch = np.zeros(Uhub.shape) + min_pitch
+        fine_pitch = inputs["control_pitch"][0]  # of region 2
+        min_pitch = min(inputs["min_pitch_limit"][0], fine_pitch)  # lower bound where the pitch angle is searched for
+        pitch = np.zeros(Uhub.shape) + fine_pitch
 
         # Unpack variables
         P_rated = float(inputs["rated_power"][0])
@@ -481,7 +490,7 @@ class ComputePowerCurve(ExplicitComponent):
 
             if region2p5:
                 # Have to search over both pitch and speed
-                x0 = [0.0, U_rated]
+                x0 = [fine_pitch, U_rated]
                 imin = max(i - 3, 0)
                 imax = min(i + 2, len(Uhub) - 1)
                 bnds = [[min_pitch, 15.0], [Uhub[imin] + TOL, Uhub[imax] - TOL]]
@@ -497,14 +506,14 @@ class ComputePowerCurve(ExplicitComponent):
                     pitch_rated = params_rated.x[0]
                 else:
                     U_rated = U_rated  # Use guessed value earlier
-                    pitch_rated = min_pitch
+                    pitch_rated = fine_pitch
             else:
                 # Just search over speed
-                pitch_rated = min_pitch
+                pitch_rated = fine_pitch
                 i_Uhub = np.max([0, i - 2])
                 try:
                     U_rated = brentq(
-                        lambda x: const_Urated([0.0, x]),
+                        lambda x: const_Urated([fine_pitch, x]),
                         Uhub[i_Uhub],
                         Uhub[i + 2],
                         xtol=1e-1 * TOL,
@@ -514,7 +523,7 @@ class ComputePowerCurve(ExplicitComponent):
                     )
                 except ValueError:
                     U_rated = minimize_scalar(
-                        lambda x: np.abs(const_Urated([0.0, x])),
+                        lambda x: np.abs(const_Urated([fine_pitch, x])),
                         bounds=[Uhub[i_Uhub], Uhub[i + 2]],
                         method="bounded",
                         options={"disp": False, "xatol": TOL, "maxiter": 40},
@@ -540,7 +549,15 @@ class ComputePowerCurve(ExplicitComponent):
 
             ## REGION II.5 and RATED with peak shaving##
             if peak_thrust_shaving:
-                max_T = pts * T_rated
+                # As in ROSCO, the limit is a fraction of the thrust at rated power with the pitch angle of region 2.  The best
+                # pitch angle, with the rotor at its largest speed, can have much less thrust
+                T_ref = T_rated
+                crossed = np.nonzero([const_Urated([fine_pitch, x]) >= 0.0 for x in Uhub])[0] if region2p5 else []
+                if len(crossed) > 0 and crossed[0] > 0:
+                    U_ref = brentq(lambda x: const_Urated([fine_pitch, x]), Uhub[crossed[0] - 1], Uhub[crossed[0]], xtol=1e-1 * TOL)
+                    Omega_ref = min(U_ref * tsr / Rtip_cone, Omega_max) * 30.0 / np.pi
+                    T_ref = float(self.ccblade.evaluate([U_ref], [Omega_ref], [fine_pitch], coefficients=False)[0]["T"][0])
+                max_T = pts * T_ref
 
                 def const_Urated_Tpeak(x):
                     pitch_i = x[0]
@@ -557,7 +574,7 @@ class ComputePowerCurve(ExplicitComponent):
                     return 1e-4 * (P_i - P_rated), 1e-4 * (T_i - max_T)
 
                 # Have to search over both pitch and speed
-                x0 = [0.0, U_rated]
+                x0 = [fine_pitch, U_rated]
                 i_Uhub = np.max([0, i - 2])
                 bnds = [[min_pitch, 15.0], [Uhub[i_Uhub] + TOL, Uhub[-1] - TOL]]
                 const = {}
@@ -572,7 +589,7 @@ class ComputePowerCurve(ExplicitComponent):
                     pitch_rated = params_rated.x[0]
                 else:
                     U_rated = U_rated  # Use guessed value earlier
-                    pitch_rated = min_pitch
+                    pitch_rated = fine_pitch
 
                 Omega_tsr_rated = U_rated * tsr / Rtip_cone
                 Omega_rated = np.minimum(Omega_tsr_rated, Omega_max)
@@ -723,6 +740,8 @@ class ComputePowerCurve(ExplicitComponent):
                 for i in range(i_3, self.n_pc):
                     pitch0 = pitch[i - 1]
                     bnds = ([pitch0, pitch0 + 15.0],)
+                    while bnds[0][1] < pitch0 + 45.0 and rated_power_dist(bnds[0][1], Uhub[i], Omega_rpm[i]) > 0.0:
+                        bnds = ([pitch0, bnds[0][1] + 15.0],)
                     try:
                         pitch[i] = brentq(
                             lambda x: rated_power_dist(x, Uhub[i], Omega_rpm[i]),

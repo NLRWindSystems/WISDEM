@@ -1,17 +1,19 @@
+"""Every example runs as a user would run it, from the command line, in its own copy of the examples folder.
+
+The copies allow parallel tests (``pytest -n auto``) and keep the output out of the source folder.
+"""
+
 import os
-import unittest
-import importlib
-from time import time
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
-thisdir = os.path.dirname(os.path.realpath(__file__))
-# Find examples directory- outside the module path
+import pytest
 
-root_dir = os.path.dirname(os.path.dirname(os.path.dirname(thisdir)))
-examples_dir = os.path.join(root_dir, "examples")
-all_examples = Path(examples_dir).rglob("*.py") if os.path.exists(examples_dir) else []
+ROOT = Path(__file__).resolve().parents[3]
+EXAMPLES = ROOT / "examples"
 
-# 02_ref turbines are regression tested in test_gluecode, no need to duplicate runtime
 all_scripts = [
     "01_nrel_csm/costs",
     "01_nrel_csm/mass",
@@ -20,6 +22,7 @@ all_scripts = [
     "02_reference_turbines/nrel5mw_driver",
     "02_reference_turbines/iea10mw_driver",
     "02_reference_turbines/iea15mw_driver",
+    "02_reference_turbines/iea15mw_downwind_driver",
     "02_reference_turbines/iea22mw_driver",
     "02_reference_turbines/iea3p4mw_driver",
     "03_blade/blade_driver",
@@ -62,54 +65,55 @@ all_scripts = [
     "16_inverse_design/inverse_rotor_design",
     "17_jacket/jacket_driver",
     "18_rotor_tower_monopile/design_run",
-    "19_rotor_drivetrain_tower/wisdem_driver"
+    "19_rotor_drivetrain_tower/wisdem_driver",
 ]
 
+# These need the output of another run, or other tests cover them (test_gluecode/test_gc_user_mass)
+not_run = [
+    "02_reference_turbines/sample_plot",
+    "11_user_custom/nrel5mw-spar_oc3_user_mass_driver",
+    "11_user_custom/user_elastic.driver",
+    "18_rotor_tower_monopile/create_conv_plots",
+]
 
-def execute_script(fscript):
-    # Go to location due to relative path use for airfoil files
-    print("\n\n")
-    print("NOW RUNNING:", fscript)
-    print()
-    fullpath = os.path.join(examples_dir, fscript + ".py")
-    basepath = os.path.join(examples_dir, fscript.split("/")[0])
-    os.chdir(basepath)
-
-    # Get script/module name
-    froot = fscript.split("/")[-1]
-
-    # Use dynamic import capabilities
-    # https://www.blog.pythonlibrary.org/2016/05/27/python-201-an-intro-to-importlib/
-    print(froot, os.path.realpath(fullpath))
-    spec = importlib.util.spec_from_file_location(froot, os.path.realpath(fullpath))
-    mod = importlib.util.module_from_spec(spec)
-    s = time()
-    spec.loader.exec_module(mod)
-    print(time() - s, "seconds to run")
+# WOMBAT takes most of the time of a turbine.  These examples keep it, and the others only if WISDEM_TEST_FULL is set, as in
+# the weekly tests.
+with_wombat = ["02_reference_turbines/iea15mw_driver", "02_reference_turbines/iea3p4mw_driver"]
 
 
-class TestExamples(unittest.TestCase):
-    def test_all_scripts(self):
-        for ks, s in enumerate(all_scripts):
-            with self.subTest(f"Running: {s}", i=ks):
-                try:
-                    execute_script(s)
-                    self.assertTrue(True)
-                except Exception:
-                    self.assertEqual(s, "Success")
+# Optimizations with finite differences take minutes.  They start first, so that parallel tests do not wait for one of them,
+# and each is followed by two quick ones, because pytest-xdist gives the first processes several tests in a row.
+slow = [
+    "19_rotor_drivetrain_tower/wisdem_driver",
+    "18_rotor_tower_monopile/design_run",
+    "03_blade/blade_driver",
+    "13_design_of_experiments/doe_with_openmdao",
+    "02_reference_turbines/iea3p4mw_driver",
+    "16_inverse_design/inverse_rotor_design",
+]
+quick = [k for k in all_scripts if k not in slow]
+ordered = [k for i, first in enumerate(slow) for k in (first, *quick[2 * i : 2 * i + 2])] + quick[2 * len(slow) :]
 
 
-def suite():
-    suite = [
-        unittest.TestLoader().loadTestsFromTestCase(TestExamples),
-    ]
-    return unittest.TestSuite(suite)
+@pytest.mark.parametrize("script", ordered)
+def test_example(script, tmp_path):
+    folder = tmp_path / "examples"
+    shutil.copytree(EXAMPLES, folder, ignore=shutil.ignore_patterns("__pycache__", "*outputs*", "*_out", "refturb_output"))
+    env = dict(os.environ, MPLBACKEND="Agg")
+    if script not in with_wombat and not env.get("WISDEM_TEST_FULL"):
+        env["WISDEM_SKIP_OPEX"] = "1"
+
+    path = folder / (script + ".py")
+    run = subprocess.run(
+        [sys.executable, path.name], cwd=path.parent, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
+    )
+    shutil.rmtree(folder)
+    if run.returncode != 0:
+        pytest.fail("{} ended with code {}:\n{}".format(script, run.returncode, run.stdout[-5000:]), pytrace=False)
 
 
-if __name__ == "__main__":
-    result = unittest.TextTestRunner().run(suite())
-
-    if result.wasSuccessful():
-        exit(0)
-    else:
-        exit(1)
+@pytest.mark.skipif(not (ROOT / ".git").exists(), reason="needs the list of files in git")
+def test_all_listed():
+    """A new example has to be in one of the lists above."""
+    files = subprocess.run(["git", "ls-files", "examples/*.py"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
+    assert {k[len("examples/") : -len(".py")] for k in files} == set(all_scripts + not_run)

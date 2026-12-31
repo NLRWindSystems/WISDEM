@@ -329,7 +329,7 @@ class PlatformFrame(om.ExplicitComponent):
 
             # Rotate member inertia tensor
             I_k = util.assembleI(inputs[f"member{k}_{kname}:I_total"])
-            I_k_rot = T @ I_k @ T.T
+            I_k_rot = T.T @ I_k @ T
 
             # Now do parallel axis theorem
             I_hull += np.array(I_k_rot) + imass * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
@@ -426,8 +426,9 @@ class PlatformTurbineSystem(om.ExplicitComponent):
         for k in range(n_member):
             kname = opt['floating']['members']['name'][k]
             self.add_input(f"member{k}_{kname}:nodes_xyz", NULL * np.ones((MEMMAX, 3)), units="m")
-            self.add_input(f"member{k}_{kname}:variable_ballast_Vpts", val=np.zeros(10), units="m**3")
-            self.add_input(f"member{k}_{kname}:variable_ballast_spts", val=np.zeros(10))
+            n_pts = 10 * max(opt["floating"]["members"]["n_ballasts"][k], 1)
+            self.add_input(f"member{k}_{kname}:variable_ballast_Vpts", val=np.zeros(n_pts), units="m**3")
+            self.add_input(f"member{k}_{kname}:variable_ballast_spts", val=np.zeros(n_pts))
 
         self.add_output("system_structural_center_of_mass", np.zeros(3), units="m")
         self.add_output("system_structural_mass", 0.0, units="kg")
@@ -485,6 +486,8 @@ class PlatformTurbineSystem(om.ExplicitComponent):
         for k in range(n_member):
             
             kname = opt['floating']['members']['name'][k]
+            for var, size in (("cg", 3), ("mass", 1), ("I", 6)):  # no values of an earlier run for members without ballast
+                outputs[f"member{k}_{kname}:variable_ballast_{var}"] = np.zeros(size)
             if V_variable_member[k] == 0.0:
                 continue
 
@@ -543,12 +546,12 @@ class PlatformTurbineSystem(om.ExplicitComponent):
                 continue
             r_k = np.sqrt(V_variable_member[k] / h_k / np.pi)
             I_k = (
-                m_variable_member[k] * np.r_[(3 * r_k**2 + h_k**2) / 12.0 * np.ones(2), 0.5 * r_k**2, np.ones(3)]
+                m_variable_member[k] * np.r_[(3 * r_k**2 + h_k**2) / 12.0 * np.ones(2), 0.5 * r_k**2, np.zeros(3)]
             )
 
             # Rotate I to global c.s.
             T = util.rotate_align_vectors(vec_k, unit_z)
-            I_k_rot = T @ util.assembleI(I_k) @ T.T
+            I_k_rot = T.T @ util.assembleI(I_k) @ T
 
             # Now do parallel axis theorem
             R = cg_variable - cg_variable_member[k, :]
@@ -574,8 +577,10 @@ class PlatformTurbineSystem(om.ExplicitComponent):
         R = cg_sys_total - cg_plat_total
         I_sys += I_total + outputs["platform_mass"] * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
 
-        R = cg_sys_total - inputs["transition_node"]  # turbine I is already at base, not at its cg
-        I_sys += I_turb + m_turb * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
+        # The inertia of the turbine is about the transition node: go to its own center of mass first
+        for R, sign in ((cg_sys_total - cg_turb, 1.0), (inputs["transition_node"] - cg_turb, -1.0)):
+            I_sys += sign * m_turb * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
+        I_sys += I_turb
         outputs["system_I"] = util.unassembleI(I_sys)
 
 

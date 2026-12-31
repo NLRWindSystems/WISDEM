@@ -3,10 +3,12 @@
 
 import numpy as np
 import openmdao.api as om
-from scipy.special import ellipeinc
 
 import wisdem.commonse.utilities as util
 from wisdem.commonse.cross_sections import IBeam
+
+
+WEB_MIN = 0.01  # smallest height of the web of the I-beams of a geared bedplate [m]
 
 
 def rod_prop(s, Di, ti, rho):
@@ -104,7 +106,11 @@ class Layout(om.ExplicitComponent):
     bedplate_cm : numpy array[3], [m]
         Bedplate center of mass
     bedplate_I : numpy array[6], [kg*m**2]
-        Bedplate mass moment of inertia about base
+        Bedplate mass moment of inertia about its center of mass
+    s_hub : float, [m]
+        Hub flange s-coordinate along drivetrain, from the same origin as those of the other components
+    shaft_height : float, [m]
+        Height of the shaft axis above the tower top at the origin of the s-coordinates
     s_mb1 : float, [m]
         Bearing 1 s-coordinate along drivetrain, measured from bedplate
     s_mb2 : float, [m]
@@ -151,6 +157,8 @@ class Layout(om.ExplicitComponent):
         self.add_output("bedplate_mass", val=0.0, units="kg")
         self.add_output("bedplate_cm", val=np.zeros(3), units="m")
         self.add_output("bedplate_I", val=np.zeros(6), units="kg*m**2")
+        self.add_output("s_hub", val=0.0, units="m")
+        self.add_output("shaft_height", val=0.0, units="m")
         self.add_output("s_mb1", val=0.0, units="m")
         self.add_output("s_mb2", val=0.0, units="m")
         self.add_output("s_stator", val=0.0, units="m")
@@ -288,7 +296,7 @@ class DirectLayout(Layout):
         ds = 0.5 * np.ones(2)
         s_drive = np.cumsum(np.r_[0.0, L_2n * ds, L_12 * ds, L_h1 * ds])
         L_drive = s_drive[-1]
-        outputs["L_drive"] = L_drive
+        outputs["L_drive"] = outputs["s_hub"] = L_drive
 
         # From Overhang input (dist from center of tower measured in yaw-aligned
         # c.s.-parallel to ground), compute bedplate length and height
@@ -299,6 +307,7 @@ class DirectLayout(Layout):
         H_bedplate = H_drive - (L_drive + 0.5 * D_hub) * np.sin(tilt)  # Keep eccentricity under control
         outputs["L_bedplate"] = L_bedplate
         outputs["H_bedplate"] = H_bedplate
+        outputs["shaft_height"] = H_bedplate  # the shaft starts at the end of the bedplate
 
         # Discretize the drivetrain from bedplate end to hub
         # Note that the offset from the bedplate to the tower center line is taken into account in drive_components by "shaft0"
@@ -356,13 +365,12 @@ class DirectLayout(Layout):
         # This finds the central angle (rad2) given the parametric angle (rad)
         rad2 = np.arctan2(z_c/H_bedplate, dw * x_c/L_bedplate)
 
-        # arc length from eccentricity of the centroidal ellipse using incomplete elliptic integral of the second kind
-        if L_bedplate >= H_bedplate:
-            ecc = np.sqrt(1 - (H_bedplate / L_bedplate) ** 2)
-            arc = L_bedplate * np.diff(ellipeinc(rad2, ecc))
-        else:
-            ecc = np.sqrt(1 - (L_bedplate / H_bedplate) ** 2)
-            arc = H_bedplate * np.diff(ellipeinc(rad2, ecc))
+        # Arc length of the centroidal ellipse between the points, by Gauss-Legendre integration
+        points, weights = np.polynomial.legendre.leggauss(8)
+        half = 0.5 * np.diff(rad2)[:, np.newaxis]
+        angle = 0.5 * (rad2[1:] + rad2[:-1])[:, np.newaxis] + half * points
+        speed = np.sqrt((L_bedplate * np.sin(angle)) ** 2 + (H_bedplate * np.cos(angle)) ** 2)
+        arc = np.sum(half * weights * speed, axis=1)
 
         # Mass and MoI properties
         x_c_sec = util.nodal2sectional(x_c)[0]
@@ -384,8 +392,8 @@ class DirectLayout(Layout):
                     (1.0 / 12.0) * (3 * (r_bed_o_k**2 + r_bed_i_k**2) + arc[k] ** 2),
                 ]
             )
-            I_sec_rot = util.rotateI(I_sec, 0.5 * np.pi - rad2[k], axis="y")
-            R_k = np.array([x_c_sec[k] - x_c[0], 0.0, z_c_sec[k]])
+            I_sec_rot = util.rotateI(I_sec, dw * (0.5 * np.pi - rad2[k]), axis="y")
+            R_k = np.array([x_c_sec[k], 0.0, z_c_sec[k]]) - cm
             I_bed += util.assembleI(I_sec_rot) + mass[k] * (np.dot(R_k, R_k) * np.eye(3) - np.outer(R_k, R_k))
 
         # Now shift origin to be at tower top
@@ -471,6 +479,10 @@ class GearedLayout(Layout):
         material density
     hss_mass_user : float, [kg]
         User override of hss mass
+    D_gearbox : float, [m]
+        Gearbox outer diameter
+    R_generator : float, [m]
+        Generator outer radius
 
     Returns
     -------
@@ -501,6 +513,8 @@ class GearedLayout(Layout):
         self.add_input("hss_wall_thickness", np.zeros(2), units="m")
         self.add_input("hss_rho", val=0.0, units="kg/m**3")
         self.add_input("hss_mass_user", val=0.0, units="kg")
+        self.add_input("D_gearbox", val=0.0, units="m")
+        self.add_input("R_generator", val=0.0, units="m")
         self.add_input("bedplate_flange_width", val=0.0, units="m")
         self.add_input("bedplate_flange_thickness", val=0.0, units="m")
         self.add_input("bedplate_web_thickness", val=0.0, units="m")
@@ -558,12 +572,15 @@ class GearedLayout(Layout):
         # Put tower at 0 position
         s_tower = s_drive[-1] + 0.5 * D_hub - L_overhang / np.cos(tilt)
         s_drive -= s_tower
+        s_hub_center = s_drive[-1] + 0.5 * D_hub
         outputs["s_drive"] = s_drive
+        outputs["s_hub"] = s_drive[-1]
+        outputs["shaft_height"] = H_drive - L_overhang * np.tan(tilt)
 
         # Discretize the drivetrain from generator to hub
         s_stator = s_drive[0]
         s_rotor = s_drive[1]
-        s_generator = 0.5*(s_rotor + s_stator)
+        s_generator = s_drive[1]  # middle of the generator, which extends from s_drive[0] to s_drive[2]
         s_mb1 = s_drive[9]
         s_mb2 = s_drive[7]
         s_gearbox = s_drive[5]
@@ -603,18 +620,25 @@ class GearedLayout(Layout):
         outputs["D_shaft_mb2"]  = D_lss_mb[1]
         
         # ------- Bedplate I-beam properties ----------------
-        L_bedplate = (L_drive + 0.5 * D_hub) * np.cos(tilt)
-        H_bedplate = H_drive - (L_drive + 0.5 * D_hub) * np.sin(tilt)  # Subtract thickness of platform plate
+        # The beams extend from the end of the generator to the hub flange, and are below the gearbox and the generator, whose
+        # lowest points are at their rear ends
+        L_bedplate = L_drive * np.cos(tilt)
+        s_rear = s_hub_center - np.array([s_drive[4], s_drive[0]])  # distance from the center of the hub
+        R_rear = np.array([0.5 * float(inputs["D_gearbox"][0]), float(inputs["R_generator"][0])])
+        H_bedplate = np.min(H_drive - s_rear * np.sin(tilt) - R_rear * np.cos(tilt))
         outputs["L_bedplate"] = L_bedplate
         outputs["H_bedplate"] = H_bedplate
-        bed_h_web = H_bedplate - 2 * bed_t_flange - 0.05  # Leave some extra room for plate?
+        room_web = H_bedplate - 2 * bed_t_flange - 0.05  # Leave some extra room for the platform plate
+        outputs["constr_height"] = room_web  # Should be > 0
+        # Without room, keep a small web so that the analysis can go on
+        bed_h_web = max(room_web, WEB_MIN)
 
         yoff = 0.25 * D_top
         myI = IBeam(bed_w_flange, bed_t_flange, bed_h_web, bed_t_web)
         m_bedplate = myI.Area * L_bedplate * bedplate_rho
-        cg_bedplate = np.r_[Cup * (L_overhang - 0.5 * L_bedplate), 0.0, myI.CG]  # from tower top
+        cg_bedplate = np.r_[Cup * (L_overhang - 0.5 * D_hub * np.cos(tilt) - 0.5 * L_bedplate), 0.0, myI.CG]  # from tower top
         I_bedplate = (
-            bedplate_rho * L_bedplate * np.r_[myI.J0, myI.Ixx, myI.Iyy]
+            bedplate_rho * L_bedplate * np.r_[myI.Ixx + myI.Iyy, myI.Ixx, myI.Iyy]
             + m_bedplate * L_bedplate**2 / 12.0 * np.r_[0.0, 1.0, 1.0]
             + m_bedplate * yoff**2 * np.r_[1.0, 0.0, 1.0]
         )
@@ -626,5 +650,4 @@ class GearedLayout(Layout):
 
         # ------- Constraints ----------------
         outputs["constr_length"] = (L_drive + 0.5 * D_hub) * np.cos(tilt) - L_overhang - 0.5 * D_top  # Should be > 0
-        outputs["constr_height"] = H_bedplate  # Should be > 0
         # ------------------------------------

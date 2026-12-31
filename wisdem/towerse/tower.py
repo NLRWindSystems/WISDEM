@@ -65,10 +65,12 @@ class TurbineMass(om.ExplicitComponent):
 
     Parameters
     ----------
-    hub_height : float, [m]
-        Hub-height
+    joint1 : numpy array[3], [m]
+        Global position of the tower base
+    joint2 : numpy array[3], [m]
+        Global position of the tower top
     rna_mass : float, [kg]
-        Total tower mass
+        Total RNA mass
     rna_I : numpy array[6], [kg*m**2]
         Mass moment of inertia of RNA about tower top [xx yy zz xy xz yz]
     rna_cg : numpy array[3], [m]
@@ -76,7 +78,7 @@ class TurbineMass(om.ExplicitComponent):
     tower_mass : float, [kg]
         Total tower mass
     tower_center_of_mass : float, [m]
-        z-position of center of mass of tower
+        Height of the center of mass of the tower above its base
     tower_I_base : numpy array[6], [kg*m**2]
         Mass moment of inertia of tower about base [xx yy zz xy xz yz]
 
@@ -85,13 +87,16 @@ class TurbineMass(om.ExplicitComponent):
     turbine_mass : float, [kg]
         Total mass of tower+rna
     turbine_center_of_mass : numpy array[3], [m]
-        xyz-position of tower+rna center of mass
+        Global position of the tower+rna center of mass
+    turbine_cg_base : numpy array[3], [m]
+        Position of the tower+rna center of mass relative to the tower base
     turbine_I_base : numpy array[6], [kg*m**2]
-        mass moment of inertia of tower about base [xx yy zz xy xz yz]
+        Mass moment of inertia of tower+rna about the tower base [xx yy zz xy xz yz]
 
     """
 
     def setup(self):
+        self.add_input("joint1", val=np.zeros(3), units="m")
         self.add_input("joint2", val=np.zeros(3), units="m")
         self.add_input("rna_mass", val=0.0, units="kg")
         self.add_input("rna_I", np.zeros(6), units="kg*m**2")
@@ -102,6 +107,7 @@ class TurbineMass(om.ExplicitComponent):
 
         self.add_output("turbine_mass", val=0.0, units="kg")
         self.add_output("turbine_center_of_mass", val=np.zeros(3), units="m")
+        self.add_output("turbine_cg_base", val=np.zeros(3), units="m")
         self.add_output("turbine_I_base", np.zeros(6), units="kg*m**2")
 
     def compute(self, inputs, outputs):
@@ -111,15 +117,19 @@ class TurbineMass(om.ExplicitComponent):
 
         outputs["turbine_mass"] = m_turb = m_rna + m_tow
 
-        cg_rna = inputs["rna_cg"] + inputs["joint2"]
+        # All positions relative to the tower base
+        R = inputs["joint2"] - inputs["joint1"]  # rna_I is already at tower top, so R goes to tower top, not rna_cg
         cg_tower = np.r_[0.0, 0.0, inputs["tower_center_of_mass"]]
-        outputs["turbine_center_of_mass"] = (m_rna * cg_rna + m_tow * cg_tower) / m_turb
+        outputs["turbine_cg_base"] = cg = (m_rna * (inputs["rna_cg"] + R) + m_tow * cg_tower) / m_turb
+        outputs["turbine_center_of_mass"] = inputs["joint1"] + cg
 
-        R = inputs["joint2"]  # rna_I is already at tower top, so R goes to tower top, not rna_cg
-        I_tower = util.assembleI(inputs["tower_I_base"])
-        I_rna = util.assembleI(inputs["rna_I"]) + m_rna * (np.dot(R, R) * np.eye(3) - np.outer(R, R))
-        outputs["turbine_I_base"] = util.unassembleI(I_tower + I_rna)
-        
+        # The parallel axis theorem only holds from the center of mass: move the RNA there first, then to the tower base
+        def offset(x):
+            return np.dot(x, x) * np.eye(3) - np.outer(x, x)
+
+        I_rna = util.assembleI(inputs["rna_I"]) + m_rna * (offset(inputs["rna_cg"] + R) - offset(inputs["rna_cg"]))
+        outputs["turbine_I_base"] = util.unassembleI(util.assembleI(inputs["tower_I_base"]) + I_rna)
+
 
 class TowerFrame(om.ExplicitComponent):
     """
@@ -333,7 +343,7 @@ class TowerFrame(om.ExplicitComponent):
                 np.array([n], dtype=np.int_),  # -1 b/c crash if added at final node
                 np.array([rna_F[0]]),
                 np.array([rna_F[1]]),
-                np.array([rna_F[2]]),
+                np.array([rna_F[2] - gravity * inputs["lumped_mass"][-1]]),  # the RNA has its weight in rna_F
                 np.array([rna_M[0]]),
                 np.array([rna_M[1]]),
                 np.array([rna_M[2]]),
@@ -345,7 +355,7 @@ class TowerFrame(om.ExplicitComponent):
             # trapezoidally distributed loads
             EL = np.arange(1, n)
             xx1 = xy1 = xz1 = np.zeros(n - 1)
-            xx2 = xy2 = xz2 = 0.99 * L  # subtract small number b.c. of precision
+            xx2 = xy2 = xz2 = (1.0 - 1e-5) * L  # subtract small number b.c. of precision
             wx1 = Px[:-1]
             wx2 = Px[1:]
             wy1 = Py[:-1]
@@ -362,15 +372,15 @@ class TowerFrame(om.ExplicitComponent):
         total_lumped_mass = copy.copy(inputs["lumped_mass"])
         total_lumped_mass[-1] += inputs["rna_mass"][0] 
         
-        # Add mass for modal analysis only (loads are captured in rna_F & rna_M)
+        # The RNA mass is for the modal analysis only (loads are captured in rna_F & rna_M), others have weight too
         mID = np.arange(n, dtype=np.int_)+1 # 1-based indexing for frame3dd
         m_add = total_lumped_mass
         cg_add = np.zeros([3, n])
         if total_lumped_mass[-1] > 0:
-            cg_add[:,n-1] = inputs["rna_cg"]/total_lumped_mass[-1]
+            cg_add[:,n-1] = inputs["rna_cg"] * inputs["rna_mass"][0] / total_lumped_mass[-1]
         I_add = np.zeros([6,n])
         I_add[:,n-1] = inputs["rna_I"]
-        add_gravity = False
+        add_gravity = [True] * (n - 1) + [False]
         self.frame.changeExtraNodeMass(
             mID,
             m_add,
@@ -529,6 +539,10 @@ class TowerSEProp(om.Group):
         )
 
         self.add_subsystem(
+            "refine_cd", RefineDrag(modeling_options=mod_opt), promotes=[("cd_in", "tower_cd_in"), "cd_usr"]
+        )
+
+        self.add_subsystem(
             "member",
             mem.MemberStandard(column_options=temp_opt, idx=0, n_mat=n_mat, n_refine=mod_opt["n_refine"], member_shape = "circular"),
             promotes=promlist
@@ -567,21 +581,37 @@ class RefineLumpedMass(om.ExplicitComponent):
         self.add_output("lumped_mass", np.zeros(n_full), units="kg")
     
     def compute(self, inputs, outputs):
-        mod_opt = self.options["modeling_options"]
-        n_height = mod_opt["n_height"]
-        n_full = get_nfull(n_height, nref=mod_opt["n_refine"])
+        # The masses stay at the nodes of the input
+        outputs["lumped_mass"] = 0.0
+        outputs["lumped_mass"][:: self.options["modeling_options"]["n_refine"]] = inputs["lumped_mass_in"]
 
-        # Refine the lumped mass
-        lumped_mass_input = inputs["lumped_mass_in"]
-        lumped_mass_refined = np.zeros(n_full)
-        lumped_mass_refined[0] = lumped_mass_input[0]  # base mass
-        for i in range(1, n_height):
-            start_idx = (i - 1) * mod_opt["n_refine"]
-            end_idx = i * mod_opt["n_refine"]
-            lumped_mass_refined[start_idx:end_idx] = 0 # insert zeros to match the refined nodes
-            lumped_mass_refined[end_idx - 1] = lumped_mass_input[i]  # last point of the segment
-        
-        outputs["lumped_mass"] = lumped_mass_refined
+
+class RefineDrag(om.ExplicitComponent):
+    """
+    Interpolate the drag coefficients to the nodes of the refined tower.  Negative values, the default, stand for the
+    coefficients of a cylinder that depend on the Reynolds number.
+    """
+
+    def initialize(self):
+        self.options.declare("modeling_options")
+
+    def setup(self):
+        mod_opt = self.options["modeling_options"]
+        if "n_height" not in mod_opt:
+            mod_opt["n_height"] = mod_opt["n_height_tower"]
+        n, n_full = mod_opt["n_height"], get_nfull(mod_opt["n_height"], nref=mod_opt["n_refine"])
+        self.add_input("cd_in", -np.ones(n))
+        self.add_output("cd_usr", -np.ones(n_full))
+        x = np.arange(n_full) / mod_opt["n_refine"]
+        self.weights = np.stack([np.interp(x, np.arange(n), unit) for unit in np.eye(n)], axis=1)
+
+    def compute(self, inputs, outputs):
+        outputs["cd_usr"] = self.weights @ inputs["cd_in"]
+
+    def setup_partials(self):
+        rows, cols = np.nonzero(self.weights)
+        self.declare_partials("cd_usr", "cd_in", rows=rows, cols=cols, val=self.weights[rows, cols])
+
 
 class DistributeLumpedMass(om.ExplicitComponent):
     """
@@ -698,7 +728,6 @@ class TowerSEPerf(om.Group):
                 "section_rho",
                 "section_E",
                 "section_G",
-                "section_L",
                 "qdyn",
                 ("bending_height", "tower_height"),
             ],
