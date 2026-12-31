@@ -28,21 +28,35 @@ struct Options {
   bool rotation = false;         // Du-Selig lift, Eggers drag
   double du_a = 1, du_b = 1, du_d = 1;
   int npts = 20;                 // scan points per quadrant
+  double skew = 0;               // factor K of the skewed wake correction, 15 pi / 32 after Pitt and Peters
 };
 
-enum Lane { kR, kChord, kTwist, kRhub, kRtip, kVx, kVy, kPitch, kRho, kMu, kSound, kDcl, kDcd, kDcm, kSlope, kAlpha0, kInputs };
+enum Lane { kR, kChord, kTwist, kRhub, kRtip, kVx, kVy, kPitch, kRho, kMu, kSound, kDcl, kDcd, kDcm, kSlope, kAlpha0, kAlong, kSkew2, kInputs };
 enum Out { oNp, oTp, oMp, oA, oAp, oU, oV, oPhi, oAlpha, oW, oRe, oMach, oCl, oCd, oCm, oCn, oCt, oF, oTwist, kOutputs };
+
+// Skewed wake: relative change of the axial induction a, K tan(chi / 2) cos(psi - psi0) r / R with the angle of the wake
+// chi = (1 + 0.6 a) chi0.  Written with the component of the wind's direction along the blade, sin(chi0) cos(psi - psi0), and
+// q = sin(chi0)^2, because psi0 has no value without skew.
+template <class T>
+T skewed_wake(const T& a, const T& along, const T& q, double K) {
+  using std::atan2; using std::cos; using std::sin; using std::sqrt;
+  const T k = 0.5 * (1.0 + 0.6 * a);
+  if (value(q) < 1e-5) return K * along * k * (1.0 + q * (k * k / 3.0 + 1.0 / 6));
+  const T s = sqrt(q), half = k * atan2(s, T(sqrt(1.0 - q + 1e-30)));
+  if (value(half) >= kPi / 4) return K * along / s;  // limit as in AeroDyn
+  return K * along / s * sin(half) / cos(half);
+}
 
 template <class T> T prandtl(const T& f) { return (2.0 / kPi) * acos(exp(-f)); }
 
 // Residual at phi, and with q != nullptr all section results.
 template <class T>
 T section(const T& phi, const T* x, const AirfoilData& af, const Options& o, T* q) {
-  using std::abs; using std::acos; using std::cos; using std::exp; using std::log; using std::pow; using std::sin; using std::sqrt;
+  using std::abs; using std::acos; using std::atan2; using std::cos; using std::exp; using std::log; using std::pow; using std::sin; using std::sqrt;
   const T &r = x[kR], &c = x[kChord], &Vx = x[kVx], &Vy = x[kVy];
   const double side = o.turbine ? -1.0 : 1.0;
   const T sp = sin(phi), cp = cos(phi);
-  const T alpha = o.inverse ? x[kTwist] : o.turbine ? T(phi - x[kTwist] - x[kPitch]) : T(x[kTwist] + x[kPitch] - phi);
+  T alpha = o.inverse ? x[kTwist] : o.turbine ? T(phi - x[kTwist] - x[kPitch]) : T(x[kTwist] + x[kPitch] - phi);
 
   T F(1.0);
   if (o.tip_loss) F = F * prandtl(T(o.B / 2.0 * (x[kRtip] - r) / (r * abs(sp))));
@@ -50,7 +64,7 @@ T section(const T& phi, const T* x, const AirfoilData& af, const Options& o, T* 
 
   const T W0 = sqrt(Vx * Vx + Vy * Vy);
   T W = W0, Re, Mach, cl, cd, cm, cn, ct, R;
-  for (int it = 0; it < o.re_iterations; ++it) {
+  const auto air = [&]() {  // coefficients at alpha and W
     Re = x[kRho] * W * c / x[kMu];
     Mach = W / x[kSound];
     T k[3]; lookup(af, alpha, Re, Mach, k);
@@ -73,6 +87,9 @@ T section(const T& phi, const T* x, const AirfoilData& af, const Options& o, T* 
         cd = cd + dcl * (sin(alpha) - 0.12 * cos(alpha)) / (cos(alpha) + 0.12 * sin(alpha));
       }
     }
+  };
+  for (int it = 0; it < o.re_iterations; ++it) {
+    air();
     const T lp = side * cl;
     cn = lp * cp - cd * sp; ct = lp * sp + cd * cp;
     if (!o.induction) { R = Vy * sp - Vx * cp; continue; }
@@ -96,22 +113,34 @@ T section(const T& phi, const T* x, const AirfoilData& af, const Options& o, T* 
   }
   if (!q) return R;
 
-  const T load = 0.5 * x[kRho] * W * W * c;
-  const T u = W * sp - Vx, v = Vy - W * cp;
+  T u = W * sp - Vx;
+  const T v = Vy - W * cp;
   // Loads carry the tip loss, velocities do not: G gives the wake velocity with the same thrust
   T arg = Vx * Vx + 4.0 * u * (Vx + u) * F;
   if (!(value(arg) > 1e-12 * value(W0) * value(W0))) arg = T(1e-12 * value(W0) * value(W0));
   T root = sqrt(arg); if (value(W * sp) < 0) root = -root;
   const T bottom = Vx + root;
   const T G = !o.induction || value(bottom) == 0 ? T(1.0) : T(2.0 * (Vx + u) * F / bottom);
+  T angle = phi;
+  if (o.skew != 0 && o.induction && !o.inverse && value(Vx) != 0) {  // the axial induction changes, the tangential one does not
+    u = u * (1.0 + skewed_wake(T(side * u / Vx), x[kAlong], x[kSkew2], o.skew) * r / x[kRtip]);
+    const T axial = Vx + u, around = Vy - v;
+    angle = atan2(axial, around);
+    W = sqrt(axial * axial + around * around);
+    alpha = alpha + side * (phi - angle);
+    if (o.re_iterations == 1) { const T full = W; W = W0; air(); W = full; } else air();
+    const T lp = side * cl, sa = axial / W, ca = around / W;
+    cn = lp * ca - cd * sa; ct = lp * sa + cd * ca;
+  }
+  const T load = 0.5 * x[kRho] * W * W * c;
   q[oNp] = side * cn * load; q[oTp] = side * ct * load; q[oMp] = cm * load * c;
   q[oA] = value(Vx) == 0 ? T(0.0) : T(side * u / Vx);
   q[oAp] = value(Vy) == 0 ? T(0.0) : T(side * v / Vy);
   q[oU] = side * u * G; q[oV] = side * v * G;
-  q[oPhi] = phi; q[oAlpha] = alpha; q[oW] = W;
+  q[oPhi] = angle; q[oAlpha] = alpha; q[oW] = W;
   q[oRe] = x[kRho] * W * c / x[kMu]; q[oMach] = W / x[kSound];
   q[oCl] = cl; q[oCd] = cd; q[oCm] = cm; q[oCn] = side * cn; q[oCt] = side * ct; q[oF] = F;
-  q[oTwist] = o.inverse ? (o.turbine ? T(phi - alpha - x[kPitch]) : T(alpha + phi - x[kPitch])) : x[kTwist];
+  q[oTwist] = o.inverse ? (o.turbine ? T(angle - alpha - x[kPitch]) : T(alpha + angle - x[kPitch])) : x[kTwist];
   return R;
 }
 
@@ -188,10 +217,11 @@ inline Complex solve_phi(double phi, const Complex* x, const AirfoilData& af, co
 }
 
 // ---- wind and motion at the sections ---------------------------------------
+// Results: normal and tangential velocity, and kAlong and kSkew2.
 // r and precurve hold the station and its neighbours; there: bit 1 inner, bit 2 outer exists.
 template <class T>
 void inflow(const T r[3], const T pc[3], int there, const T& ps, const T& precone, const T& tilt, const T& yaw,
-            const T& hub, const T& shear, const T& az, const T& U, const T& Omega, T& Vx, T& Vy) {
+            const T& hub, const T& shear, const T& az, const T& U, const T& Omega, T q[4]) {
   using std::atan2; using std::cos; using std::log; using std::pow; using std::sin; using std::exp;
   const T sk = sin(precone), ck = cos(precone);
   T X[3], Z[3];
@@ -204,8 +234,11 @@ void inflow(const T r[3], const T pc[3], int there, const T& ps, const T& precon
   const T sc = sin(cone), cc = cos(cone), sy = sin(yaw), cy = cos(yaw), st = sin(tilt), ct = cos(tilt), sa = sin(az), ca = cos(az);
   const T height = (ps * sa + Z[1] * ca) * ct - X[1] * st;
   const T V = U * exp(shear * log(1.0 + height / hub));
-  Vx = V * ((cy * st * ca + sy * sa) * sc + cy * ct * cc) - Omega * ps * sc;
-  Vy = V * (cy * st * sa - sy * ca) + Omega * Z[1];
+  q[0] = V * ((cy * st * ca + sy * sa) * sc + cy * ct * cc) - Omega * ps * sc;
+  q[1] = V * (cy * st * sa - sy * ca) + Omega * Z[1];
+  // direction of the wind: component along the radius, and the square of that in the plane of rotation
+  q[2] = cy * st * ca + sy * sa;
+  q[3] = st * st * cy * cy + sy * sy;
 }
 
 // ---- integration along the blade -------------------------------------------

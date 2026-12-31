@@ -100,6 +100,9 @@ class Rotor:
     end_offset : float
         sections exactly at Rhub or Rtip, where loads vanish, are moved inwards by this fraction of the blade
         length, at most half way to the next section
+    skewed_wake : bool or float
+        more axial induction on the side of the rotor to which the wake leans in yaw and tilt, and less on the other: the correction of Glauert,
+        Pitt and Peters as in AeroDyn, 1 + K tan(chi / 2) cos(psi) r / Rtip.  A number is K; True: 15 pi / 32.  For turbines
     n_scan : int
         points per quadrant in the search for the inflow angle
 
@@ -111,7 +114,7 @@ class Rotor:
                  presweep_tip=None, precone=0.0, tilt=0.0, yaw=0.0, hub_height=80.0, shear=0.0, n_sector=8, rho=1.225,
                  mu=1.81206e-5, sound=340.3, turbine=True, tip_loss=True, hub_loss=True, swirl=True, drag=True,
                  induction=None, buhl_with_loss=True, re_iterations=1, prandtl_glauert=False, skin_friction=None,
-                 rotational_augmentation=False, end_offset=0.01, n_scan=20):
+                 rotational_augmentation=False, skewed_wake=False, end_offset=0.01, n_scan=20):
         self.r = _array(r).ravel().copy()
         n = len(self.r)
         for name, x in (("chord", chord), ("theta", theta), ("precurve", precurve), ("presweep", presweep)):
@@ -147,6 +150,9 @@ class Rotor:
             o.rotation = True
             if rotational_augmentation is not True:
                 o.du_a, o.du_b, o.du_d = map(float, rotational_augmentation)
+        o.skew = 15 * np.pi / 32 if skewed_wake is True else float(skewed_wake or 0.0)
+        if o.skew and not self.turbine:
+            raise ValueError("the skewed wake correction is only for turbines")
         if o.re_iterations < 1:
             raise ValueError("re_iterations must be at least 1")
         self._options = o
@@ -201,8 +207,8 @@ class Rotor:
         return r, curve, sweep, ((A, P, C, S) if moved else None)
 
     # ---- sections ----------------------------------------------------------------
-    def _solve(self, r, Vx, Vy, pitch, still, derivatives, inverse=None, sensitivities=False):
-        """Core results (cases, sections, outputs) and derivatives; `still` marks cases without rotation.
+    def _solve(self, r, V, pitch, still, derivatives, inverse=None, sensitivities=False):
+        """Core results (cases, sections, outputs) and derivatives, for V of `_core.velocities`; `still` marks cases without rotation.
 
         With `sensitivities`, the last result is (values (cases, sections, 9), their derivatives or None, derivatives).
         """
@@ -212,7 +218,7 @@ class Rotor:
             setattr(o, name, value)
         o.inverse = inverse is not None
         twist = _array(self.theta * DEG if inverse is None else inverse)
-        m, n = Vx.shape
+        m, n = V.shape[:2]
         parts = []
         still = still if self.induction is None else np.zeros(m, dtype=bool)
         for off in (False, True):
@@ -220,8 +226,8 @@ class Rotor:
             if len(at) == 0:
                 continue
             o.induction = self.induction is not False and not off
-            args = [o, core, r, self.chord, twist, self.Rhub, self.Rtip, Vx[at], Vy[at], pitch[at], self.rho, self.mu, self.sound]
-            if self._complex(r, twist, Vx, Vy, pitch):
+            args = [o, core, r, self.chord, twist, self.Rhub, self.Rtip, V[at, :, 0], V[at, :, 1], V[at, :, 2:], pitch[at], self.rho, self.mu, self.sound]
+            if self._complex(r, twist, V, pitch):
                 parts.append((at, (*_core.sections_complex(*args[:2], *map(_complex_array, args[2:]), sensitivities), None)))
             else:
                 parts.append((at, _core.sections(*(_array(a) if np.ndim(a) and a is not core else a for a in args), derivatives or sensitivities, sensitivities and derivatives)))
@@ -268,7 +274,7 @@ class Rotor:
             V, JV = _core.velocities(*(_array(a) if np.ndim(a) else a for a in args), derivatives)
         if not np.all(np.isfinite(V)):
             raise ValueError("the wind profile has no value at some sections: they are below the ground")
-        out, status, J = self._solve(r, V[..., 0], V[..., 1], pitch * DEG, Omega.real == 0, derivatives, inverse, sensitivities)
+        out, status, J = self._solve(r, V, pitch * DEG, Omega.real == 0, derivatives, inverse, sensitivities)
         return r, curve, sweep, chain, V, JV, out, status, J
 
     @staticmethod
@@ -276,7 +282,7 @@ class Rotor:
         """Derivatives of section outputs ks, shape (cases, stations, ks), with respect to inputs in SI units.  r and
         precurve have one more axis: inner neighbour, own station, outer neighbour."""
         J = J[:, :, ks, :]
-        dV = np.einsum("mikv,mivl->mikl", J[..., 5:7], JV)
+        dV = np.einsum("mikv,mivl->mikl", J[..., [5, 6, 16, 17]], JV)
         tri = dV[..., 0:3].copy()
         tri[..., 1] += J[..., 0]
         d = dict(r=tri, precurve=dV[..., 3:6], presweep=dV[..., 6], chord=J[..., 1], theta=J[..., 2], Rhub=J[..., 3], Rtip=J[..., 4],
@@ -421,10 +427,11 @@ class Rotor:
                 full[wrt] = np.moveaxis(local[wrt], 1, 2) if wrt in local else np.zeros((m, K, n))
         return {(k, wrt): x[:, j] * (_UNIT.get(wrt, 1.0) * _OUT_UNIT.get(k, 1.0)) for wrt, x in full.items() for j, k in enumerate(names)}
 
-    def loads_from_velocity(self, Vx, Vy, pitch=0.0):
+    def loads_from_velocity(self, Vx, Vy, pitch=0.0, along=0.0, across=None):
         """Loads at the sections for any normal and tangential velocities (m/s) of shape (stations,) or (cases, stations).
 
-        Without derivatives; the same results as `loads`.
+        Without derivatives; the same results as `loads`.  For `skewed_wake`: along is the sine of the angle between wind and shaft, times the cosine of the
+        angle from the side of the rotor to which the wake leans to the blade; across is the square of that sine, by default along^2.
         """
         n = len(self.r)
         single = max(np.ndim(Vx), np.ndim(Vy)) < 2 and np.ndim(pitch) == 0
@@ -432,7 +439,8 @@ class Rotor:
         shape = np.broadcast_shapes(np.shape(np.atleast_2d(Vx)), np.shape(np.atleast_2d(Vy)), (len(p), n))
         Vx, Vy = np.broadcast_to(Vx, shape), np.broadcast_to(Vy, shape)
         r = self._positions()[0]
-        out, status, _ = self._solve(r, Vx, Vy, np.broadcast_to(p, shape[:1]) * DEG, np.all(Vy.real == 0, axis=1), False)
+        V = np.stack(np.broadcast_arrays(Vx, Vy, along, along**2 if across is None else across), axis=-1)
+        out, status, _ = self._solve(r, V, np.broadcast_to(p, shape[:1]) * DEG, np.all(Vy.real == 0, axis=1), False)
         values = {k: out[..., i] * _OUT_UNIT.get(k, 1.0) for k, i in _OUT.items() if k != "twist"}
         values.update(Vx=Vx, Vy=Vy, status=status.astype(int), r=np.broadcast_to(r, shape))
         return Results(self._pack(values, single))
@@ -634,7 +642,7 @@ class Rotor:
         Returns
         -------
         results : Results
-            theta (deg), an average over one revolution, and alpha (deg).  `d["theta", wrt]` are derivatives at
+            theta (deg), an average over one revolution without `skewed_wake`, and alpha (deg).  `d["theta", wrt]` are derivatives at
             fixed angles of attack, and `d["theta", "alpha"]` those with respect to them.
 
         The rotor itself is not changed: use ``rotor.theta = result.theta``.

@@ -44,18 +44,18 @@ static void sensitivities(const T& phi, const T* x, const AirfoilData& af, const
 // Loads at n sections for m cases.  Returns results (m, n, outputs), status (m, n) and, if
 // wanted, derivatives (m, n, outputs, inputs) and those of the sensitivities (m, n, 9, inputs).
 static nb::tuple sections(const Options& o, const std::vector<const AirfoilData*>& af, In r, In chord, In twist, double Rhub,
-                          double Rtip, In Vx, In Vy, In pitch, double rho, double mu, double sound, bool derivatives, bool second) {
+                          double Rtip, In Vx, In Vy, In skew, In pitch, double rho, double mu, double sound, bool derivatives, bool second) {
   const size_t n = r.size(), m = pitch.size();
   need(af.size() == n && chord.size() == n && twist.size() == n, "one airfoil, chord and twist per section are needed");
-  need(Vx.size() == m * n && Vy.size() == m * n, "Vx and Vy must have shape (cases, sections)");
+  need(Vx.size() == m * n && Vy.size() == m * n && skew.size() == 2 * m * n, "Vx, Vy and skew must have shape (cases, sections)");
   Options free = o; free.induction = false;
   std::vector<double> out(m * n * kOutputs), st(m * n), J(derivatives ? m * n * kOutputs * kInputs : 0), H(second ? m * n * 9 * kInputs : 0);
-  const double *pr = r.data(), *pc = chord.data(), *pt = twist.data(), *px = Vx.data(), *py = Vy.data(), *pp = pitch.data();
+  const double *pr = r.data(), *pc = chord.data(), *pt = twist.data(), *px = Vx.data(), *py = Vy.data(), *pp = pitch.data(), *ps = skew.data();
   {
     nb::gil_scoped_release release;
     for (size_t c = 0; c < m; ++c) for (size_t i = 0; i < n; ++i) {
       const size_t at = c * n + i;
-      const double x[kInputs] = {pr[i], pc[i], pt[i], Rhub, Rtip, px[at], py[at], pp[c], rho, mu, sound, 0, 0, 0, af[i]->lift_slope, af[i]->alpha0};
+      const double x[kInputs] = {pr[i], pc[i], pt[i], Rhub, Rtip, px[at], py[at], pp[c], rho, mu, sound, 0, 0, 0, af[i]->lift_slope, af[i]->alpha0, ps[2 * at], ps[2 * at + 1]};
       double phi; const Status s = solve_phi(x, *af[i], o, phi);
       st[at] = s;
       double* q = &out[at * kOutputs];
@@ -86,16 +86,17 @@ static nb::tuple sections(const Options& o, const std::vector<const AirfoilData*
 
 // ---- the same functions for complex numbers, without derivatives except the sensitivities (m, n, 9) ----
 static nb::tuple sections_complex(const Options& o, const std::vector<const AirfoilData*>& af, InC r, InC chord, InC twist, Cx Rhub, Cx Rtip,
-                                  InC Vx, InC Vy, InC pitch, Cx rho, Cx mu, Cx sound, bool sensitive) {
+                                  InC Vx, InC Vy, InC skew, InC pitch, Cx rho, Cx mu, Cx sound, bool sensitive) {
   const size_t n = r.size(), m = pitch.size();
   need(af.size() == n && chord.size() == n && twist.size() == n, "one airfoil, chord and twist per section are needed");
-  need(Vx.size() == m * n && Vy.size() == m * n, "Vx and Vy must have shape (cases, sections)");
+  need(Vx.size() == m * n && Vy.size() == m * n && skew.size() == 2 * m * n, "Vx, Vy and skew must have shape (cases, sections)");
   Options free = o; free.induction = false;
   std::vector<Complex> out(m * n * kOutputs), S(sensitive ? m * n * 9 : 0); std::vector<double> st(m * n);
   for (size_t c = 0; c < m; ++c) for (size_t i = 0; i < n; ++i) {
     const size_t at = c * n + i;
     const Complex x[kInputs] = {r.data()[i], chord.data()[i], twist.data()[i], Rhub, Rtip, Vx.data()[at], Vy.data()[at], pitch.data()[c], rho, mu, sound,
-                                0.0, 0.0, 0.0, Complex(af[i]->lift_slope, af[i]->lift_slope_i), Complex(af[i]->alpha0, af[i]->alpha0_i)};
+                                0.0, 0.0, 0.0, Complex(af[i]->lift_slope, af[i]->lift_slope_i), Complex(af[i]->alpha0, af[i]->alpha0_i),
+                                skew.data()[2 * at], skew.data()[2 * at + 1]};
     double real[kInputs], phi;
     for (int k = 0; k < kInputs; ++k) real[k] = value(x[k]);
     const Status s = solve_phi(real, *af[i], o, phi);
@@ -114,16 +115,16 @@ static nb::tuple sections_complex(const Options& o, const std::vector<const Airf
 static nb::object velocities_complex(InC r, InC precurve, InC presweep, Cx precone, Cx tilt, Cx yaw, Cx hub, Cx shear, InC azimuth, InC U, InC Omega) {
   const size_t n = r.size(), m = azimuth.size();
   need(precurve.size() == n && presweep.size() == n && U.size() == m * n && Omega.size() == m, "array sizes do not match");
-  std::vector<Complex> V(m * n * 2);
+  std::vector<Complex> V(m * n * 4);
   for (size_t c = 0; c < m; ++c) for (size_t i = 0; i < n; ++i) {
     const size_t j[3] = {i ? i - 1 : i, i, i + 1 < n ? i + 1 : i};
     Complex rr[3], pc[3];
     for (int k = 0; k < 3; ++k) { rr[k] = r.data()[j[k]]; pc[k] = precurve.data()[j[k]]; }
-    Complex* q = &V[(c * n + i) * 2];
+    Complex* q = &V[(c * n + i) * 4];
     inflow<Complex>(rr, pc, (i ? 1 : 0) | (i + 1 < n ? 2 : 0), presweep.data()[i], precone, tilt, yaw, hub, shear, azimuth.data()[c],
-                    U.data()[c * n + i], Omega.data()[c], q[0], q[1]);
+                    U.data()[c * n + i], Omega.data()[c], q);
   }
-  return give(V, {m, n, size_t(2)});
+  return give(V, {m, n, size_t(4)});
 }
 
 static nb::object totals_complex(InC Np, InC Tp, InC r, InC precurve, InC presweep, Cx precone, Cx Rhub, Cx Rtip, Cx pcT, Cx psT) {
@@ -145,14 +146,14 @@ static OutArray residual(const Options& o, const AirfoilData& af, In x, In phi) 
   return give(std::move(v), {n});
 }
 
-// Velocities (m, n, 2); derivatives (m, n, 2, 15) with respect to r and precurve of the inner,
+// Velocities and direction of the wind (m, n, 4), see `inflow`; derivatives (m, n, 4, 15) with respect to r and precurve of the inner,
 // own and outer station, presweep, precone, tilt, yaw, hub height, shear, azimuth, U, Omega.
 static nb::tuple velocities(In r, In precurve, In presweep, double precone, double tilt, double yaw, double hub, double shear,
                             In azimuth, In U, In Omega, bool derivatives) {
   const size_t n = r.size(), m = azimuth.size();
   need(precurve.size() == n && presweep.size() == n && U.size() == m * n && Omega.size() == m, "array sizes do not match");
   constexpr int L = 15; using D = Dual<L>;
-  std::vector<double> V(m * n * 2), J(derivatives ? m * n * 2 * L : 0);
+  std::vector<double> V(m * n * 4), J(derivatives ? m * n * 4 * L : 0);
   for (size_t c = 0; c < m; ++c) for (size_t i = 0; i < n; ++i) {
     double v[L];
     for (int k = 0; k < 3; ++k) {
@@ -162,16 +163,15 @@ static nb::tuple velocities(In r, In precurve, In presweep, double precone, doub
     const double rest[9] = {presweep.data()[i], precone, tilt, yaw, hub, shear, azimuth.data()[c], U.data()[c * n + i], Omega.data()[c]};
     for (int k = 0; k < 9; ++k) v[6 + k] = rest[k];
     const int there = (i ? 1 : 0) | (i + 1 < n ? 2 : 0);
-    double* q = &V[(c * n + i) * 2];
-    if (!derivatives) { inflow<double>(v, v + 3, there, v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], q[0], q[1]); continue; }
-    D d[L], a, b; for (int k = 0; k < L; ++k) { d[k] = D(v[k]); d[k].d[k] = 1; }
-    inflow<D>(d, d + 3, there, d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], a, b);
-    q[0] = a.v; q[1] = b.v;
-    double* jj = &J[(c * n + i) * 2 * L];
-    for (int k = 0; k < L; ++k) { jj[k] = a.d[k]; jj[L + k] = b.d[k]; }
+    double* q = &V[(c * n + i) * 4];
+    if (!derivatives) { inflow<double>(v, v + 3, there, v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], q); continue; }
+    D d[L], a[4]; for (int k = 0; k < L; ++k) { d[k] = D(v[k]); d[k].d[k] = 1; }
+    inflow<D>(d, d + 3, there, d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], a);
+    double* jj = &J[(c * n + i) * 4 * L];
+    for (int j = 0; j < 4; ++j) { q[j] = a[j].v; for (int k = 0; k < L; ++k) jj[j * L + k] = a[j].d[k]; }
   }
-  nb::object dj = derivatives ? nb::cast(give(std::move(J), {m, n, size_t(2), size_t(L)})) : nb::none();
-  return nb::make_tuple(give(std::move(V), {m, n, size_t(2)}), dj);
+  nb::object dj = derivatives ? nb::cast(give(std::move(J), {m, n, size_t(4), size_t(L)})) : nb::none();
+  return nb::make_tuple(give(std::move(V), {m, n, size_t(4)}), dj);
 }
 
 // Blade totals (m, 5); derivatives (m, 5, 5 n + 5) with respect to Np, Tp, r, precurve,
@@ -210,7 +210,7 @@ NB_MODULE(_core, m) {
       .def_rw("buhl_with_loss", &Options::buhl_with_loss).def_rw("re_iterations", &Options::re_iterations)
       .def_rw("mach_correction", &Options::mach_correction).def_rw("re_ref", &Options::re_ref).def_rw("re_exp", &Options::re_exp)
       .def_rw("rotation", &Options::rotation).def_rw("du_a", &Options::du_a).def_rw("du_b", &Options::du_b)
-      .def_rw("du_d", &Options::du_d).def_rw("npts", &Options::npts);
+      .def_rw("du_d", &Options::du_d).def_rw("npts", &Options::npts).def_rw("skew", &Options::skew);
   nb::class_<AirfoilData>(m, "AirfoilData")
       .def("__init__", [](AirfoilData* t, In alpha, In re, In mach, bool log_re, std::vector<In> y, std::vector<In> s, double slope, double a0) {
         new (t) AirfoilData();
