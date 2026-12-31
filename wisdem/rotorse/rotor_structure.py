@@ -11,6 +11,7 @@ from wisdem.commonse.csystem import DirectionVector
 from wisdem.ccblade.ccblade_component import CCBladeLoads, CCBladeEvaluate
 from wisdem.rotorse.geometry_tools.geometry import remap2grid
 from wisdem.commonse.component import ExplicitComponent
+from wisdem.rotorse.deflected_blade import DeflectedBladeLoads
 from wisdem.commonse.frame import SECTION, Links, ModeShapes, frame_model, linear_loads
 
 logger = logging.getLogger("wisdem/weis")
@@ -1324,9 +1325,17 @@ class RotorStructure(Group):
         ]
         # self.add_subsystem('aero_rated',        CCBladeLoads(modeling_options = modeling_options), promotes=promoteListAeroLoads)
 
-        self.add_subsystem(
-            "aero_gust", CCBladeLoads(modeling_options=modeling_options), promotes=promoteListAeroLoads + ["nSector"]
-        )
+        aeroelastic = modeling_options["WISDEM"]["RotorSE"].get("aeroelastic_deflection", False)
+        if aeroelastic:  # loads on the bent and twisted blade, in balance with its shape
+            self.add_subsystem(
+                "aero_gust",
+                DeflectedBladeLoads(modeling_options=modeling_options),
+                promotes=promoteListAeroLoads + ["nSector", "presweep", "presweepTip", "section_offset_y", "K", "I"],
+            )
+        else:
+            self.add_subsystem(
+                "aero_gust", CCBladeLoads(modeling_options=modeling_options), promotes=promoteListAeroLoads + ["nSector"]
+            )
         # self.add_subsystem('aero_storm_1yr',    CCBladeLoads(modeling_options = modeling_options), promotes=promoteListAeroLoads)
         # self.add_subsystem('aero_storm_50yr',   CCBladeLoads(modeling_options = modeling_options), promotes=promoteListAeroLoads)
         # Add centrifugal and gravity loading to aero loading
@@ -1374,7 +1383,7 @@ class RotorStructure(Group):
         ]
 
         self.add_subsystem("strains", ComputeStrains(modeling_options=modeling_options), promotes=promoteListStrains)
-        self.add_subsystem("tip_pos", TipDeflection(), promotes=["tilt", "pitch_load"])
+        self.add_subsystem("tip_pos", TipDeflection(), promotes=["tilt"] if aeroelastic else ["tilt", "pitch_load"])
         self.add_subsystem(
             "aero_hub_loads",
             CCBladeEvaluate(modeling_options=modeling_options),
@@ -1422,10 +1431,10 @@ class RotorStructure(Group):
         self.connect("frame.EI22", "strains.EI22")
 
         # Blade distributed deflections to tip deflection
-        self.connect("frame.dx", "tip_pos.dx_tip", src_indices=[-1])
-        self.connect("frame.dy", "tip_pos.dy_tip", src_indices=[-1])
-        self.connect("frame.dz", "tip_pos.dz_tip", src_indices=[-1])
-        self.connect("3d_curv", "tip_pos.3d_curv_tip", src_indices=[-1])
+        for k in ("dx", "dy", "dz"):
+            self.connect(("aero_gust." if aeroelastic else "frame.") + k, "tip_pos.{}_tip".format(k), src_indices=[-1])
+        if not aeroelastic:  # the other deflections are already in the azimuthal c.s., without pitch and cone
+            self.connect("3d_curv", "tip_pos.3d_curv_tip", src_indices=[-1])
 
         # Strains from frame3dd to constraint
         if not modeling_options["user_elastic"]["blade"]:

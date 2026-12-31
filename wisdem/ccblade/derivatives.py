@@ -18,7 +18,7 @@ from wisdem.commonse.component import STEP, ExplicitComponent
 _NAMES = dict(r="r", chord="chord", theta="theta", precurve="precurve", presweep="presweep", Rhub="Rhub", Rtip="Rtip",
               precone="precone", tilt="tilt", yaw="yaw", hub_height="hub_height", shearExp="shear", precurveTip="precurve_tip",
               presweepTip="presweep_tip", rho="rho", mu="mu")  # fmt: skip
-TABLES = ("cl", "cd")  # the moment coefficients have no influence on the results
+TABLES = ("cl", "cd")  # the moment coefficients only have an influence on the pitching moment Mp
 
 
 # ---- arrays with derivatives -------------------------------------------------------------
@@ -260,7 +260,7 @@ class RotorDerivatives:
         for wrt, value in cases.items():
             repeated = value.d[np.tile(np.repeat(np.arange(len(value)), rows // len(value)), len(of))]
             J = J + _scale(stack(wrt).ravel(), repeated)
-        for t in TABLES:
+        for t in TABLES + (("cm",) if "Mp" in of else ()):
             S = sp.vstack([tables(d[k, t]) for k in of], format="csr") @ self.rotor.weights
             first = self.x.columns["airfoils_" + t].start
             S = sp.csr_matrix((S.data, S.indices + first, S.indptr), shape=(S.shape[0], self.x.n))

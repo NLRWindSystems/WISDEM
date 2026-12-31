@@ -17,6 +17,10 @@ Code
 
 PreComp was originally written in Fortran. WISDEM uses a version in Python with the same equations, which needs no Fortran compiler. The section properties are computed in the file ``wisdem/precomp/properties.py`` and their derivatives in ``wisdem/precomp/section_derivatives.py``, while ``wisdem/precomp/precomp.py`` describes the sections of a blade. The original source code is kept for reference in ``wisdem/precomp/src/PreCompPy.f90``.
 
+PreComp places the shear center at the center of the axial stiffness of the shell, and computes the torsional stiffness for the shell as a single cell without its webs. Compared with the published properties of the IEA 3.4 and 15 MW blades, this shear center is up to half a meter too close to the trailing edge, and the torsional stiffness up to 60% too low in the outer half of the blade. The other stiffnesses mostly agree within about 15%.
+
+These two only matter for the twist of the blade, so that PreComp's values stay as they are by default. With the option ``aeroelastic_deflection`` of RotorSE, ``wisdem/precomp/shear_flow.py`` computes both from the shear flow in all cells of the section (outputs ``GJ_cells``, ``x_shear`` and ``y_shear``), and the 6x6 stiffness matrices contain them. This torsional stiffness is within 18% of the published one except at the tip of the 3.4 MW blade, and the shear center within 0.1 m over most of the span. The torsional frequencies still use PreComp's stiffness.
+
 The OpenMDAO component ``RunPreComp`` in the file ``wisdem/rotorse/rotor_elasticity.py`` runs PreComp for all sections of the blade.
 
 

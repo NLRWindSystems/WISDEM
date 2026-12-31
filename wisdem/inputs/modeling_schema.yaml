@@ -151,6 +151,10 @@ properties:
                         type: boolean
                         default: True
                         description: Use drag coefficient in computing induction factors in CCBlade calls
+                    aeroelastic_deflection:
+                        type: boolean
+                        default: False
+                        description: If True, the loads at the gust for the blade structure are those on the bent and twisted blade, which CCBlade and a beam model find in turns until loads and shape are in balance. The tip deflection is that of this shape. The beam model has the 6x6 stiffness matrices of the sections, with the shear center and torsional stiffness from the shear flow in the walls. If False, the loads are those on the undeformed blade.
                     n_sector:
                         type: integer
                         default: 4

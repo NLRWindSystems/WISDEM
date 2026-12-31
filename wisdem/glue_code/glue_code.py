@@ -197,6 +197,11 @@ class WT_RNTA(om.Group):
             if not modeling_options["user_elastic"]["blade"]:
                 self.connect("blade.interp_airfoils.coord_xy_interp", "rotorse.re.coord_xy_interp")
 
+            if modeling_options["WISDEM"]["RotorSE"]["aeroelastic_deflection"]:
+                self.connect("rotorse.re.K", "rotorse.rs.K")
+                self.connect("rotorse.re.I", "rotorse.rs.I")
+                self.connect("blade.pa.section_offset_y_param", "rotorse.rs.section_offset_y")
+
             # Connections to rotor elastic and frequency analysis
             if not modeling_options["user_elastic"]["blade"]:
                 self.connect("configuration.n_blades", "rotorse.rs.constr.blade_number")

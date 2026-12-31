@@ -6,7 +6,8 @@ from openmdao.api import Group
 from wisdem.commonse.cnumpy import PchipInterpolator
 
 from wisdem.precomp import PreComp, Profile, CompositeSection, Orthotropic2DMaterial
-from wisdem.precomp.section_derivatives import OUTPUTS, arc_jacobian, profile_jacobian, section_jacobian
+from wisdem.precomp.section_derivatives import OUTPUTS, arc_jacobian, profile_jacobian, section_jacobian, section_shear
+from wisdem.precomp.shear_flow import SHEAR_OUTPUTS
 from wisdem.rotorse.parametrize_rotor import pchip_jacobian
 from wisdem.commonse.utilities import arc_length, trapz_deriv
 from wisdem.precomp.precomp_to_beamdyn import pc2bd_K, pc2bd_I, TransformCrossSectionMatrix
@@ -17,6 +18,8 @@ logger = logging.getLogger("wisdem/weis")
 
 class RunPreComp(ExplicitComponent):
     # Openmdao component to run precomp and generate the elastic properties of a wind turbine blade
+    twists, shear_outputs = False, []  # see setup
+
     def initialize(self):
         self.options.declare("modeling_options")
         self.options.declare("opt_options")
@@ -35,6 +38,10 @@ class RunPreComp(ExplicitComponent):
         self.te_ps_var = rotorse_options["te_ps"]
         self.spar_cap_ss_var = rotorse_options["spar_cap_ss"]
         self.spar_cap_ps_var = rotorse_options["spar_cap_ps"]
+
+        # The loads on the bent blade need the shear center and torsional stiffness from the shear flow in the walls
+        self.twists = rotorse_options.get("aeroelastic_deflection", False)
+        self.shear_outputs = list(SHEAR_OUTPUTS) if self.twists else []
 
         # Outer geometry
         self.add_input(
@@ -295,6 +302,25 @@ class RunPreComp(ExplicitComponent):
             val=np.zeros((n_span, n_mat)),
             desc="trailing edge reinforcement, pressure side, boolean of materials in each composite layer spanwise, passed as floats for differentiablity, used for Fatigue Analysis",
         )
+        if self.twists:
+            self.add_output(
+                "GJ_cells",
+                val=np.zeros(n_span),
+                units="N*m**2",
+                desc="Torsional stiffness about the shear center from the shear flow in all cells of the section",
+            )
+            self.add_output(
+                "x_shear",
+                val=np.zeros(n_span),
+                units="m",
+                desc="Distance of the shear center from the reference axis toward the suction side, from the shear flow in all cells",
+            )
+            self.add_output(
+                "y_shear",
+                val=np.zeros(n_span),
+                units="m",
+                desc="Distance of the shear center from the reference axis toward the trailing edge, from the shear flow in all cells",
+            )
 
     def section(self, i, inputs, build_layer):
         """Profile and layup of a station.
@@ -584,6 +610,24 @@ class RunPreComp(ExplicitComponent):
         outputs["yu_te"] = yu_te
         outputs["yl_te"] = yl_te
 
+        if self.twists:
+            for k, v in zip(self.shear_outputs, self.shear(inputs, sections)):
+                outputs[k] = v
+
+    def shear(self, inputs, sections):
+        """Torsional stiffness and shear center from the shear flow in the walls, for the twist of the blade"""
+        properties = self.prepare(inputs, sections)
+        return section_shear(sections, inputs["layer_thickness"], inputs["fiber_orientation"], self.layer_material, properties)
+
+    def prepare(self, inputs, sections):
+        """Complete the sections for the functions of section_derivatives, and return the properties of the materials"""
+        for i, sec in enumerate(sections):
+            sec.chord, sec.theta = inputs["chord"][i], inputs["theta"][i]
+            sec.le = inputs["section_offset_y"][i] / sec.chord
+            sec.x, sec.yu, sec.yl = sec.profile.x, sec.profile.yu, sec.profile.yl
+            sec.plies[2] = sec.plies[2][: len(sec.loc[2])]
+        return np.stack([inputs["E"][:, 0], inputs["E"][:, 1], inputs["G"][:, 0], inputs["nu"][:, 0], inputs["rho"]])
+
     # Outputs that depend on the stiffness and on the density of the materials
     ELASTIC = [k for k in OUTPUTS if k not in ("rhoA", "flap_iner", "edge_iner", "Tw_iner", "x_cg", "y_cg")]
     INERTIA = ["rhoA", "flap_iner", "edge_iner", "rhoJ", "Tw_iner", "x_cg", "y_cg"]
@@ -597,28 +641,29 @@ class RunPreComp(ExplicitComponent):
         n, n_layers, n_webs, n_mat = self.n_span, self.n_layers, self.n_webs, self.n_mat
         station = np.arange(n)
         strains = list(self.STRAINS)
-        every = self.ELASTIC + self.INERTIA + strains + ["A"]
+        elastic = self.ELASTIC + self.shear_outputs
+        every = elastic + self.INERTIA + strains + ["A"]
 
         def by_station(of, wrt, size):  # inputs with shape (size, n)
             if size:
                 self.declare_partials(of, wrt, rows=np.tile(station, size), cols=np.arange(size * n))
 
         self.declare_partials(every, "chord", rows=station, cols=station)
-        self.declare_partials(["y_sc", "y_tc", "y_cg"], "section_offset_y", rows=station, cols=station)
+        self.declare_partials(["y_sc", "y_tc", "y_cg"] + self.shear_outputs[2:], "section_offset_y", rows=station, cols=station)
         self.declare_partials(every, "coord_xy_interp", rows=np.repeat(station, 2 * self.n_xy), cols=np.arange(2 * self.n_xy * n))
         by_station(every, "layer_thickness", n_layers)
         by_station(every, "layer_start_nd", n_layers)
         by_station(every, "layer_end_nd", n_layers)
-        by_station(self.ELASTIC + strains, "fiber_orientation", n_layers)
-        by_station(self.ELASTIC + self.INERTIA + strains, "web_start_nd", n_webs)
-        by_station(self.ELASTIC + self.INERTIA + strains, "web_end_nd", n_webs)
+        by_station(elastic + strains, "fiber_orientation", n_layers)
+        by_station(elastic + self.INERTIA + strains, "web_start_nd", n_webs)
+        by_station(elastic + self.INERTIA + strains, "web_end_nd", n_webs)
 
         rows, material = np.repeat(station, n_mat), np.tile(np.arange(n_mat), n)
         self.declare_partials(self.INERTIA, "rho", rows=rows, cols=material)
         for wrt in ("G", "nu"):
-            self.declare_partials(self.ELASTIC + strains, wrt, rows=rows, cols=3 * material)
+            self.declare_partials(elastic + strains, wrt, rows=rows, cols=3 * material)
         both = np.tile([0, 1], n * n_mat)
-        self.declare_partials(self.ELASTIC + strains, "E", rows=np.repeat(rows, 2), cols=np.repeat(3 * material, 2) + both)
+        self.declare_partials(elastic + strains, "E", rows=np.repeat(rows, 2), cols=np.repeat(3 * material, 2) + both)
 
         self.declare_partials("z", "r", rows=station, cols=station, val=1.0)
         self.declare_partials("Tw_iner", "theta", rows=station, cols=station, val=1.0)
@@ -640,22 +685,19 @@ class RunPreComp(ExplicitComponent):
 
     def compute_partials(self, inputs, partials, discrete_inputs):
         n, n_layers, n_webs = self.n_span, self.n_layers, self.n_webs
-        chord, offset = inputs["chord"], inputs["section_offset_y"]
+        chord = inputs["chord"]
         thickness = inputs["layer_thickness"]
         sections = self.layup(inputs, discrete_inputs)
         th_prime, dth_dr, dth_dtheta = self.twist_rate_partials(inputs["r"], inputs["theta"])
 
-        for i, sec in enumerate(sections):
-            sec.chord, sec.le, sec.theta = chord[i], offset[i] / chord[i], inputs["theta"][i]
-            sec.x, sec.yu, sec.yl = sec.profile.x, sec.profile.yu, sec.profile.yl
-            sec.plies[2] = sec.plies[2][: len(sec.loc[2])]
-        properties = np.stack([inputs["E"][:, 0], inputs["E"][:, 1], inputs["G"][:, 0], inputs["nu"][:, 0], inputs["rho"]])
+        properties = self.prepare(inputs, sections)
         jacobians = section_jacobian(
-            sections, th_prime, thickness, inputs["fiber_orientation"], self.layer_material, properties
+            sections, th_prime, thickness, inputs["fiber_orientation"], self.layer_material, properties, shear=self.twists
         )
 
-        row = {k: j for j, k in enumerate(OUTPUTS)}
-        names = list(OUTPUTS) + ["rhoJ"] + list(self.STRAINS) + ["A"]
+        by_section = list(OUTPUTS) + self.shear_outputs
+        row = {k: j for j, k in enumerate(by_section)}
+        names = by_section + ["rhoJ"] + list(self.STRAINS) + ["A"]
         total = {
             wrt: np.zeros((len(names), n) + shape)
             for wrt, shape in (
@@ -669,7 +711,7 @@ class RunPreComp(ExplicitComponent):
 
             # Outputs that follow from the others
             def extend(d, size):
-                d = np.concatenate((d, np.zeros((len(names) - len(OUTPUTS),) + size)))
+                d = np.concatenate((d, np.zeros((len(names) - len(by_section),) + size)))
                 d[names.index("rhoJ")] = d[row["flap_iner"]] + d[row["edge_iner"]]
                 for k, (axis, _, _) in self.STRAINS.items():
                     d[names.index(k)] = -d[row["x_tc" if axis == "x" else "y_tc"]]
@@ -754,10 +796,10 @@ class RunPreComp(ExplicitComponent):
         material = total.pop("material")
         total["E"], total["G"], total["nu"] = np.moveaxis(material[:, :, :2], 2, 3), material[:, :, 2], material[:, :, 3]
         total["rho"] = material[:, :, 4]
-        every = self.ELASTIC + self.INERTIA + list(self.STRAINS) + ["A"]
-        stiff = self.ELASTIC + list(self.STRAINS)
+        every = self.ELASTIC + self.shear_outputs + self.INERTIA + list(self.STRAINS) + ["A"]
+        stiff = self.ELASTIC + self.shear_outputs + list(self.STRAINS)
         declared = {
-            "section_offset_y": ["y_sc", "y_tc", "y_cg"], "fiber_orientation": stiff, "E": stiff, "G": stiff, "nu": stiff,
+            "section_offset_y": ["y_sc", "y_tc", "y_cg"] + self.shear_outputs[2:], "fiber_orientation": stiff, "E": stiff, "G": stiff, "nu": stiff,
             "rho": self.INERTIA, "web_start_nd": every[:-1], "web_end_nd": every[:-1],
         }  # fmt: skip
         across = ("layer_thickness", "layer_start_nd", "layer_end_nd", "web_start_nd", "web_end_nd", "fiber_orientation")
@@ -871,6 +913,13 @@ class generate_KI(ExplicitComponent):
         rotorse_options  = modopt['WISDEM']['RotorSE']
         self.n_span = n_span = rotorse_options['n_span']
 
+        self.shear_inputs = list(SHEAR_OUTPUTS) if rotorse_options.get("aeroelastic_deflection", False) else []
+        for name, units, desc in zip(self.shear_inputs, ("N*m**2", "m", "m"), (
+            "Torsional stiffness about the shear center from the shear flow in all cells of the section",
+            "Distance of the shear center from the reference axis toward the suction side",
+            "Distance of the shear center from the reference axis toward the trailing edge",
+        )):  # fmt: skip
+            self.add_input(name, val=np.zeros(n_span), units=units, desc=desc)
         self.add_input(
             "EA", 
             val=np.zeros(n_span), 
@@ -1006,7 +1055,8 @@ class generate_KI(ExplicitComponent):
     def compute(self, inputs, outputs):
 
         # Build stiffness and inertia matrices at the reference axis for all stations
-        outputs["K"] = pc2bd_K(*[inputs[k] for k in self.STIFFNESS])
+        shear = {k: inputs[k] for k in self.shear_inputs}
+        outputs["K"] = pc2bd_K(*[inputs[k] for k in self.STIFFNESS], **shear)
         outputs["I"] = pc2bd_I(*[np.deg2rad(inputs[k]) if k in ("Tw_iner", "theta") else inputs[k] for k in self.INERTIA])
 
     # Inputs of pc2bd_K and pc2bd_I, in their order
@@ -1016,14 +1066,14 @@ class generate_KI(ExplicitComponent):
 
     def setup_partials(self):
         rows, cols = np.arange(36 * self.n_span), np.repeat(np.arange(self.n_span), 36)
-        self.declare_partials("K", self.STIFFNESS, rows=rows, cols=cols)
+        self.declare_partials("K", self.STIFFNESS + self.shear_inputs, rows=rows, cols=cols)
         self.declare_partials("I", self.INERTIA, rows=rows, cols=cols)
 
     def compute_partials(self, inputs, partials):
         # A station only depends on its own inputs, so that all of them can be moved at once
         for wrt in inputs:
             d = self.directional_derivative(inputs, {wrt: np.ones(self.n_span)})
-            for of, names in (("K", self.STIFFNESS), ("I", self.INERTIA)):
+            for of, names in (("K", self.STIFFNESS + self.shear_inputs), ("I", self.INERTIA)):
                 if wrt in names:
                     partials[of, wrt] = d[of].ravel()
 
@@ -1501,6 +1551,9 @@ class RotorElasticity(Group):
             "edge_iner",
             "flap_iner",
         ]
+
+        if modeling_options["WISDEM"]["RotorSE"].get("aeroelastic_deflection", False):
+            promote_list += SHEAR_OUTPUTS
 
         if modeling_options["user_elastic"]["blade"]:
             self.add_subsystem("generate_KI", assemble_KI(modeling_options=modeling_options), promotes=['*'])

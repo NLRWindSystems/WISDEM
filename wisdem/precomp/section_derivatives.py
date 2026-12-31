@@ -12,8 +12,10 @@ sections at the same time, or have analytic derivatives, and the chain rule comb
 import numpy as np
 import scipy.sparse as sparse
 
+from wisdem.commonse import cnumpy
 from wisdem.precomp.profile import Profile
 from wisdem.precomp.properties import ply_stiffness, section_results, seg_info
+from wisdem.precomp.shear_flow import shear_flow
 
 STEP = 1e-30
 R2D = 180.0 / np.pi
@@ -124,7 +126,7 @@ def _nodes(x, y, webs, ends):
     node of the segments.  A web or end at a point of the profile keeps its place.
     """
     nodes, origin = np.unique(np.concatenate((x, webs, ends)), return_index=True)
-    return nodes, np.interp(nodes, x, y), origin, np.searchsorted(nodes, ends[0]), np.searchsorted(nodes, ends[-1])
+    return nodes, cnumpy.interp(nodes, x, y), origin, np.searchsorted(nodes, ends[0]), np.searchsorted(nodes, ends[-1])
 
 
 def _slopes(x, y, points):
@@ -134,7 +136,75 @@ def _slopes(x, y, points):
     return k, w, (y[k + 1] - y[k]) / (x[k + 1] - x[k])
 
 
-def section_jacobian(sections, th_prime, thickness, angle, material, properties):
+class _Walls:
+    """Plies and segments of all stations, from the first arguments of `section_jacobian`"""
+
+    def __init__(self, sections, thickness, angle, material):
+        # Plies of all sectors and webs, where missing plies have no thickness
+        plies = [(i, layers) for i, sec in enumerate(sections) for part in sec.plies for layers in part]
+        self.station = station = np.array([i for i, _ in plies])
+        self.layer = layer = np.full((len(plies), max(len(v) for _, v in plies)), -1)
+        for row, (_, v) in zip(layer, plies):
+            row[: len(v)] = v
+        self.there = there = layer >= 0
+        self.n_plies = len(plies)
+        t = np.where(there, thickness[layer, station[:, np.newaxis]], 0.0)
+        th = np.where(there, angle[layer, station[:, np.newaxis]] / R2D, 0.0)
+        self.mat = np.where(there, material[layer], 0)
+        # Segments of all stations
+        self.meshes = meshes = []
+        segments, ends_of, first, n_nodes = [], [], 0, []
+        for i, sec in enumerate(sections):
+            ends_u, ends_l, webs = sec.loc
+            meshes.append([_nodes(sec.x, y, webs, ends) for y, ends in ((sec.yu, ends_u), (sec.yl, ends_l))])
+            (xu, yu, _, u1, u2), (xl, yl, _, l1, l2) = meshes[-1]
+            n_scts = np.array([len(ends_u) - 1, len(ends_l) - 1])
+            ends = np.zeros((2, max(n_scts) + 1), dtype=np.result_type(ends_u, ends_l))
+            ends[0, : len(ends_u)], ends[1, : len(ends_l)] = ends_u, ends_l
+            nu, nl = u2 - u1, l2 - l1
+            web_u, web_l = cnumpy.interp(webs, sec.x, sec.yu), cnumpy.interp(webs, sec.x, sec.yl)
+            n = nu + nl + len(webs)
+            isur, idsect, y, z, w, *_ = seg_info(sec.chord, sec.le, n, nu, nu + nl, xu, yu, xl, yl, l1, u1, webs, web_u, web_l, n_scts, ends)
+            sector = first + idsect + np.array([0, n_scts[0], n_scts.sum()])[isur]
+            first += n_scts.sum() + len(webs)
+            dx = np.concatenate((np.diff(xu[u1 : u2 + 1]), np.diff(xl[l1 : l2 + 1]), 0.0 * webs))
+            dy = np.concatenate((-np.diff(yu[u1 : u2 + 1]), -np.diff(yl[l1 : l2 + 1]), web_u - web_l))
+            segments.append(np.stack([np.full(n, i), isur, sector, y, z, w, dx, dy]))
+            # Nodes at the ends of the segments: the upper surface, then the lower one with the same nose.  The surfaces also meet
+            # at the trailing edge, unless a web closes it.
+            blunt = len(webs) > 0 and np.abs(webs[-1] - xu[u2]) < 1e-9
+            low = np.concatenate(([0], np.arange(nu + 1, nu + nl), [nu + nl if blunt else nu]))
+            a = np.concatenate((np.arange(nu), low[:-1], low[np.searchsorted(xl, webs) - l1]))
+            b = np.concatenate((np.arange(1, nu + 1), low[1:], np.searchsorted(xu, webs) - u1))
+            ends_of.append(np.stack((a, b)) + sum(n_nodes))
+            n_nodes.append(nu + nl + (1 if blunt else 0))
+        self.where = np.cumsum([0] + [v.shape[1] for v in segments])
+        self.ends, self.n_nodes = np.concatenate(ends_of, axis=1), np.array(n_nodes)
+        segments = np.concatenate(segments, axis=1)
+        at, isur, sector = segments[:3].real.astype(int)
+        y, z, w, dx, dy = segments[3:]
+        shell, side = isur >= 0, np.where(isur == 0, -1.0, 1.0)
+        segment_angle = np.full(len(at), -0.5 * np.pi, dtype=dx.dtype)
+        segment_angle[shell] = np.arctan(dy[shell] / dx[shell])
+        self.t, self.th_plies = t, th
+        self.at, self.sector, self.shell, self.side = at, sector, shell, side
+        self.y, self.z, self.w, self.dx, self.dy, self.angle = y, z, w, dx, dy, segment_angle
+
+    def shear(self, lam, derivatives=False):
+        """`shear_flow` with integrals of the sectors"""
+        return shear_flow(self.y, self.z, self.w, self.angle, lam[:, self.sector], self.side, self.shell, self.at, self.ends,
+                          self.n_nodes, derivatives)  # fmt: skip
+
+
+def section_shear(sections, thickness, angle, material, properties):
+    """Torsional stiffness and shear center of all stations, see `shear_flow`, for arguments as in `section_jacobian`"""
+    walls = _Walls(sections, thickness, angle, material)
+    base = walls.t, walls.th_plies, properties[:, walls.mat]
+    q = ply_stiffness(base[1], *base[2][:4])
+    return walls.shear(_integrals(base[0], q[0], q[1], q[2], base[2][4]))
+
+
+def section_jacobian(sections, th_prime, thickness, angle, material, properties, shear=False):
     """Derivatives of the section properties of all stations.
 
     Parameters
@@ -151,50 +221,21 @@ def section_jacobian(sections, th_prime, thickness, angle, material, properties)
         material of each layer
     properties : array[5, materials]
         E1, E2, G12, nu12 and rho
+    shear : bool
+        True to append the SHEAR_OUTPUTS to the results, from the shear flow in the walls
 
     Returns
     -------
     list with a dictionary for each station, with arrays whose first dimension are the OUTPUTS: chord, le, theta, th_prime, yu, yl,
     loc (three arrays), thickness and angle (by layer), and material (by property and material)
     """
-    # Plies of all sectors and webs, where missing plies have no thickness
-    plies = [(i, layers) for i, sec in enumerate(sections) for part in sec.plies for layers in part]
-    station = np.array([i for i, _ in plies])
-    layer = np.full((len(plies), max(len(v) for _, v in plies)), -1)
-    for row, (_, v) in zip(layer, plies):
-        row[: len(v)] = v
-    there = layer >= 0
-    t = np.where(there, thickness[layer, station[:, np.newaxis]], 0.0)
-    th = np.where(there, angle[layer, station[:, np.newaxis]] / R2D, 0.0)
-    mat = np.where(there, material[layer], 0)
-    lam, dlam = _laminates(t, th, properties[:, mat])
+    walls = _Walls(sections, thickness, angle, material)
+    station, layer, there, mat, where, meshes = (getattr(walls, k) for k in ("station", "layer", "there", "mat", "where", "meshes"))
+    at, sector, shell, side = walls.at, walls.sector, walls.shell, walls.side
+    y, z, w, th, dx, dy = walls.y, walls.z, walls.w, walls.angle, walls.dx, walls.dy
+    lam, dlam = _laminates(walls.t, walls.th_plies, properties[:, mat])
     dlam[:, 1] /= R2D
-
-    # Segments of all stations
-    segments, meshes, first = [], [], 0
-    for i, sec in enumerate(sections):
-        ends_u, ends_l, webs = sec.loc
-        meshes.append([_nodes(sec.x, y, webs, ends) for y, ends in ((sec.yu, ends_u), (sec.yl, ends_l))])
-        (xu, yu, _, u1, u2), (xl, yl, _, l1, l2) = meshes[-1]
-        n_scts = np.array([len(ends_u) - 1, len(ends_l) - 1])
-        ends = np.zeros((2, max(n_scts) + 1))
-        ends[0, : len(ends_u)], ends[1, : len(ends_l)] = ends_u, ends_l
-        nu, nl = u2 - u1, l2 - l1
-        web_u, web_l = np.interp(webs, sec.x, sec.yu), np.interp(webs, sec.x, sec.yl)
-        n = nu + nl + len(webs)
-        isur, idsect, y, z, w, *_ = seg_info(sec.chord, sec.le, n, nu, nu + nl, xu, yu, xl, yl, l1, u1, webs, web_u, web_l, n_scts, ends)
-        sector = first + idsect + np.array([0, n_scts[0], n_scts.sum()])[isur]
-        first += n_scts.sum() + len(webs)
-        dx = np.concatenate((np.diff(xu[u1 : u2 + 1]), np.diff(xl[l1 : l2 + 1]), 0.0 * webs))
-        dy = np.concatenate((-np.diff(yu[u1 : u2 + 1]), -np.diff(yl[l1 : l2 + 1]), web_u - web_l))
-        segments.append(np.stack([np.full(n, i), isur, sector, y, z, w, dx, dy]))
-    where = np.cumsum([0] + [v.shape[1] for v in segments])
-    segments = np.concatenate(segments, axis=1)
-    at, isur, sector = segments[:3].astype(int)
-    y, z, w, dx, dy = segments[3:]
-    shell, side = isur >= 0, np.where(isur == 0, -1.0, 1.0)
-    th = np.full(len(at), -0.5 * np.pi)
-    th[shell] = np.arctan(dy[shell] / dx[shell])
+    integrals = lam
 
     # Sums about the shear center, so that no accuracy is lost when they are moved there
     n = len(sections)
@@ -213,8 +254,8 @@ def section_jacobian(sections, th_prime, thickness, angle, material, properties)
         moved[k] = moved[k] + 1j * STEP
         dS[:, k] = _sums(*moved, lam, *args).imag / STEP
     dS[:, 3, ~shell] = 0.0
-    by_sector = sparse.csr_matrix((np.ones(len(at)), (sector, np.arange(len(at)))), shape=(len(plies), len(at)))
-    dS_lam = np.zeros((len(S), len(lam), len(plies)))
+    by_sector = sparse.csr_matrix((np.ones(len(at)), (sector, np.arange(len(at)))), shape=(walls.n_plies, len(at)))
+    dS_lam = np.zeros((len(S), len(lam), walls.n_plies))
     for k in range(len(lam)):
         moved = lam.astype(complex)
         moved[k] += 1j * STEP
@@ -229,13 +270,21 @@ def section_jacobian(sections, th_prime, thickness, angle, material, properties)
         dR[:, :, k] = _results(moved, *base[1:]).imag.T / STEP
     d_twist = [_results(*base[:k], base[k] + 1j * STEP, *base[k + 1 :]).imag.T / STEP / R2D for k in (3, 4)]
 
+    n_out = len(OUTPUTS)
+    if shear:
+        _, by_segment, by_lam = walls.shear(integrals, derivatives=True)
+        by_lam = np.stack([(by_sector @ v.T).T for v in by_lam])
+        n_out += len(by_lam)
+
     out = []
     turn = np.where(shell, 1.0 / (dx**2 + dy**2), 0.0)
     for i, sec in enumerate(sections):
-        J = dict(th_prime=d_twist[0][i], theta=d_twist[1][i])
+        J = {k: np.concatenate((d[i], np.zeros(n_out - len(OUTPUTS)))) for k, d in zip(("th_prime", "theta"), d_twist)}
 
         rows = np.flatnonzero(station == i)
         dply = np.tensordot(dR[i], dS_lam[:, :, rows], 1)
+        if shear:
+            dply = np.concatenate((dply, by_lam[:, :, rows]))
         dply = np.einsum("ols,lpsj->opsj", dply, dlam[:, :, rows], optimize=True)  # outputs, properties, sectors, plies
         ok = there[rows]
         n_layers, n_mat = len(material), properties.shape[1]
@@ -246,7 +295,10 @@ def section_jacobian(sections, th_prime, thickness, angle, material, properties)
         J["material"] = np.stack([(by_mat @ dply[:, 2 + k].T).T for k in range(5)], axis=1)
 
         seg = slice(where[i], where[i + 1])
-        gy, gz, gw, gth = np.moveaxis(np.tensordot(dR[i], dS[:, :, seg], 1), 1, 0)
+        g = np.tensordot(dR[i], dS[:, :, seg], 1)
+        if shear:
+            g = np.concatenate((g, by_segment[:, :, seg]))
+        gy, gz, gw, gth = np.moveaxis(g, 1, 0)
         ch, u, v = sec.chord, dx[seg], dy[seg]
         J["chord"] = (gy @ y[seg] + gz @ z[seg] + gw @ w[seg]) / ch
         J["le"] = ch * np.sum(gy, axis=1)
@@ -258,17 +310,17 @@ def section_jacobian(sections, th_prime, thickness, angle, material, properties)
 
         ends_u, ends_l, webs = sec.loc
         n_grid, n_webs = len(sec.x), len(webs)
-        J["loc"] = [np.zeros((len(OUTPUTS), len(v))) for v in sec.loc]
+        J["loc"] = [np.zeros((n_out, len(v))) for v in sec.loc]
         begin = 0
         for surface, (name, (nodes, _, origin, a, b)) in enumerate(zip(("yu", "yl"), meshes[i])):
             grid = getattr(sec, name)
             part = slice(begin, begin + b - a)
             begin += b - a
-            gx_node, gy_node = np.zeros((2, len(OUTPUTS), len(nodes)))
+            gx_node, gy_node = np.zeros((2, n_out, len(nodes)))
             gx_node[:, a:b], gy_node[:, a:b] = xa[:, part], ya[:, part]
             gx_node[:, a + 1 : b + 1] += xb[:, part]
             gy_node[:, a + 1 : b + 1] += yb[:, part]
-            J[name] = np.zeros((len(OUTPUTS), n_grid))
+            J[name] = np.zeros((n_out, n_grid))
             if n_webs:  # the ends of the webs move with the surface
                 k, weight, slope = _slopes(sec.x, grid, webs)
                 g = (ya, yb)[surface][:, -n_webs:]

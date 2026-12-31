@@ -6,13 +6,16 @@ from wisdem.commonse.component import ExplicitComponent
 from wisdem.commonse.csystem import DirectionVector
 
 
-def make_rotor(inputs, discrete_inputs, theta=None):
+def make_rotor(inputs, discrete_inputs, theta=None, airfoils=None):
     """CCBlade instance from the inputs of an OpenMDAO component.
 
     The airfoil curves go through all points of the tables, so that derivatives with respect to the tables exist.  They
     are needed if the tables depend on the design, as they do with the corrections for rotation.
+
+    airfoils : list of CCAirfoil, optional
+        from another rotor with the same tables, to save time
     """
-    af = [
+    af = airfoils or [
         CCAirfoil(inputs["airfoils_aoa"], inputs["airfoils_Re"], *(inputs["airfoils_" + c][i] for c in ("cl", "cd", "cm")),
                   fit="local")
         for i in range(len(inputs["r"]))

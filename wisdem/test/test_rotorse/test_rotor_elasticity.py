@@ -10,6 +10,7 @@ from wisdem.commonse.cross_sections import Tube
 from wisdem.rotorse.rotor_elasticity import generate_KI, KI_to_Elastic
 import wisdem.precomp.properties as prop
 import wisdem.precomp.precomp_to_beamdyn as pc2bd
+from wisdem.precomp.shear_flow import SHEAR_OUTPUTS
 from wisdem.test.test_rotorse.test_rotor_structure import assert_partials
 
 try:
@@ -440,6 +441,39 @@ class TestRE(unittest.TestCase):
                 for k in ("EA", "EIxx", "EIyy", "GJ", "rhoA", "A", "xu_spar", "yl_te"):
                     fd = (results[0][k] - results[1][k]) / 2e-4
                     npt.assert_allclose(d[k], fd, rtol=1e-4, atol=1e-6 * np.abs(results[0][k]).max())
+
+    def test_shear_flow(self):
+        """Shear center and torsional stiffness for the deflected shape, and their place in the stiffness matrices"""
+        for te_gap in (0.0, 0.01):
+            with self.subTest(te_gap=te_gap):
+                comp, inputs, discrete = self.precomp(te_gap)
+                comp.options["modeling_options"]["WISDEM"]["RotorSE"]["aeroelastic_deflection"] = True
+                prob = assert_partials(comp, inputs, discrete, floor=1e-4)
+                values = {k: prob["c." + k].copy() for k in rel.generate_KI.STIFFNESS + rel.generate_KI.INERTIA + list(SHEAR_OUTPUTS)}
+
+                # the shear center moves with the section, and has no influence on the results of PreComp
+                prob["c.section_offset_y"] = inputs["section_offset_y"] + 0.3
+                prob.run_model()
+                npt.assert_allclose(prob["c.y_shear"], values["y_shear"] - 0.3, rtol=1e-9)
+                npt.assert_allclose(prob["c.x_shear"], values["x_shear"], rtol=1e-9)
+                npt.assert_allclose(prob["c.GJ_cells"], values["GJ_cells"], rtol=1e-9)
+                plain, *_ = self.precomp(te_gap)
+                other = om.Problem(reports=False)
+                other.model.add_subsystem("c", plain)
+                other.setup()
+                for k, v in {**inputs, **discrete}.items():
+                    other["c." + k] = v
+                other.run_model()
+                for k in ("GJ", "EA", "y_tc", "rhoA"):
+                    npt.assert_array_equal(other["c." + k], values[k])
+
+                options = {"WISDEM": {"RotorSE": {"n_span": 5, "aeroelastic_deflection": True}}}
+                prob = assert_partials(generate_KI(modeling_options=options), values)
+                S = np.linalg.inv(prob["c.K"])
+                npt.assert_allclose(1.0 / S[:, 5, 5], values["GJ_cells"], rtol=2e-3)  # but for couplings with bending
+                # a force at the shear center does not twist the section
+                y = S[:, 5, 0] / S[:, 5, 5]
+                npt.assert_allclose(y, values["y_shear"], atol=1e-3)
 
     def test_partials_matrices(self):
         n = 5

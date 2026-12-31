@@ -299,6 +299,11 @@ class RotorSE(om.Group):
         self.add_subsystem("prop", RotorSEProp(modeling_options=modeling_options), promotes=["*"])
         self.add_subsystem("perf", RotorSEPerf(modeling_options=modeling_options), promotes=["*"])
 
+        # Stiffness and inertia of the sections for the deflected shape
+        if modeling_options["WISDEM"]["RotorSE"].get("aeroelastic_deflection", False):
+            self.connect("re.K", "rs.K")
+            self.connect("re.I", "rs.I")
+
         # Connections to RotorPower
         self.connect("wt_class.V_mean", "rp.cdf.xbar")
         self.connect("wt_class.V_mean", "rp.gust.V_mean")

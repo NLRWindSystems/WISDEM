@@ -45,7 +45,22 @@ class TransformCrossSectionMatrix(object):
         M3 = _congruence(T, M2)
         return M3
 
-def pc2bd_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, GJ, rhoJ, edge_iner, flap_iner, x_tc, y_tc, kxs = 1., kys = 0.6):
+def _shear_axis(K, GJ, x, y, sign):
+    """Add torsion and, with a sign, the moments of the shear forces that act at x, y"""
+    kx, ky = K[..., 0, 0], K[..., 1, 1]
+    zero = 0. * GJ
+    c05, c15, c55 = -sign * y * kx, sign * x * ky, GJ + sign * (kx * y**2 + ky * x**2)
+    return K + _matrices([
+        [zero, zero, zero, zero, zero, c05],
+        [zero, zero, zero, zero, zero, c15],
+        [zero, zero, zero, zero, zero, zero],
+        [zero, zero, zero, zero, zero, zero],
+        [zero, zero, zero, zero, zero, zero],
+        [c05,  c15,  zero, zero, zero, c55],
+    ])
+
+def pc2bd_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, GJ, rhoJ, edge_iner, flap_iner, x_tc, y_tc, kxs = 1., kys = 0.6,
+            GJ_cells=None, x_shear=None, y_shear=None):
     """
     Given PreComp cross-sectional stiffness inputs, 
     returns 6x6 stiffness matrix at the x=0 y=0
@@ -77,6 +92,9 @@ def pc2bd_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, GJ,
         - y_tc: y coordinate of tension (elastic) center
         - kxs: stiffness shear along x (default = 1.)
         - kys: stiffness shear along y (default = 0.6)
+        - GJ_cells, x_shear, y_shear: torsional stiffness about the shear center
+          and coordinates of the shear center from precomp/shear_flow.py. Without
+          them the shear center is at the tension center and GJ is from PreComp
     """
     G_est = GJ / rhoJ
     E_est_xx = EIxx / edge_iner
@@ -100,6 +118,11 @@ def pc2bd_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, GJ,
     transform = TransformCrossSectionMatrix()
     T = transform.CrossSectionTranslationMatrix(-x_tc, -y_tc)
     K_ref = _congruence(T, K_sc) 
+
+    if GJ_cells is not None:
+        # Move the shear forces from the elastic center to the shear center
+        K_ref = _shear_axis(K_ref, -K_sc[..., 5, 5], x_tc, y_tc, -1.0)
+        K_ref = _shear_axis(K_ref, GJ_cells, x_shear, y_shear, 1.0)
 
     return K_ref
 
