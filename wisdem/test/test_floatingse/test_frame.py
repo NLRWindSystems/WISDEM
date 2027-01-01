@@ -244,6 +244,16 @@ class TestFrame(unittest.TestCase):
         for k in ("platform_node_force", "platform_gravity", "platform_acceleration"):
             inputs[k] = p[k]
         self.check_balance(inputs, opt)
+
+        # The inertia of a member about its axis is that of Ixx + Iyy, also if its torsion constant is another
+        turns = []
+        for x, y in ((0.0, 0.0), (1e3, 0.0), (0.0, 1e3), (400.0, 600.0)):
+            bend = {"platform_elem_Ixx": inputs["platform_elem_Ixx"] + x, "platform_elem_Iyy": inputs["platform_elem_Iyy"] + y}
+            p = problem(frame.PlatformBalance(options=opt), {**inputs, **bend, "platform_elem_J0": 0.1 * inputs["platform_elem_J0"]})
+            turns.append(p["platform_acceleration"][3:].copy())
+        npt.assert_allclose(turns[2:], [turns[1]] * 2, rtol=1e-8)
+        self.assertGreater(np.linalg.norm(turns[1] - turns[0]), 1e-3 * np.linalg.norm(turns[0]))
+
         opt["WISDEM"]["FloatingSE"]["frame3dd"]["geom"] = False  # this soft material would buckle
         p = problem(frame.FrameAnalysis(options=opt), inputs)
         n = np.sum(inputs["platform_elem_A"] != NULL)

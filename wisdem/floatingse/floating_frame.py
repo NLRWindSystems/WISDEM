@@ -203,7 +203,8 @@ class PlatformBalance(MatrixFreeComponent):
         self.add_input("platform_elem_n1", NULL * np.ones(self.n_elem))
         self.add_input("platform_elem_n2", NULL * np.ones(self.n_elem))
         self.add_input("platform_elem_A", NULL * np.ones(self.n_elem), units="m**2")
-        self.add_input("platform_elem_J0", NULL * np.ones(self.n_elem), units="kg*m**2")
+        self.add_input("platform_elem_Ixx", NULL * np.ones(self.n_elem), units="kg*m**2")
+        self.add_input("platform_elem_Iyy", NULL * np.ones(self.n_elem), units="kg*m**2")
         self.add_input("platform_elem_rho", NULL * np.ones(self.n_elem), units="kg/m**3")
         for k in ("Px1", "Px2", "Py1", "Py2", "Pz1", "Pz2"):
             self.add_input("platform_elem_" + k, NULL * np.ones((self.n_elem, n_dlc)), units="N/m")
@@ -238,7 +239,9 @@ class PlatformBalance(MatrixFreeComponent):
         np.add.at(lumped, conn[:, 0], half)
         np.add.at(lumped, conn[:, 1], half)
         # The inertia of the elements about their axes, which is the only one that a single vertical member has in yaw
-        half = 0.5 * inputs["platform_elem_rho"][:nelem] * inputs["platform_elem_J0"][:nelem] * length
+        # J0 is the torsion constant, which is smaller than this polar moment for rectangular members
+        polar = inputs["platform_elem_Ixx"][:nelem] + inputs["platform_elem_Iyy"][:nelem]
+        half = 0.5 * inputs["platform_elem_rho"][:nelem] * polar * length
         spin = np.zeros((nnode, 3, 3))
         for i in (0, 1):
             np.add.at(spin, conn[:, i], half[:, np.newaxis, np.newaxis] * axes[:, 0, :, np.newaxis] * axes[:, 0, np.newaxis, :])
