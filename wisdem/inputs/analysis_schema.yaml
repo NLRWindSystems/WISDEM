@@ -1182,6 +1182,43 @@ properties:
                                 maximum: 5.0
                                 unit: Hz
                             upper_bound: *fminmax
+                    fatigue: &rawtfat
+                        type: object
+                        default: {}
+                        description: Enforce the fatigue life of the circumferential welds in all load cases together, with the detail category of the RAWT options and the safety factor gamma_fatigue. Needs the module RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_stress: &rawtstress
+                        type: object
+                        default: {}
+                        description: Enforce the limit on the von Mises stress, as `stress`, for the largest loads in turbulent wind and waves. Needs the module RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_global_buckling: &rawtglobal
+                        type: object
+                        default: {}
+                        description: Enforce the limit on global buckling, as `global_buckling`, for the largest loads in turbulent wind and waves. Needs the module RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_shell_buckling: &rawtshell
+                        type: object
+                        default: {}
+                        description: Enforce the limit on shell buckling, as `shell_buckling`, for the largest loads in turbulent wind and waves. Needs the module RAWT
+                        properties:
+                            flag: *flag
+                    nacelle_acceleration: &rawtacc
+                        type: object
+                        default: {}
+                        description: Limit on the largest acceleration of the top of the tower in 10 minutes, fore-aft and side-side, in all load cases of the module RAWT. Flexible blades matter for it, see the options blade_shapes and multiples there
+                        properties:
+                            flag: *flag
+                            upper_bound:
+                                type: number
+                                minimum: 0.1
+                                maximum: 20.0
+                                default: 3.0
+                                unit: m/s^2
+                                description: Largest acceleration
                     mass: *mass_constr
             monopile: &moncon
                 type: object
@@ -1196,6 +1233,10 @@ properties:
                     d_to_t: *d_to_t
                     taper: *taper
                     frequency_1: *towfreq1
+                    fatigue: *rawtfat
+                    dynamic_stress: *rawtstress
+                    dynamic_global_buckling: *rawtglobal
+                    dynamic_shell_buckling: *rawtshell
                     mass: *mass_constr
                     pile_depth:
                         type: object
@@ -1231,6 +1272,19 @@ properties:
                 default: {}
                 properties:
                     lss: *vonmises
+                    rotor_overspeed:
+                        type: object
+                        default: {}
+                        description: Limit on the largest speed of the rotor in 10 minutes of turbulent wind, in all load cases of the module RAWT, relative to the rated speed. Depends on the gains of the controller in the turbine file
+                        properties:
+                            flag: *flag
+                            upper_bound:
+                                type: number
+                                minimum: 1.0
+                                maximum: 2.0
+                                default: 1.2
+                                unit: none
+                                description: Largest speed over rated speed
                     hss: *vonmises
                     bedplate:  *vonmises
                     mb1: &mbcon

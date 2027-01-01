@@ -258,10 +258,10 @@ properties:
                     gamma_freq: *gamma_freq
                     gamma_fatigue: &gamma_fatigue
                         type: number
-                        description: Partial safety factor for fatigue failure
+                        description: Partial safety factor for fatigue failure, on the stress range. Only used by RAWT, for tower and monopile. The default is the product of 1.1 for the material and 1.15 for the consequence of failure, as in IEC 61400-1
                         minimum: 1.0
                         maximum: 5.0
-                        default: 1.0
+                        default: 1.265
                         unit: none
                     buckling_method: &buck_meth
                         type: string
@@ -364,6 +364,179 @@ properties:
                         default: False
                         description: If true, save .pngs of the jacket truss during analysis or optimization. Jacket only.
                     rank_and_file: *rank_and_file
+            RAWT:
+                type: object
+                default: {}
+                description: Response of the whole turbine on land or on a monopile to turbulent wind and waves, in the frequency domain, for fatigue, largest loads and accelerations of tower and monopile. Needs RotorSE, DriveSE and TowerSE. Floating turbines and jackets are not connected yet.
+                properties:
+                    flag:
+                        type: boolean
+                        default: False
+                        description: Whether or not to run this module
+                    wind_speeds:
+                        type: array
+                        default: [5.0, 8.0, 11.0, 14.0, 18.0, 23.0]
+                        items:
+                            type: number
+                            minimum: 1.0
+                            maximum: 50.0
+                        unit: m/s
+                        description: Wind speeds at hub height of the load cases for fatigue, in increasing order. Each counts with the time that the wind speed is closer to it than to the others, between cut-in and cut-out. The largest loads are those of all load cases. The run time is proportional to the number of load cases. Avoid speeds up to about 1 m/s above rated, where the linear model overestimates loads because the pitch angle is often at its limit. A warning tells if this is so.
+                    turbulence:
+                        type: string
+                        enum: ["", A+, A, B, C]
+                        default: ""
+                        description: Turbulence class of IEC 61400-1 for the normal turbulence of these load cases. If empty, that of the turbine file
+                    wave_heights:
+                        type: array
+                        default: []
+                        items:
+                            type: number
+                            minimum: 0.0
+                            maximum: 30.0
+                        unit: m
+                        description: Significant wave height for each of the wind_speeds, for a monopile. If empty, an example of a site in the North Sea with 1.3 m at 8 m/s, 2.3 m at 14 m/s and 3.6 m at 20 m/s
+                    wave_periods:
+                        type: array
+                        default: []
+                        items:
+                            type: number
+                            minimum: 1.0
+                            maximum: 30.0
+                        unit: s
+                        description: Peak period of the waves for each of the wind_speeds, for a monopile. If empty, an example with 7.5 s at 8 m/s, 8.1 s at 14 m/s and 9.3 s at 20 m/s
+                    wave_peak_factor:
+                        type: number
+                        default: 0.0
+                        minimum: 0.0
+                        maximum: 10.0
+                        unit: none
+                        description: Peak factor of the JONSWAP spectrum. If 0, it follows from height and period
+                    extreme_cases:
+                        type: array
+                        default: []
+                        description: Further load cases that count for the largest loads, accelerations and speeds, and not for fatigue, for example extreme turbulence near rated wind speed or a storm with the turbine parked
+                        items:
+                            type: object
+                            required: [wind_speed, turbulence]
+                            properties:
+                                wind_speed:
+                                    type: number
+                                    minimum: 1.0
+                                    maximum: 90.0
+                                    unit: m/s
+                                    description: Mean wind speed at hub height
+                                turbulence:
+                                    type: number
+                                    minimum: 0.0
+                                    maximum: 1.0
+                                    unit: none
+                                    description: Turbulence intensity, the standard deviation over the mean wind speed
+                                status:
+                                    type: string
+                                    enum: [operating, parked]
+                                    default: operating
+                                    description: Operating, or parked with the blades feathered
+                                wave_height:
+                                    type: number
+                                    default: 0.0
+                                    minimum: 0.0
+                                    maximum: 30.0
+                                    unit: m
+                                    description: Significant wave height
+                                wave_period:
+                                    type: number
+                                    default: 10.0
+                                    minimum: 1.0
+                                    maximum: 30.0
+                                    unit: s
+                                    description: Peak period of the waves
+                    detail_category:
+                        type: number
+                        default: 80.0
+                        minimum: 20.0
+                        maximum: 200.0
+                        unit: MPa
+                        description: Fatigue strength of the circumferential welds of tower and monopile, the stress range for 2 million cycles, such as the detail categories of EN 1993-1-9. The S-N data of the turbine file are not used, because they are not those of welds
+                    sn_slope:
+                        type: number
+                        default: 4.0
+                        minimum: 2.0
+                        maximum: 6.0
+                        unit: none
+                        description: Slope of the S-N curve, for all stress ranges. The value 4 is between the slopes 3 and 5 of EN 1993-1-9
+                    size_effect:
+                        type: boolean
+                        default: True
+                        description: Lower fatigue strength of walls that are thicker than 25 mm, by (25 mm / thickness)^0.2
+                    damping:
+                        type: [number, array]
+                        default: 0.01
+                        description: Damping of the structure and soil as a fraction of critical damping, without that by the wind on the rotor. A number, or a list of pairs of frequency (Hz) and damping ratio, such as [[0.3, 0.01], [0.6, 0.03]]
+                    soil_damping:
+                        type: number
+                        default: 0.0
+                        minimum: 0.0
+                        maximum: 0.5
+                        unit: none
+                        description: Further damping by the soil springs of a monopile, as the energy lost in a cycle over 2 pi times the largest elastic energy in them
+                    tower_cd:
+                        type: number
+                        default: 0.7
+                        minimum: 0.0
+                        maximum: 2.0
+                        unit: none
+                        description: Drag coefficient of the tower where the turbine file has none
+                    monopile_cd:
+                        type: number
+                        default: 1.0
+                        minimum: 0.0
+                        maximum: 3.0
+                        unit: none
+                        description: Drag coefficient of the monopile in waves
+                    monopile_ca:
+                        type: number
+                        default: 1.0
+                        minimum: 0.0
+                        maximum: 3.0
+                        unit: none
+                        description: Added mass coefficient of the monopile, for waves that are long compared to the diameter. Shorter ones follow from diffraction theory
+                    generator_inertia:
+                        type: number
+                        default: -1.0
+                        unit: kg*m^2
+                        description: Inertia of the rotor of the generator about its own shaft. If negative, that of DriveSE
+                    n_elements:
+                        type: integer
+                        default: 10
+                        minimum: 4
+                        maximum: 100
+                        description: Smallest number of beam elements in the tower. There is at least one in each section with a wall of its own, and elements of about 60 m / n_elements in a monopile
+                    n_sections:
+                        type: integer
+                        default: 30
+                        minimum: 10
+                        maximum: 100
+                        description: Number of sections along the blade for the aerodynamic loads
+                    blade_shapes:
+                        type: integer
+                        default: 0
+                        minimum: 0
+                        maximum: 8
+                        description: Number of shapes in which each blade can bend. With 0 the blades are rigid, which is enough for fatigue of the tower. For limits on accelerations use 4, which takes several times longer
+                    blade_damping:
+                        type: number
+                        default: 0.005
+                        minimum: 0.0
+                        maximum: 0.2
+                        unit: none
+                        description: Damping of the shapes of the blades, as a fraction of critical damping
+                    multiples:
+                        type: integer
+                        default: 3
+                        minimum: 1
+                        maximum: 12
+                        description: Number of multiples of the blade passing frequency at which turbulence excites the rotor. Use 8 for limits on accelerations
             BOS:
                 type: object
                 default: {}

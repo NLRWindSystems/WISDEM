@@ -5,6 +5,7 @@ import openmdao.api as om
 from scipy.interpolate import PchipInterpolator
 from wisdem.commonse.turbine_constraints import tower_frequencies
 from wisdem.optimization_drivers.nsga2_driver import NSGA2Driver
+from wisdem.rawt.integration import Layout, load_cases
 
 class PoseOptimization(object):
     def __init__(self, wt_init, modeling_options, analysis_options):
@@ -880,6 +881,40 @@ class PoseOptimization(object):
 
         return wt_opt
 
+    def _set_rawt_constraints(self, wt_opt):
+        """Limits for the loads of the module RAWT, in turbulent wind and waves."""
+        constr, flags = self.opt["constraints"], self.modeling["flags"]
+        names = {"fatigue": "constr_fatigue", "dynamic_stress": "constr_stress", "dynamic_global_buckling": "constr_global_buckling",
+                 "dynamic_shell_buckling": "constr_shell_buckling"}  # fmt: skip
+        parts = ("tower", "monopile", "jacket")
+        active = {(part, k) for part in parts for k in names if constr[part][k]["flag"]}
+        acceleration, overspeed = constr["tower"]["nacelle_acceleration"], constr["drivetrain"]["rotor_overspeed"]
+        if not (active or acceleration["flag"] or overspeed["flag"]):
+            return
+        if not flags["rawt"]:
+            raise ValueError("The constraints fatigue, dynamic_*, nacelle_acceleration and rotor_overspeed need the module RAWT: set its flag in the modeling options")
+        for part in parts[1:]:
+            if not flags[part] and any(x == part for x, _ in active):
+                raise ValueError("Constraints with the loads of RAWT are active for the {}, which this turbine does not have".format(part))
+
+        # The results are for pile and tower together, in this order.  OpenMDAO takes only one constraint for each of them
+        layout, n_case = Layout(self.modeling), len(load_cases(self.modeling["WISDEM"]["RAWT"], self.modeling["rawt"]["turbulence_class"], flags["monopile"])[0])
+        for k, name in names.items():
+            chosen = [(part, k) in active for part in ("monopile", "tower")]
+            if not any(chosen):
+                continue
+            if k == "fatigue":  # both ends of each section, and two directions
+                own = np.tile(np.arange(len(layout.nodes) - 1) >= layout.foot, 2)
+                columns = 2
+            else:
+                own, columns = np.arange(layout.n_full - 1) >= layout.n_pile, n_case
+            own = np.where(own, chosen[1], chosen[0])
+            wt_opt.model.add_constraint("rawt." + name, indices=np.flatnonzero(np.repeat(own, columns)), flat_indices=True, upper=1.0)
+        if acceleration["flag"]:
+            wt_opt.model.add_constraint("rawt.acceleration", upper=acceleration["upper_bound"])
+        if overspeed["flag"]:
+            wt_opt.model.add_constraint("rawt.overspeed", upper=overspeed["upper_bound"])
+
     def set_constraints(self, wt_opt):
         blade_opt = self.opt["design_variables"]["blade"]
 
@@ -1178,6 +1213,8 @@ class PoseOptimization(object):
             upper_value = target + error
             lower_value = target - error
             wt_opt.model.add_constraint("fixedse.monopile_mass", upper = upper_value, lower = lower_value, ref = 1.e+6)
+
+        self._set_rawt_constraints(wt_opt)
 
         # Jacket constraints
         if jacket_constr["stress"]["flag"]:

@@ -33,6 +33,7 @@ class WindTurbineOntologyPython(object):
             "TowerSE",
             "FixedBottomSE",
             "FloatingSE",
+            "RAWT",
             "Loading",
             "Environment",
             "BOS",
@@ -125,6 +126,20 @@ class WindTurbineOntologyPython(object):
         # Floating/monopile
         if flags["floating"] and (flags["monopile"] or flags["jacket"]):
             raise ValueError("Cannot have both floating and fixed-bottom components")
+
+        # Response of the whole turbine
+        flags["rawt"] = bool(self.modeling_options["WISDEM"]["RAWT"]["flag"])
+        if flags["rawt"]:
+            if flags["floating"] or flags["jacket"]:
+                raise NotImplementedError("RAWT is only connected for turbines on land and on monopiles")
+            missing = [j for i, j in (("blade", "RotorSE"), ("drivetrain", "DriveSE"), ("tower", "TowerSE"), ("control", "control in the turbine file")) if not flags[i]]
+            if missing:
+                raise ValueError("RAWT needs " + ", ".join(missing))
+            # What RAWT takes from the turbine file without going through OpenMDAO, because it does not change with the design
+            self.modeling_options["rawt"] = {
+                "control": self.wt_init["control"],
+                "turbulence_class": str(self.wt_init["assembly"]["turbulence_class"]).upper(),
+            }
 
         # Water depth check
         if self.modeling_options["WISDEM"]["Environment"]["water_depth"] <= 0.0 and flags["offshore"]:

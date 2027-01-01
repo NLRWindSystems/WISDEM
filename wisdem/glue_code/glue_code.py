@@ -12,6 +12,7 @@ from wisdem.glue_code.gc_RunTools import Outputs_2_Screen
 from wisdem.drivetrainse.drivetrain import DrivetrainSE
 from wisdem.drivetrainse.generator import Generator as GeneratorDesign
 from wisdem.drivetrainse.drive_components import ElasticRNA
+from wisdem.rawt.integration import RAWT
 from wisdem.fixed_bottomse.monopile import MonopileSE, MonopileSEPerf, MonopileSEProp
 from wisdem.glue_code.gc_WT_DataStruc import WindTurbineOntologyOpenMDAO
 from wisdem.nrelcsm.nrel_csm_cost_2015 import Turbine_CostsSE_2015
@@ -118,6 +119,9 @@ class WT_RNTA(om.Group):
             self.add_subsystem("floatingse", FloatingSE(modeling_options=modeling_options))
             if modeling_options["flags"]["tower"]:
                 self.add_subsystem("towerse_heel", TowerHeel(modeling_options=modeling_options))
+
+        if modeling_options["flags"]["rawt"]:
+            self.add_subsystem("rawt", RAWT(modeling_options=modeling_options))
 
         # After the substructures, because it uses their frequencies
         if modeling_options["flags"]["blade"] and modeling_options["flags"]["tower"]:
@@ -742,6 +746,10 @@ class WT_RNTA(om.Group):
                 self.connect(f"mooring.{var}", f"floatingse.{var}")
             self.connect("mooring.fairlead_nodes", "floatingse.mooring_fairlead_joints")
 
+        # Response of the whole turbine to turbulent wind and waves
+        if modeling_options["flags"]["rawt"]:
+            self._connect_rawt(modeling_options)
+
         # Connections to turbine constraints
         if modeling_options["flags"]["blade"] and modeling_options["flags"]["tower"]:
             self.connect("configuration.rotor_orientation", "tcons.rotor_orientation")
@@ -823,6 +831,81 @@ class WT_RNTA(om.Group):
                 indices = opt_options["inverse_design"][name]["indices"]
                 short_name = name.replace(".", "_")
                 self.connect(name, f"inverse_design.{short_name}", src_indices=indices)
+
+    def _connect_rawt(self, modeling_options):
+        """Connections to RAWT, for a turbine on land or on a monopile"""
+        monopile = modeling_options["flags"]["monopile"]
+        connect = lambda source, *targets, **k: self.connect(source, ["rawt." + x for x in targets], **k)
+
+        # Tower and pile
+        if monopile:
+            full = "fixedse.monopile.monopile_tower_"
+            section = lambda k: full + k + "_sec"
+            names = {"z_full": "z", "outer_diameter_full": "outer_diameter", "t_full": "thickness", "sigma_y_full": "sigma_y_full", "bending_height": "bending_height"}
+            for k, v in names.items():
+                connect(full + k, v)
+            connect("env.rho_water", "rho_water")
+            connect("env.water_depth", "water_depth")
+            connect("monopile.transition_piece_mass", "transition_piece_mass")
+            connect("monopile.gravity_foundation_mass", "gravity_foundation_mass")
+            if modeling_options["WISDEM"]["FixedBottomSE"]["soil_springs"]:
+                connect("env.G_soil", "G_soil")
+                connect("env.nu_soil", "nu_soil")
+        else:
+            section = lambda k: "towerse.section_" + k
+            connect("towerse.z_global", "z")
+            connect("towerse.outer_diameter_full", "outer_diameter")
+            connect("towerse.t_full", "thickness")
+            connect("towerse.sigma_y_full", "sigma_y_full")
+            connect("tower_grid.height", "bending_height")
+        for k in ("E", "G", "rho"):
+            connect(section(k), k)
+        for k in ("A", "Asx", "Asy", "Ixx", "Iyy", "J0"):
+            connect(section(k), "section_" + k)
+        connect("tower.lumped_mass", "lumped_mass")
+        connect("tower.cd", "tower_cd")
+        connect("high_level_tower_props.hub_height", "hub_height")
+
+        # Rotor and nacelle
+        connect("drivese.rna_mass", "rna_mass")
+        connect("drivese.rna_cm", "rna_cm")
+        connect("drivese.rna_I_TT", "rna_I")
+        connect("drivese.hub_system_I", "hub_I")
+        connect("drivese.generator_rotor_I", "generator_rotor_I")
+        connect("drivetrain.gear_ratio", "gear_ratio")
+        connect("drivetrain.overhang", "overhang")
+        connect("rotorse.I_all_blades", "blades_I")
+        connect("blade.high_level_blade_props.r_blade", "r")
+        connect("blade.pa.chord_param", "chord")
+        connect("rotorse.theta", "theta")
+        connect("blade.high_level_blade_props.prebend", "precurve")
+        connect("blade.high_level_blade_props.prebendTip", "precurve_tip")
+        connect("blade.high_level_blade_props.presweep", "presweep")
+        connect("blade.high_level_blade_props.presweepTip", "presweep_tip")
+        connect("airfoils.aoa", "airfoils_aoa")
+        connect("airfoils.Re", "airfoils_Re")
+        for k in ("cl", "cd", "cm"):
+            connect("af_3d." + k + "_corrected", "airfoils_" + k)
+        connect("rotor_angles.precone", "precone")
+        connect("rotor_angles.tilt", "tilt")
+        for k in ("V", "Omega", "pitch", "rated_Omega"):
+            connect("rotorse.rp.powercurve." + k, k)
+        connect("control.rated_pitch", "fine_pitch")
+        if modeling_options["WISDEM"]["RAWT"]["blade_shapes"] > 0:
+            for k in ("rhoA", "EIxx", "EIyy", "EIxy"):
+                connect("rotorse." + k, k)
+        connect("configuration.n_blades", "n_blades")
+        connect("configuration.upwind", "upwind")
+
+        # Site and time
+        connect("env.rho_air", "rho_air")
+        connect("env.mu_air", "mu_air")
+        connect("env.shear_exp", "shear_exp")
+        connect("rotorse.wt_class.V_mean", "V_mean")
+        connect("env.weibull_k", "weibull_k")
+        connect("control.V_in", "V_in")
+        connect("control.V_out", "V_out")
+        connect("configuration.lifetime", "lifetime")
 
 
 class InverseDesign(ExplicitComponent):
