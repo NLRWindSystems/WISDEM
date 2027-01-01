@@ -97,7 +97,7 @@ class SpeedChanges:
         """Spectrum at the frequencies `f` around a multiple `order` of the speed, from that at constant speed.  The forces on a blade by
         changes of the wind are proportional to the speed."""
         factor = self.factor(order, 1)
-        return np.fft.fftshift(fft(ifft(np.fft.ifftshift(values, axes=0), axis=0) * factor[:, None, None], axis=0), axes=0)
+        return np.fft.fftshift(fft(ifft(np.fft.ifftshift(values, axes=0), axis=0) * factor.reshape((-1,) + (1,) * (values.ndim - 1)), axis=0), axes=0)
 
     def line(self, order, power=1):
         """Part of the power of a periodic load that stays at its frequency, and the density of the rest at the frequencies `f`."""
@@ -150,17 +150,25 @@ def disk_loads(f, gains, r, blades, turns, U, sigma, height, multiples=4, n_angl
     c = np.array([coherence(x, distance, U, height) @ cosines for x in fc])  # (f, r, r, order)
     S = np.zeros((len(f), gains.shape[1], gains.shape[1]), complex)
     changes = changes(top) if changes is not None else None
-    for k in range(-multiples, multiples + 1):
-        values = np.zeros((len(fc),) + S.shape[1:], complex)
+    a, b = np.triu_indices(S.shape[1])  # S is Hermitian
+    upper = np.zeros((len(f), len(a)), complex)
+    for k in range(multiples + 1):
+        values = np.zeros((len(fc), len(a)), complex)
         for j in steps:
             g = gains[j + reach]
-            values += np.einsum("ar,frs,bs->fab", g, c[..., orders.index(abs(pairs[k, j]))], g.conj(), optimize=True)
-        spectrum = lambda x: Interpolated(fc, values)(x) * (blades**2 * kaimal(np.abs(x), U, sigma, height))[:, None, None]
-        shifted = f - k * blades * turns
-        if k == 0 or changes is None:
-            S += spectrum(shifted)
+            part = np.einsum("ar,frs->fas", g, c[..., orders.index(abs(pairs[k, j]))], optimize=True)
+            values += (part @ g.conj().T)[:, a, b]
+        spectrum = lambda x: Interpolated(fc, values)(x) * (blades**2 * kaimal(np.abs(x), U, sigma, height))[:, None]
+        shift = k * blades * turns
+        if k == 0:
+            upper += spectrum(f)
+        elif changes is None:
+            upper += spectrum(f - shift) + spectrum(-f - shift).conj()  # the second part is that of -k, since all loads are real
         else:
-            S += changes.at(shifted, changes(k * blades, spectrum(changes.f)))
+            wide = changes(k * blades, spectrum(changes.f))
+            upper += changes.at(f - shift, wide) + changes.at(-f - shift, wide).conj()
+    S[:, a, b] = upper
+    S[:, b, a] = upper.conj()
     return S
 
 

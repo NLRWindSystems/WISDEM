@@ -11,13 +11,18 @@ from scipy.special import gamma as gamma_function
 from wisdem.commonse import gravity
 from wisdem.commonse.component import STEP, ExplicitComponent, MatrixFreeComponent
 from wisdem.commonse.cylinder_member import CylinderPostFrame, get_nfull
+from wisdem.commonse.turbine_constraints import TipDeflectionConstraint
+from wisdem.drivetrainse.load_factors import PLACES
 
 from .fixed import Fixed
 from .inputs.windio import _control
 from . import welds
+from .fatigue import Detail, RotorFatigue
 from .turbine import Blade, BladeStructure, Case, Member, NacelleAssembly, Rotor, Site, Turbine, Waves
+from .wisdem import strain_factors
 
 RPM = np.pi / 30
+LAMINATES = 4  # spar caps on the suction and pressure side, and the reinforcements of the trailing edge there
 
 # Sea states for a wind speed (m/s) if the options have none: significant height (m) and peak period (s), like those at a site in the North Sea
 SEA = np.array([[4.0, 1.1, 8.0], [8.0, 1.3, 7.5], [14.0, 2.3, 8.1], [20.0, 3.6, 9.3], [25.0, 4.9, 10.5]])
@@ -82,6 +87,9 @@ class TurbineLoads(MatrixFreeComponent):
     The derivatives with respect to diameters, walls, and the mass of the rotor and nacelle are exact.  For all other inputs they are finite differences along
     the direction of the design variable, with one more analysis for each design variable.  This needs the forward mode of OpenMDAO.
 
+    With the options blade_fatigue and drivetrain_fatigue there are also loads of blades and drivetrain.  Their changes with the tower, the pile, and the mass
+    of the rotor and nacelle are small and left out.
+
     Inputs
     ------
     z, outer_diameter : numpy array[n_full], [m]
@@ -107,6 +115,13 @@ class TurbineLoads(MatrixFreeComponent):
         largest speed of the rotor relative to rated speed
     frequencies : numpy array[4], [Hz]
         of the tower with its support and the rotor, in the first load case
+    blade_del, blade_mean : numpy array[n_case, 4, n_place]
+        strain of both spar caps and both reinforcements of the trailing edge at the places along the blade: range that has the damage of all cycles if it comes once
+        per second, and mean
+    shaft_del, bedplate_del : numpy array[n_case, 2, n_place], [Pa]
+        the same for stress, with both slopes of the S-N curve
+    tip_deflection : float, [m]
+        largest one towards the tower in 10 minutes, in all load cases
     """
 
     derivative_method = "fd"
@@ -115,8 +130,13 @@ class TurbineLoads(MatrixFreeComponent):
     EXACT = ("outer_diameter", "thickness", "rna_mass", "rna_cm", "rna_I")
     RESULTS = ("moment_spectral", "moment_max", "axial_mean", "acceleration_max", "speed_max", "frequency")
 
+    POINTS = tuple(k + side + part for part in ("_spar", "_te") for side in "ul" for k in "xy")
+    LOCAL = ("EA", "EI11", "EI22", "alpha", "shaft_load2stress", "bedplate_load2stress") + POINTS  # from loads to stresses: the loads stay
+
     def initialize(self):
         self.options.declare("modeling_options")
+        self.options.declare("n_shaft", default=0, desc="places in the shaft")
+        self.options.declare("n_bedplate", default=0)
 
     def setup(self):
         opt = self.options["modeling_options"]
@@ -163,8 +183,8 @@ class TurbineLoads(MatrixFreeComponent):
         add("hub_I", np.zeros(6), units="kg*m**2")
         add("generator_rotor_I", np.zeros(3), units="kg*m**2")
         add("gear_ratio", 1.0)
-        self.flexible = own["blade_shapes"] > 0
-        if self.flexible:
+        self.structure = own["blade_shapes"] > 0 or own["drivetrain_fatigue"]  # of the blades is needed
+        if self.structure:
             add("rhoA", np.zeros(n_span), units="kg/m")
             for k in ("EIxx", "EIyy", "EIxy"):
                 add(k, np.zeros(n_span), units="N*m**2")
@@ -195,6 +215,24 @@ class TurbineLoads(MatrixFreeComponent):
         out("acceleration", np.zeros((n_case, 2)), units="m/s**2")
         out("overspeed", np.zeros(n_case))
         out("frequencies", np.zeros(4), units="Hz")
+        if own["blade_fatigue"]:
+            if not own["blade_shapes"]:
+                raise ValueError("RAWT: blade_fatigue needs blade_shapes of 1 or more")
+            add("EA", np.ones(n_span), units="N")
+            for k in ("EI11", "EI22"):
+                add(k, np.ones(n_span), units="N*m**2")
+            add("alpha", np.zeros(n_span), units="deg")
+            for k in self.POINTS:
+                add(k, np.zeros(n_span))  # m
+            shape = n_case, LAMINATES, len(own["blade_sections"])
+            out("blade_del", np.zeros(shape))
+            out("blade_mean", np.zeros(shape))
+            out("tip_deflection", 0.0, units="m")
+        if own["drivetrain_fatigue"]:
+            for k, curve in zip(("shaft", "bedplate"), (own["shaft_class"], own["bedplate_class"])):
+                n_place = self.options["n_" + k]
+                add(k + "_load2stress", np.zeros((n_place, 3, 6) if k == "shaft" else (n_place, 6)), units="1/m**2")
+                out(k + "_del", np.zeros((n_case, 2, n_place)), units="Pa")
         self.elements = own["n_elements"]  # the layout of the first model, after it
         self._state = self._exact = None
 
@@ -235,7 +273,7 @@ class TurbineLoads(MatrixFreeComponent):
         a = (at - r[i]) / (r[i + 1] - r[i])
         along = lambda v: v[i] * (1 - a).reshape((-1,) + (1,) * (v.ndim - 1)) + v[i + 1] * a.reshape((-1,) + (1,) * (v.ndim - 1))
         structure = None
-        if self.flexible:
+        if self.structure:
             structure = BladeStructure((r - r[0]) / (r[-1] - r[0]), x["rhoA"], x["EIyy"], x["EIxx"], x["theta"], x["EIxy"], self.opt["blade_damping"])
         blade = Blade(
             at, along(x["chord"]), along(x["theta"]), along(x["precurve"]), along(x["presweep"]), r[0], r[-1], x["precurve_tip"][0], x["presweep_tip"][0],
@@ -317,6 +355,42 @@ class TurbineLoads(MatrixFreeComponent):
             "frequencies": res["frequency"][0],
         }
 
+    def _rotor(self, a, x):
+        """Outputs for blades and drivetrain from an analysis."""
+        own, s, at, details = self.opt, [0.0], [0], []
+        if not (own["blade_fatigue"] or own["drivetrain_fatigue"]):
+            return {}
+        if own["blade_fatigue"]:
+            s = (x["r"] - x["r"][0]) / (x["r"][-1] - x["r"][0])
+            at = [int(np.argmin(np.abs(s - y))) for y in own["blade_sections"]]
+            details.append(Detail("tip", "tip", np.array([[1.0, 0.0]])))
+            for i, (_, _, slope) in enumerate(self.given["laminates"]):
+                px, py = (x[k] for k in self.POINTS[2 * i : 2 * i + 2])
+                factors = np.zeros((len(at), len(at), 3))
+                factors[range(len(at)), range(len(at))] = strain_factors(px, py, x["EA"], x["EI11"], x["EI22"], x["alpha"])[at]
+                details.append(Detail("blade{}".format(i), "blade", factors, slope))
+        if own["drivetrain_fatigue"]:
+            for part, kind in (("shaft", "shaft"), ("bedplate", "hub")):
+                factors, curve = x[part + "_load2stress"], welds.Curve.dnv(own[part + "_class"], "air")
+                factors = np.moveaxis(factors, 1, 0) if kind == "shaft" else factors
+                details += [Detail(part + str(i), kind, factors, slope) for i, slope in enumerate((curve.m1, curve.m2))]
+        f = RotorFatigue(a, details, sections=np.take(s, at), axes="section", n_shapes=own["blade_shapes"])
+        res, out = f.run(), {}
+
+        def fill(name, result):
+            """Zero for load cases with a parked rotor."""
+            out[name] = np.zeros((len(self.cases),) + result.shape[1:])
+            out[name][f.cases] = result
+
+        if own["blade_fatigue"]:
+            for k in ("del", "mean"):
+                fill("blade_" + k, np.stack([res["blade{}".format(i), k] for i in range(LAMINATES)], 1))
+            out["tip_deflection"] = np.max(res["tip", "max"], keepdims=True).ravel()
+        if own["drivetrain_fatigue"]:
+            for part in ("shaft", "bedplate"):
+                fill(part + "_del", np.stack([res[part + str(i), "del"] for i in range(2)], 1))
+        return out
+
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         point = self._point(inputs)
         if self._state is None or self._state[0] != point:
@@ -324,7 +398,7 @@ class TurbineLoads(MatrixFreeComponent):
             a = self.analysis(inputs, discrete_inputs)
             if not isinstance(self.elements, list):
                 self.elements = a.tower.layout
-            self._state = point, a, self._results(a, inputs["z"], inputs["rated_Omega"][0], a.run(keep=False))
+            self._state = point, a, self._results(a, inputs["z"], inputs["rated_Omega"][0], a.run(keep=False)) | self._rotor(a, inputs)
         for k, v in self._state[2].items():
             outputs[k] = v
 
@@ -365,13 +439,16 @@ class TurbineLoads(MatrixFreeComponent):
             d = self._design(inputs, exact)
             d = np.concatenate([d[k] for k in names])
             # a change of the design moves no heights
-            dy = self._results(a, inputs["z"], inputs["rated_Omega"][0], {k: v @ d for k, v in J.items()})
+            dy |= self._results(a, inputs["z"], inputs["rated_Omega"][0], {k: v @ d for k, v in J.items()})
         if other:
             h = self.fd_step / max(size[k] for k in other)
             x = {k: inputs[k] + h * other[k] if k in other else inputs[k] for k in inputs}
-            b = self.analysis(x, self._discrete_inputs)
-            y = self._results(b, x["z"], x["rated_Omega"][0], b.run(keep=False))
-            dy = {k: dy[k] + (y[k] - now[k]) / h for k in dy}
+            if all(k in self.LOCAL for k in other):
+                y = self._rotor(a, x)
+            else:
+                b = self.analysis(x, self._discrete_inputs)
+                y = self._results(b, x["z"], x["rated_Omega"][0], b.run(keep=False)) | self._rotor(b, x)
+            dy |= {k: dy[k] + (y[k] - now[k]) / h for k in y}
         return dy
 
     def compute_jacvec_product(self, inputs, d_inputs, d_outputs, mode, discrete_inputs=None):
@@ -517,8 +594,140 @@ class TubeFatigue(ExplicitComponent):
                 partials[of, name] = np.tensordot(ds, by_s[of], 1).ravel()
 
 
+class RotorPartFatigue(ExplicitComponent):
+    """Fatigue of spar caps, trailing edge, main shaft and bedplate.
+
+    All results are the range of stress or strain over the one that causes failure at the end of the lifetime, with the same damage of all load cases together.
+
+    The laminates have the linear Goodman relation of the guideline of Germanischer Lloyd: the cycles to failure are ((T + C - |2 a M - T + C|) / (b R))^m, with the
+    strains T and C at failure, the mean M, the range R, and the safety factors a and b.
+
+    Steel has the S-N curve of its class in DNVGL-RP-C203, with two slopes.  Each of them alone gives more damage than both, because the other slope has less
+    for the ranges on its side.  The smaller one of both results is used, which is a little on the safe side.
+
+    Inputs
+    ------
+    blade_del, blade_mean, shaft_del, bedplate_del
+        from `TurbineLoads`
+    V_mean, weibull_k, V_in, V_out, lifetime
+        as for `TubeFatigue`
+
+    Returns
+    -------
+    constr_blade_fatigue : numpy array[4, n_place]
+    constr_shaft_fatigue, constr_bedplate_fatigue : numpy array[n_place]
+    """
+
+    TIME = ("V_mean", "weibull_k", "V_in", "V_out", "lifetime")
+
+    def initialize(self):
+        self.options.declare("speeds")
+        self.options.declare("n_case")
+        self.options.declare("laminates", default=None, desc="strains at failure in tension and compression, and slope, for each")
+        self.options.declare("n_section", default=0)
+        self.options.declare("gamma_mean", default=1.0)
+        self.options.declare("gamma_range", default=1.0)
+        self.options.declare("classes", default={}, desc="for shaft and bedplate")
+        self.options.declare("n_place", default={}, desc="for shaft and bedplate")
+        self.options.declare("gamma", default=1.0, desc="of steel, on the stress")
+
+    def setup(self):
+        o = self.options
+        n_case = o["n_case"]
+        for k, v, unit in zip(self.TIME, (10.0, 2.0, 3.0, 25.0, 25.0), ("m/s", None, "m/s", "m/s", "yr")):
+            self.add_input(k, v, units=unit)
+        if o["laminates"]:
+            n = len(o["laminates"]), o["n_section"]
+            self.add_input("blade_del", np.zeros((n_case,) + n))
+            self.add_input("blade_mean", np.zeros((n_case,) + n))
+            self.add_output("constr_blade_fatigue", np.zeros(n))
+        for part, n in o["n_place"].items():
+            self.add_input(part + "_del", np.zeros((n_case, 2, n)), units="Pa")
+            self.add_output("constr_{}_fatigue".format(part), np.zeros(n))
+
+    def setup_partials(self):
+        o, q = self.options, len(self.options["speeds"])
+        self.declare_partials("*", self.TIME)
+        if o["laminates"]:
+            n = len(o["laminates"]) * o["n_section"]
+            i, c = np.mgrid[:n, :q].reshape(2, -1)
+            self.declare_partials("constr_blade_fatigue", ["blade_del", "blade_mean"], rows=i, cols=c * n + i)
+        for part, n in o["n_place"].items():
+            of = "constr_{}_fatigue".format(part)
+            i, c, k = np.mgrid[:n, :q, :2].reshape(3, -1)
+            self.declare_partials(of, part + "_del", rows=i, cols=(2 * c + k) * n + i)
+
+    def _seconds(self, V_mean, weibull_k, V_in, V_out, lifetime):
+        return bin_probabilities(self.options["speeds"], V_in, V_out, V_mean, weibull_k) * lifetime * 365.25 * 86400
+
+    @staticmethod
+    def _sum(seconds, ratio, m):
+        """Ratio (case, ...) of the range to the one of a single cycle to failure, for all load cases together: value, and derivatives for the ratio and the seconds."""
+        seconds, m = seconds.reshape((-1,) + (1,) * (ratio.ndim - 1)), np.asarray(m)
+        size = np.maximum(ratio.max(axis=0), 1e-300)
+        x = ratio / size
+        D = np.sum(seconds * x**m, axis=0)
+        u = size * D ** (1 / m)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            by_ratio = np.where(D > 0, seconds * x ** (m - 1) * D ** (1 / m - 1), 0.0)
+            by_time = np.where(D > 0, size * x**m * D ** (1 / m - 1) / m, 0.0)
+        return u, by_ratio, by_time
+
+    def _laminate(self, inputs):
+        """Ratio of ranges to those of a single cycle, and its derivatives for range and mean."""
+        o, q = self.options, len(self.options["speeds"])
+        T, C = (np.array([x[i] for x in o["laminates"]])[None, :, None] for i in (0, 1))
+        R, M = inputs["blade_del"][:q] * o["gamma_range"], 2 * o["gamma_mean"] * inputs["blade_mean"][:q] - T + C
+        room = T + C - np.abs(M)
+        least = 1e-3 * (T + C)  # with a mean at the limit the strain range is far too large in any case
+        enough = room > least
+        room = np.maximum(room, least)
+        return R / room, o["gamma_range"] / room, np.where(enough, R / room**2 * np.sign(M) * 2 * o["gamma_mean"], 0.0)
+
+    def compute(self, inputs, outputs):
+        o, q = self.options, len(self.options["speeds"])
+        seconds = self._seconds(*(inputs[k][0] for k in self.TIME))
+        if o["laminates"]:
+            m = np.array([x[2] for x in o["laminates"]])[:, None]
+            outputs["constr_blade_fatigue"] = self._sum(seconds, self._laminate(inputs)[0], m)[0]
+        for part in o["n_place"]:
+            outputs["constr_{}_fatigue".format(part)] = self._steel(part, seconds, inputs[part + "_del"][:q])[0]
+
+    def _steel(self, part, seconds, x):
+        """Result with the smaller damage of both slopes, and its derivatives."""
+        curve = welds.Curve.dnv(self.options["classes"][part], "air")
+        parts = []
+        for k, (a, m) in enumerate(((curve.a1, curve.m1), (curve.a2, curve.m2))):
+            factor = self.options["gamma"] / a ** (1 / m)
+            u, by_x, by_time = self._sum(seconds, factor * x[:, k], m)
+            parts.append((u, factor * by_x, by_time))
+        (u, x0, t0), (v, x1, t1) = parts
+        first = u <= v
+        return np.where(first, u, v), np.stack((x0 * first, x1 * ~first), 1), np.where(first, t0, t1)
+
+    def compute_partials(self, inputs, partials):
+        o, q = self.options, len(self.options["speeds"])
+        time = [inputs[k][0] for k in self.TIME]
+        seconds = self._seconds(*time)
+        results = {}
+        if o["laminates"]:
+            m = np.array([x[2] for x in o["laminates"]])[:, None]
+            ratio, by_range, by_mean = self._laminate(inputs)
+            _, by_ratio, results["constr_blade_fatigue"] = self._sum(seconds, ratio, m)
+            for k, x in (("blade_del", by_range), ("blade_mean", by_mean)):
+                partials["constr_blade_fatigue", k] = (by_ratio * x).reshape(q, -1).T.ravel()
+        for part in o["n_place"]:
+            of = "constr_{}_fatigue".format(part)
+            _, by_x, results[of] = self._steel(part, seconds, inputs[part + "_del"][:q])
+            partials[of, part + "_del"] = np.moveaxis(by_x, 2, 0).ravel()
+        for k, name in enumerate(self.TIME):
+            ds = np.imag(self._seconds(*(v + 1j * STEP * (i == k) for i, v in enumerate(time)))) / STEP
+            for of, by_time in results.items():
+                partials[of, name] = np.tensordot(ds, by_time, 1).ravel()
+
+
 class RAWT(om.Group):
-    """Loads of the whole turbine, and the checks of pile and tower with them.
+    """Loads of the whole turbine, and the checks of pile and tower with them, and of blades and drivetrain with the options for these.
 
     `loads` is the analysis, `fatigue` has the damage of the welds, and `post` stresses and buckling for the largest loads, with the methods and safety factors of
     TowerSE, or of FixedBottomSE for a turbine on a monopile.  Pressure of wind and water on the walls is left out.
@@ -532,7 +741,13 @@ class RAWT(om.Group):
         own, L = opt["WISDEM"]["RAWT"], Layout(opt)
         cases, n_fatigue = load_cases(own, opt["rawt"]["turbulence_class"], L.monopile)
         module = opt["WISDEM"]["FixedBottomSE" if L.monopile else "TowerSE"]
-        self.add_subsystem("loads", TurbineLoads(modeling_options=opt), promotes_inputs=["*"], promotes_outputs=["acceleration", "overspeed", "frequencies"])
+        places = {}
+        if own["drivetrain_fatigue"]:
+            places = dict(zip(("shaft", "bedplate"), PLACES[bool(opt["WISDEM"]["DriveSE"]["direct"])]))
+        self.add_subsystem(
+            "loads", TurbineLoads(modeling_options=opt, **{"n_" + k: n for k, n in places.items()}), promotes_inputs=["*"],
+            promotes_outputs=["acceleration", "overspeed", "frequencies"] + ["tip_deflection"] * own["blade_fatigue"],
+        )  # fmt: skip
         self.add_subsystem(
             "fatigue",
             TubeFatigue(
@@ -542,6 +757,20 @@ class RAWT(om.Group):
             promotes=["z", "outer_diameter", "thickness", "V_mean", "weibull_k", "V_in", "V_out", "lifetime", "constr_fatigue", "damage"],
         )  # fmt: skip
         self.connect("loads.moment_spectral", "fatigue.moment_spectral")
+        if places or own["blade_fatigue"]:
+            self.add_subsystem(
+                "parts",
+                RotorPartFatigue(
+                    speeds=[c.wind_speed for c in cases[:n_fatigue]], n_case=len(cases), laminates=opt["rawt"].get("laminates"), n_section=len(own["blade_sections"]),
+                    gamma_mean=own["gamma_composite_mean"], gamma_range=own["gamma_composite_range"], gamma=own["gamma_fatigue"], n_place=places,
+                    classes={k: own[k + "_class"] for k in places},
+                ),
+                promotes=["V_mean", "weibull_k", "V_in", "V_out", "lifetime", "constr_*"],
+            )  # fmt: skip
+            for k in ["blade_del", "blade_mean"] * own["blade_fatigue"] + [k + "_del" for k in places]:
+                self.connect("loads." + k, "parts." + k)
+        if own["blade_fatigue"]:
+            self.add_subsystem("clearance", TipDeflectionConstraint(modeling_options=opt), promotes_inputs=["tip_deflection"], promotes_outputs=["tip_deflection_ratio"])
         self.add_subsystem(
             "post",
             CylinderPostFrame(modeling_options=module, n_dlc=len(cases), n_full=L.n_full),

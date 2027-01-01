@@ -4,16 +4,29 @@ Arrays may be complex.  The weight g of an array y in a real result J means dJ =
 at once.  Weights of real arrays are real.
 """
 
+from contextlib import contextmanager
+
 import numpy as np
+
+
+@contextmanager
+def values_only():
+    """Calculations in this context are not recorded, so that arrays in between need no memory."""
+    before, Var.recording = Var.recording, False
+    try:
+        yield
+    finally:
+        Var.recording = before
 
 
 class Var:
     """An array whose derivatives are wanted, or a result that depends on one."""
 
     __array_priority__ = 100
+    recording = True  # see `values_only`
 
     def __init__(self, value, back=()):
-        self.value, self.back = np.asarray(value), back  # back: pairs of input and function that turns weights of this into those of the input
+        self.value, self.back = np.asarray(value), back if Var.recording else ()  # back: pairs of input and function that turns weights of this into those of the input
 
     @property
     def shape(self):

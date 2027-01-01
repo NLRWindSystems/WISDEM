@@ -889,10 +889,19 @@ class PoseOptimization(object):
         parts = ("tower", "monopile", "jacket")
         active = {(part, k) for part in parts for k in names if constr[part][k]["flag"]}
         acceleration, overspeed = constr["tower"]["nacelle_acceleration"], constr["drivetrain"]["rotor_overspeed"]
-        if not (active or acceleration["flag"] or overspeed["flag"]):
+        blade = {"fatigue": "constr_blade_fatigue", "dynamic_tip_deflection": "tip_deflection_ratio"}
+        drivetrain = {"lss_fatigue": "constr_shaft_fatigue", "bedplate_fatigue": "constr_bedplate_fatigue"}
+        rotor = {(part, k): name for part, names in (("blade", blade), ("drivetrain", drivetrain)) for k, name in names.items() if constr[part][k]["flag"]}
+        if not (active or rotor or acceleration["flag"] or overspeed["flag"]):
             return
         if not flags["rawt"]:
-            raise ValueError("The constraints fatigue, dynamic_*, nacelle_acceleration and rotor_overspeed need the module RAWT: set its flag in the modeling options")
+            raise ValueError("The constraints fatigue, lss_fatigue, bedplate_fatigue, dynamic_*, nacelle_acceleration and rotor_overspeed need the module RAWT: "
+                             "set its flag in the modeling options")
+        for (part, k), name in rotor.items():
+            option = part + "_fatigue"
+            if not self.modeling["WISDEM"]["RAWT"][option]:
+                raise ValueError("The constraint {} of the {} needs the option {} of RAWT".format(k, part, option))
+            wt_opt.model.add_constraint("rawt." + name, upper=1.0)
         for part in parts[1:]:
             if not flags[part] and any(x == part for x, _ in active):
                 raise ValueError("Constraints with the loads of RAWT are active for the {}, which this turbine does not have".format(part))
@@ -1417,6 +1426,8 @@ class PoseOptimization(object):
                     wt_opt["rotorse.stall_check.stall_margin"] = blade_constr["stall"]["margin"]
                     if self.modeling["flags"]["tower"]:
                         wt_opt["tcons.max_allowable_td_ratio"] = blade_constr["tip_deflection"]["margin"]
+                        if self.modeling["flags"]["rawt"] and self.modeling["WISDEM"]["RAWT"]["blade_fatigue"]:
+                            wt_opt["rawt.clearance.max_allowable_td_ratio"] = blade_constr["dynamic_tip_deflection"]["margin"]
 
         if self.modeling["flags"]["drivetrain"]:
             drive_constr = self.opt["constraints"]["drivetrain"]

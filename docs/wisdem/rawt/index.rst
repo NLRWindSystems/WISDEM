@@ -24,9 +24,13 @@ tower        ``dynamic_shell_buckling``    shell buckling for these loads
 tower        ``nacelle_acceleration``      largest acceleration of the top of the tower
 monopile     the first four                the same for the pile
 drivetrain   ``rotor_overspeed``           largest speed of the rotor relative to rated speed
+drivetrain   ``lss_fatigue``               life of the main shaft, with ``drivetrain_fatigue: True``
+drivetrain   ``bedplate_fatigue``          life of the bedplate, with ``drivetrain_fatigue: True``
+blade        ``fatigue``                   life of spar caps and trailing edge, with ``blade_fatigue: True``
+blade        ``dynamic_tip_deflection``    clearance to the tower in turbulent wind, with ``blade_fatigue: True``
 ===========  ============================  ==================================================================================
 
-The folder ``examples/20_tower_fatigue`` has an optimization of a tower with them. The results are in ``rawt.constr_fatigue``, ``rawt.damage``, ``rawt.constr_stress``, ``rawt.constr_global_buckling``, ``rawt.constr_shell_buckling``, ``rawt.acceleration`` and ``rawt.overspeed``, with a column for each load case or direction.
+The folder ``examples/20_tower_fatigue`` has an optimization of a tower with them. The results are in ``rawt.constr_fatigue``, ``rawt.damage``, ``rawt.constr_stress``, ``rawt.constr_global_buckling``, ``rawt.constr_shell_buckling``, ``rawt.acceleration``, ``rawt.overspeed``, ``rawt.constr_blade_fatigue``, ``rawt.constr_shaft_fatigue``, ``rawt.constr_bedplate_fatigue`` and ``rawt.tip_deflection_ratio``, with a column for each load case or direction.
 
 Fatigue
 -------
@@ -50,6 +54,23 @@ The last two do not apply to the flange between monopile and tower. Misalignment
 
 Each wind speed counts with its share of the time, from the Weibull distribution at the site. The damage of a random stress follows from Dirlik's distribution of the stress ranges, and is added for all load cases with Miner's rule. ``rawt.damage`` is the damage in the lifetime. ``rawt.constr_fatigue`` is the stress divided by the one that causes failure at the end of the lifetime, which changes more evenly with the design. Both have the limit 1. Fore-aft and side-side are separate.
 
+Blades and drivetrain
+---------------------
+
+The options ``blade_fatigue`` and ``drivetrain_fatigue`` in the block ``RAWT`` add these checks. Use them with ``blade_shapes: 4`` and ``multiples: 8``, since the loads have many multiples of the speed of the rotor. An analysis with four wind speeds then takes about 20 seconds.
+
+**Blades.** The strains are those of both spar caps and of both reinforcements of the trailing edge at ``blade_sections``, including the weight of the blade once per revolution. The cycles to failure follow from a linear Goodman relation, in the form of the guideline of Germanischer Lloyd:
+
+.. math::
+
+    N = \left(\frac{T + C - \left|2 \gamma_a M - T + C\right|}{\gamma_b R}\right)^m
+
+with the range :math:`R` and the mean :math:`M` of the strain. :math:`T` and :math:`C` are the strengths ``Xt`` and ``Xc`` of the material over its modulus ``E``, and :math:`m` is its exponent, all from the turbine file. The safety factors are ``gamma_composite_mean`` (:math:`\gamma_a`, 2.205) and ``gamma_composite_range`` (:math:`\gamma_b`, 1.634). Check the strengths in the turbine file first: with an exponent of 10, strengths that are 10% lower mean almost three times the damage. Bolts and laminate of the root, adhesive joints, webs and buckling of panels are not covered.
+
+**Clearance.** ``rawt.tip_deflection`` is the largest deflection of the tip in 10 minutes in any load case, at any azimuth. Most of it is from blades that are not in front of the tower, so it is conservative. It has not been compared with OpenFAST. Extreme turbulence is only included if it is one of the ``extreme_cases``.
+
+**Drivetrain.** The stress in main shaft and bedplate for each load at the hub is from DriveSE's own models (``drivese.lss_load2stress`` and ``drivese.bedplate_load2stress``). The S-N curves are those of DNVGL-RP-C203 in air for ``shaft_class`` (``C``) and ``bedplate_class`` (``D``), with ``gamma_fatigue`` of the block ``RAWT`` on the stress. Stress concentrations at shoulders and bearing seats are not in DriveSE's models, so choose a lower class for them. Bearings and gears are not checked, and starts, stops and faults are left out although they matter for drivetrains.
+
 Static checks for buckling
 --------------------------
 
@@ -67,4 +88,4 @@ Limits of the method
 Derivatives
 -----------
 
-Derivatives for walls and diameters, and the mass of the rotor and nacelle, are exact. They leave out how the diameter of the tower changes its shadow on the rotor, up to 3% of the derivative of fatigue on land. Every other design variable, such as the chord or twist of the blade or the height of the tower, needs one more analysis for its derivatives. Loads of stalled blade sections can jump by some 0.05%, so finite differences of the whole model are not reliable with small steps.
+Derivatives for walls and diameters, and the mass of the rotor and nacelle, are exact. They leave out how the diameter of the tower changes its shadow on the rotor, up to 3% of the derivative of fatigue on land. Every other design variable, such as the chord or twist of the blade or the height of the tower, needs one more analysis for its derivatives. The derivatives of blade and drivetrain results with respect to tower, pile and mass of the nacelle are left out: a tower wall that is 10% thicker changes these results by less than 0.3%. Loads of stalled blade sections can jump by some 0.05%, so finite differences of the whole model are not reliable with small steps.

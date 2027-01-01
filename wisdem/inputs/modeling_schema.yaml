@@ -367,7 +367,7 @@ properties:
             RAWT:
                 type: object
                 default: {}
-                description: Response of the whole turbine on land or on a monopile to turbulent wind and waves, in the frequency domain, for fatigue, largest loads and accelerations of tower and monopile. Needs RotorSE, DriveSE and TowerSE. Floating turbines and jackets are not connected yet.
+                description: Response of the whole turbine on land or on a monopile to turbulent wind and waves, in the frequency domain, for fatigue, largest loads and accelerations of tower and monopile, and for fatigue of blades and drivetrain. Needs RotorSE, DriveSE and TowerSE. Floating turbines and jackets are not connected yet.
                 properties:
                     flag:
                         type: boolean
@@ -535,7 +535,49 @@ properties:
                         default: 3
                         minimum: 1
                         maximum: 12
-                        description: Number of multiples of the blade passing frequency at which turbulence excites the rotor. Use 8 for limits on accelerations
+                        description: Number of multiples of the blade passing frequency at which turbulence excites the rotor. Use 8 for limits on accelerations and for fatigue of the drivetrain
+                    blade_fatigue:
+                        type: boolean
+                        default: False
+                        description: Fatigue of both spar caps and both reinforcements of the trailing edge, and the largest deflection of the tip in turbulent wind. Needs blade_shapes of 1 or more, 4 for instance, and the strength and the exponent m of these materials in the turbine file
+                    blade_sections:
+                        type: array
+                        default: [0.1, 0.2, 0.3, 0.45, 0.6, 0.75]
+                        items:
+                            type: number
+                            minimum: 0.0
+                            maximum: 0.95
+                        unit: none
+                        description: Places for the fatigue of the blade, as fractions of its length from the root. The closest stations of RotorSE are used. The bolts at the root are not covered, and spar caps and reinforcements often begin further out
+                    gamma_composite_mean:
+                        type: number
+                        default: 2.205
+                        minimum: 1.0
+                        maximum: 10.0
+                        unit: none
+                        description: Safety factor of the laminates on the mean strain in the Goodman diagram. The default is that of the guideline of Germanischer Lloyd for short-term strength, 1.35 * 1.35 (ageing) * 1.1 (temperature) * 1.1 (infusion), with curing after the production
+                    gamma_composite_range:
+                        type: number
+                        default: 1.634
+                        minimum: 1.0
+                        maximum: 10.0
+                        unit: none
+                        description: Safety factor of the laminates on the range of the strain. The default is that of the guideline of Germanischer Lloyd for fatigue, 1.35 * 1.1 (temperature) * 1.0 (unidirectional fabric) * 1.0 (cured after the production) * 1.1 (between 1.0 and 1.2 at the trailing edge)
+                    drivetrain_fatigue:
+                        type: boolean
+                        default: False
+                        description: Fatigue of the main shaft and the bedplate. Use 8 multiples and 4 blade_shapes for it
+                    shaft_class:
+                        type: string
+                        enum: [B1, B2, C, C1, C2, D, E, F, F1, F3, G, W1, W2, W3]
+                        default: C
+                        description: Class of the main shaft in DNVGL-RP-C203, for its S-N curve in air. B1 is smooth rolled or machined steel, and lower classes stand for the stress concentrations at shoulders and bearing seats, which the model of the shaft does not have
+                    bedplate_class:
+                        type: string
+                        enum: [B1, B2, C, C1, C2, D, E, F, F1, F3, G, W1, W2, W3]
+                        default: D
+                        description: Class of the bedplate in DNVGL-RP-C203, for its S-N curve in air, as for shaft_class
+                    gamma_fatigue: *gamma_fatigue
             BOS:
                 type: object
                 default: {}

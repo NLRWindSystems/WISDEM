@@ -5,10 +5,12 @@ import wisdem.drivetrainse.layout as lay
 import wisdem.drivetrainse.drive_structure as ds
 import wisdem.drivetrainse.drive_components as dc
 from wisdem.drivetrainse.hub import Hub_System
+from wisdem.drivetrainse.load_factors import LoadFactors
 from wisdem.drivetrainse.gearbox import Gearbox
 from wisdem.drivetrainse.generator import Generator
 from wisdem.drivetrainse.converter import Converter
 from wisdem.commonse.component import ExplicitComponent
+from wisdem.rawt.welds import Curve
 
 class DriveMaterials(ExplicitComponent):
     """
@@ -275,6 +277,12 @@ class DrivetrainSE(om.Group):
         else:
             self.add_subsystem("hss", ds.HSS_Frame(modeling_options=opt, n_dlcs=n_dlcs), promotes=["*"])
             self.add_subsystem("bed", ds.Bedplate_IBeam_Frame(modeling_options=opt, n_dlcs=n_dlcs), promotes=["*"] + reactions)
+
+        # For fatigue with the loads of RAWT
+        rawt = self.options["modeling_options"]["WISDEM"].get("RAWT", {})
+        if rawt.get("flag") and rawt["drivetrain_fatigue"]:
+            exponents = [Curve.dnv(rawt[k + "_class"], "air").thickness_exponent for k in ("shaft", "bedplate")]
+            self.add_subsystem("load_factors", LoadFactors(modeling_options=opt, direct_drive=direct, size_exponents=exponents), promotes=["*"])
 
         # Loads on the tower, with the mass properties of the RNA that the tower uses
         self.add_subsystem("toploads", dc.TowerTopLoads(n_dlcs=n_dlcs), promotes=["*"])

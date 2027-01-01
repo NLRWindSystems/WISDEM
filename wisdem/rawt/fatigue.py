@@ -30,6 +30,8 @@ class Detail:
         the range R and mean M of the stress with the linear Goodman relation of the guideline of Germanischer Lloyd, ((T + C - |2 M - T + C|) / R)^slope.
     resistance : float or None
         Without `strength`: the range that causes failure after one cycle, (resistance / R)^slope
+    mean_factor : float
+        on the mean M, for a guideline with a larger safety factor on the mean than on the range
     """
 
     name: str
@@ -39,6 +41,7 @@ class Detail:
     offset: np.ndarray | None = None
     strength: tuple | None = None
     resistance: float | None = None
+    mean_factor: float = 1.0
 
     def __post_init__(self):
         shape = {"hub": 2, "shaft": 3, "blade": 3, "tip": 2}
@@ -145,6 +148,21 @@ def _power(x, p):
     return Var(y, ((x, lambda g: g * p * y / v0),))
 
 
+@dataclass
+class _Places:
+    """Stresses at many places as sums of the six loads at the hub: their moments and means from those of the loads."""
+
+    factors: Var
+    square: Var  # (place, pair)
+    numbers: np.ndarray  # of the pairs in all results
+
+    def moments(self, y):
+        return einsum("kq,pq->kp", y[:, self.numbers], self.square)
+
+    def mean(self, y):
+        return einsum("pi,i->p", self.factors, y[self.numbers[:6]])
+
+
 class RotorFatigue:
     """Fatigue of blades and drivetrain in the load cases of an analysis.
 
@@ -184,6 +202,7 @@ class RotorFatigue:
         self.probability = np.array([analysis.turbine.cases[q].probability for q in self.cases])
         if len(self.probability) > 1 and np.all(self.probability == 1):
             self.probability = np.full(len(self.probability), 1 / len(self.probability))  # not given
+        self.many = sum(d.count for d in self.details if d.kind == "hub") > len(_ALL_PAIRS)  # places: take the spectra of all loads and not of all stresses
         self.x = {k: v.copy() for k, v in m.design.items()}
         self.x["pitch"] = np.array([analysis.operations[q].pitch for q in self.states])  # deg
         self.x |= {d.name: d.factors.copy() for d in self.details}
@@ -218,8 +237,12 @@ class RotorFatigue:
             at[name] = np.array(place)
 
         M = self.model
+        if self.many:
+            add(_ALL, blades.fixed_loads(M, _ALL_PAIRS))
         for d in self.details:
             f = x[d.name]
+            if d.kind == "hub" and self.many:
+                continue
             if d.kind == "hub":
                 add(d.name, blades.fixed_loads(M, f))
             elif d.kind == "shaft":
@@ -244,7 +267,7 @@ class RotorFatigue:
         parts = []
         for k, place in enumerate(places):
             q = self.states[place]
-            c = self._last = blades.Coupled(self.model, a.responses[q], a.hub_loads[q], a.sigma[q], combine, x, pitch[k], a.multiples, derivatives, a.remaining[q])
+            c = self._last = blades.Coupled(self.model, a.responses[q] if a.responses else a._case(q), a.hub_loads[q], a.sigma[q], combine, x, pitch[k], a.multiples, derivatives, a.remaining[q])
             parts.append((a.mixture[q][1], a.operations[q].Omega / 60 * self.lifetime * self.probability[i], c, c.moments()))
 
         def average(make):
@@ -254,25 +277,40 @@ class RotorFatigue:
                 total = total + make(*p[1:]) * p[0]
             return total
 
+        if self.many:  # quadratic in the six loads at the hub
+            for d in self.details:
+                if d.kind == "hub":
+                    f = x[d.name]
+                    square = einsum("pi,pj,ijk->pk", f, f, _FROM_PAIRS)
+                    at[d.name] = [_Places(f, square, at[_ALL][0])]
         out = {}
         for d in self.details:
             place = at[d.name]
-            sums = lambda y: sum((y[:, p] for p in place[1:]), y[:, place[0]])
+            pick = lambda y: y[place[0]] if not isinstance(place[0], _Places) else place[0].mean(y)
+            if isinstance(place[0], _Places):
+                sums = place[0].moments
+            else:
+                sums = lambda y, place=place: sum((y[:, p] for p in place[1:]), y[:, place[0]])
             offset = np.zeros((3, d.count) if d.kind == "shaft" else d.count) if d.offset is None else np.asarray(d.offset, float)
             repeats = (lambda turns, c, y: self._shaft_offset(c, place, sums(y[1]), offset)) if d.kind == "shaft" and d.offset is not None else (lambda turns, c, y: sums(y[1]))
             m, r = average(lambda turns, c, y: sums(y[0])), average(repeats)
-            middle = average(lambda turns, c, y: y[2][place[0]]) + (offset[0] if d.kind == "shaft" else offset)
+            middle = average(lambda turns, c, y: pick(y[2])) + (offset[0] if d.kind == "shaft" else offset)
             if len(parts) == 2:  # the swings between the states
-                change = parts[0][3][2][place[0]] - parts[1][3][2][place[0]]
+                change = pick(parts[0][3][2]) - pick(parts[1][3][2])
                 m = m + einsum("i,i,k->ki", change, change, parts[0][0] * parts[1][0] * a.swings[self.cases[i]])
             D, by_m, by_r = statistics.damage_equivalent_mixed(m.value, r.value, d.slope, derivatives=True)
             D = Var(D, ((m, lambda g, J=by_m: g[:, None] * J), (r, lambda g, J=by_r: g[:, None] * J)))
             out[d.name, "mean"], out[d.name, "del"] = middle, D
             out[d.name, "std"] = _power(m[0] + r[0], 0.5)
+            largest = [self._largest(pick(y[2]), sums(y[0]), repeats(turns, c, y), offset[0] if d.kind == "shaft" else offset) for _, turns, c, y in parts]
+            if len(parts) == 2:
+                first = largest[0].value >= largest[1].value
+                largest = [largest[0] * first + largest[1] * ~first]
+            out[d.name, "max"] = largest[0]
             if d.strength is not None or d.resistance is not None:
                 if d.strength is not None:
                     T, C = d.strength
-                    capacity = _size(middle * 2.0 + (C - T)) * -1.0 + (T + C)
+                    capacity = _size(middle * (2.0 * d.mean_factor) + (C - T)) * -1.0 + (T + C)
                     if np.any(capacity.value <= 0):
                         raise ValueError("{}: the mean stress is beyond the strength".format(d.name))
                 else:
@@ -306,6 +344,13 @@ class RotorFatigue:
             more = tape.real(einsum("i,i->i", line, 2 * s.conj())) + np.abs(s) ** 2 + more
         return regular + einsum("ki,i->ki", weight, more)
 
+    def _largest(self, mean, random, regular, offset):
+        """The expected largest value, with the sign of the load, during the `duration` of the analysis: as if the largest values of the random part and of the part
+        that repeats came together."""
+        g, by_m = statistics.peak_factor(random.value, self.analysis.duration, derivatives=True)
+        g = Var(g, ((random, lambda y: y[:, None] * by_m),))
+        return mean + offset + einsum("i,i->i", _power(random[0], 0.5), g) + _power(regular[0] * 2.0, 0.5)
+
     @staticmethod
     def _bearing(b, mean, variance):
         """Mean of the equivalent load to the power of the exponent, for normally distributed forces."""
@@ -333,14 +378,15 @@ class RotorFatigue:
     def run(self):
         """Results {(name, kind): array}.
 
-        For details, with a row for each load case with a turning rotor: "mean", "std" (with the parts that repeat), "del": range of a load with one cycle per second
+        For details, with a row for each load case with a turning rotor: "mean", "std" (with the parts that repeat), "max": see `_largest`, "del": range of a load with one cycle per second
         and the same damage; and "damage" during the lifetime in all load cases, 1 at failure, if the detail has a strength or resistance.  For loads that turn, the mean
         is that of one revolution.  For bearings: "load": equivalent load (N) in each load case, "damage", and "life": years until 10% of the bearings fail.  For the
         gearbox: "load": the equivalent torque (Nm) at the rotor, in each load case, and "equivalent": for the number of turns in all of them.
         """
         if self._result is None:
             self.analysis.run()
-            self._result = self._total([{k: value(v) for k, v in self._case(i, False)[0].items()} for i in range(len(self.cases))])
+            with tape.values_only():
+                self._result = self._total([{k: value(v) for k, v in self._case(i, False)[0].items()} for i in range(len(self.cases))])
         return self._result
 
     def _turns(self):
@@ -397,6 +443,15 @@ class RotorFatigue:
         return J
 
 
+_ALL = "all loads at the hub"
+_PAIR_NUMBERS = [(i, j) for i in range(6) for j in range(i + 1, 6)]
+# sums of the six loads at the hub whose variances give all covariances, and the covariance (i, j) as a sum of these variances
+_ALL_PAIRS = np.concatenate((np.eye(6), [np.eye(6)[i] + np.eye(6)[j] for i, j in _PAIR_NUMBERS]))
+_FROM_PAIRS = np.zeros((6, 6, len(_ALL_PAIRS)))
+_FROM_PAIRS[range(6), range(6), range(6)] = 1.0
+for _k, (_i, _j) in enumerate(_PAIR_NUMBERS):
+    for _a, _b in ((_i, _j), (_j, _i)):
+        _FROM_PAIRS[_a, _b, [_i, _j, 6 + _k]] = -0.5, -0.5, 0.5
 # sums of three loads whose variances give all covariances
 _PAIRS = np.array([[1.0, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1], [0, 1, 1]])
 _y, _w = np.polynomial.hermite_e.hermegauss(12)

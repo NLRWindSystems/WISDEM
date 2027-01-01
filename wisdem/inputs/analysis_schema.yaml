@@ -909,6 +909,23 @@ properties:
                                 default: 1.4175 #1.35*1.05
                                 minimum: 0.0
                                 maximum: 10.0
+                    fatigue:
+                        type: object
+                        default: {}
+                        description: Enforce the fatigue life of both spar caps and both reinforcements of the trailing edge at the blade_sections of the module RAWT, in all of its load cases together. The constraint is the range of the strain over the one that causes failure at the end of the lifetime. Needs the option blade_fatigue of RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_tip_deflection:
+                        type: object
+                        default: {}
+                        description: As tip_deflection, for the largest deflection in 10 minutes of turbulent wind in the load cases of the module RAWT. Needs its option blade_fatigue
+                        properties:
+                            flag: *flag
+                            margin:
+                                type: number
+                                default: 1.4175 #1.35*1.05
+                                minimum: 0.0
+                                maximum: 10.0
                     t_sc_joint:
                         type: object
                         default: {}
@@ -1285,6 +1302,13 @@ properties:
                                 default: 1.2
                                 unit: none
                                 description: Largest speed over rated speed
+                    lss_fatigue: &rawtdrive
+                        type: object
+                        default: {}
+                        description: Enforce the fatigue life of this part in all load cases of the module RAWT together. The constraint is the stress over the one that causes failure at the end of the lifetime. Needs the option drivetrain_fatigue of RAWT
+                        properties:
+                            flag: *flag
+                    bedplate_fatigue: *rawtdrive
                     hss: *vonmises
                     bedplate:  *vonmises
                     mb1: &mbcon

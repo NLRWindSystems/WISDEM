@@ -12,7 +12,7 @@ from wisdem.glue_code.gc_RunTools import Outputs_2_Screen
 from wisdem.drivetrainse.drivetrain import DrivetrainSE
 from wisdem.drivetrainse.generator import Generator as GeneratorDesign
 from wisdem.drivetrainse.drive_components import ElasticRNA
-from wisdem.rawt.integration import RAWT
+from wisdem.rawt.integration import RAWT, TurbineLoads
 from wisdem.fixed_bottomse.monopile import MonopileSE, MonopileSEPerf, MonopileSEProp
 from wisdem.glue_code.gc_WT_DataStruc import WindTurbineOntologyOpenMDAO
 from wisdem.nrelcsm.nrel_csm_cost_2015 import Turbine_CostsSE_2015
@@ -891,11 +891,31 @@ class WT_RNTA(om.Group):
         for k in ("V", "Omega", "pitch", "rated_Omega"):
             connect("rotorse.rp.powercurve." + k, k)
         connect("control.rated_pitch", "fine_pitch")
-        if modeling_options["WISDEM"]["RAWT"]["blade_shapes"] > 0:
+        if modeling_options["WISDEM"]["RAWT"]["blade_shapes"] > 0 or modeling_options["WISDEM"]["RAWT"]["drivetrain_fatigue"]:
             for k in ("rhoA", "EIxx", "EIyy", "EIxy"):
                 connect("rotorse." + k, k)
         connect("configuration.n_blades", "n_blades")
         connect("configuration.upwind", "upwind")
+
+        # Stresses in blades and drivetrain
+        if modeling_options["WISDEM"]["RAWT"]["blade_fatigue"]:
+            connect("rotorse.EA", "EA")
+            for k in ("EI11", "EI22", "alpha"):
+                connect("rotorse.rs.frame." + k, k)
+            for k in TurbineLoads.POINTS:
+                connect("rotorse." + k, k)
+            connect("configuration.rotor_orientation", "clearance.rotor_orientation")
+            connect("blade.high_level_blade_props.Rtip", "clearance.Rtip")
+            connect("blade.high_level_blade_props.blade_ref_axis", "clearance.ref_axis_blade")
+            connect("hub.cone", "clearance.precone")
+            connect("drivetrain.uptilt", "clearance.tilt")
+            connect("drivetrain.overhang", "clearance.overhang")
+            connect("drivetrain.distance_tt_hub", "clearance.distance_tt_hub")
+            connect("high_level_tower_props.tower_ref_axis", "clearance.ref_axis_tower")
+            connect("tower.diameter", "clearance.outer_diameter_full")
+        if modeling_options["WISDEM"]["RAWT"]["drivetrain_fatigue"]:
+            connect("drivese.lss_load2stress", "shaft_load2stress")
+            connect("drivese.bedplate_load2stress", "bedplate_load2stress")
 
         # Site and time
         connect("env.rho_air", "rho_air")

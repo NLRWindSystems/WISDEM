@@ -12,8 +12,10 @@ import yaml
 from openmdao.utils.assert_utils import assert_check_partials
 
 from wisdem.rawt import welds
+from wisdem.rawt.wisdem import blade_factors, strain_factors
 from wisdem.glue_code.runWISDEM import run_wisdem
-from wisdem.rawt.integration import TubeFatigue, bin_probabilities, load_cases
+from wisdem.drivetrainse.load_factors import LoadFactors
+from wisdem.rawt.integration import RotorPartFatigue, TubeFatigue, bin_probabilities, load_cases
 
 ROOT = Path(__file__).resolve().parents[3]
 TURBINES = ROOT / "examples" / "02_reference_turbines"
@@ -95,6 +97,39 @@ class TestParts(unittest.TestCase):
         J = p.compute_totals(["constr_fatigue", "damage"], ["moment_spectral", "thickness"])
         self.assertTrue(np.all(p["constr_fatigue"][[1, 3]] == 0.0))
         self.assertTrue(all(np.all(np.isfinite(x)) for x in J.values()))
+
+    def parts(self):
+        """Two laminates at three places, and a shaft and bedplate with four."""
+        p = om.Problem()
+        o = dict(laminates=[(0.012, 0.009, 10.0), (0.014, 0.011, 9.0)], n_section=3, gamma_mean=2.2, gamma_range=1.5, classes=dict(shaft="C", bedplate="D"))
+        p.model.add_subsystem("c", RotorPartFatigue(speeds=[6.0, 11.0, 18.0], n_case=4, n_place=dict(shaft=4, bedplate=4), gamma=1.2, **o), promotes=["*"])
+        p.setup()
+        wave = lambda *n: 1 + 0.4 * np.cos(np.arange(np.prod(n))).reshape(n)
+        p["blade_del"], p["blade_mean"] = 1.2e-3 * wave(4, 2, 3), 6e-4 * (wave(4, 2, 3) * np.array([1, -1, 1]))
+        p["shaft_del"] = 1e6 * wave(4, 2, 4) * np.array([10.0, 30.0, 60.0, 200.0])
+        p["bedplate_del"] = 0.7 * p["shaft_del"][:, :, ::-1]
+        p["V_mean"] = 8.5
+        p.run_model()
+        return p
+
+    def test_rotor_parts_by_hand(self):
+        p = self.parts()
+        seconds = bin_probabilities([6.0, 11.0, 18.0], 3.0, 25.0, 8.5, 2.0) * p["lifetime"][0] * 365.25 * 86400
+        # with the ranges over the result the damage is 1, for the mean strain as it is
+        for i, (T, C, m) in enumerate(((0.012, 0.009, 10.0), (0.014, 0.011, 9.0))):
+            R, M = p["blade_del"][:3, i] * 1.5 / p["constr_blade_fatigue"][i], p["blade_mean"][:3, i] * 2.2
+            cycles = ((T + C - np.abs(2 * M - T + C)) / R) ** m
+            np.testing.assert_allclose(np.sum(seconds[:, None] / cycles, axis=0), 1.0, rtol=1e-10)
+        curve = welds.Curve.dnv("C", "air")
+        x = p["shaft_del"][:3] * 1.2 / p["constr_shaft_fatigue"]
+        each = [np.sum(seconds[:, None] * x[:, k] ** m / a, axis=0) for k, (a, m) in enumerate(((curve.a1, curve.m1), (curve.a2, curve.m2)))]
+        np.testing.assert_allclose(np.minimum(*each), 1.0, rtol=1e-10)
+
+    def test_rotor_parts_partials(self):
+        p = self.parts()
+        data = p.check_partials(method="fd", form="central", step=1e-5, step_calc="rel_avg", compact_print=True, out_stream=None)
+        for (of, wrt), x in data["c"].items():
+            np.testing.assert_allclose(x.get("J_fwd", 0.0) + 0.0 * x["J_fd"], x["J_fd"], atol=1e-5 * np.abs(x["J_fd"]).max() + 1e-30, err_msg=of + " " + wrt)
 
     def test_same_as_rawt(self):
         """The method is a copy of the repository RAWT, which stays its source.  Skipped if that is not next to WISDEM."""
@@ -190,6 +225,69 @@ class TestTurbines(unittest.TestCase):
             self.assertEqual(sections["rawt.constr_stress"], np.sum(z[:-1] < foot - 1e-6))
             of = list(sections)
             self.derivatives(p, ["monopile.layer_thickness", "blade.opt_var.chord_opt"], of, 2e-3)
+
+    def check_load_factors(self, p):
+        """Stresses for loads at the hub, against the static stresses of DriveSE without any weight."""
+        now = next(p.model.system_iter(typ=LoadFactors, recurse=True))
+        c = LoadFactors(**{k: now.options[k] for k in ("modeling_options", "direct_drive")})  # without size effect
+        q = om.Problem()
+        q.model.add_subsystem("c", c, promotes=["*"])
+        q.setup()
+        for k in c.names:
+            q[k] = now._inputs[k]
+        q["tilt"] = 0.0
+        q.run_model()
+        lss = c.inner.model.lss
+        for k, M in ((4, 1e5), (5, 1e5), (2, 0.0)):  # moments about y and z, and the force along z, minus the stress by the weight
+            f = q["lss_load2stress"][..., k] * 1e5
+            size = np.hypot(f[:, 1], f[:, 2]).reshape(-1, 2).max(axis=1)
+            model, tube, _ = lss.model(lss._inputs, True)
+            e = model.static(k).end_forces - model.static(6).end_forces  # both ends
+            moment = np.maximum(np.hypot(e[:, 4], e[:, 5]), np.hypot(e[:, 10], e[:, 11]))
+            used = size > 0
+            self.assertGreater(used.sum(), 1)
+            np.testing.assert_allclose(size[used], (moment / tube.S)[used], rtol=1e-3)
+        self.assertTrue(np.all(np.abs(p["drivese.bedplate_load2stress"]).max(axis=0) >= np.abs(now._now["bedplate_load2stress"]).max(axis=0)))
+
+    def test_blade_and_drivetrain(self):
+        """Fatigue of blades, shaft and bedplate and the deflection of the tip, with derivatives for a spar cap and for the shaft."""
+        flag = {"flag": True}
+        constraints = {"blade": {"fatigue": flag, "dynamic_tip_deflection": {"flag": True, "margin": 1.3}}, "drivetrain": {"lss_fatigue": flag, "bedplate_fatigue": flag}}
+        variables = {"blade": {"structure": [{"layer_name": "Spar_Cap_SS", "n_opt": 4, "index_start": 1, "index_end": 3, "max_decrease": 0.5, "max_increase": 1.5}]},
+                     "drivetrain": {"lss_diameter": {"flag": True, "lower_bound": 0.5, "upper_bound": 6.0},
+                                    "bedplate_flange_thickness": {"flag": True, "lower_bound": 0.01, "upper_bound": 0.2}}}  # fmt: skip
+        analysis = {"design_variables": variables, "constraints": constraints, "merit_figure": "blade_mass", "driver": {"optimization": {"flag": True}}}
+        with tempfile.TemporaryDirectory() as folder:
+            p = turbine("IEA-3p4-130-RWT.yaml", "modeling_options_iea3p4.yaml", folder, analysis, wind_speeds=[10.0], blade_fatigue=True, drivetrain_fatigue=True,
+                        blade_shapes=2, multiples=2, blade_sections=[0.0, 0.2, 0.5])  # fmt: skip
+            loads = p.model.wt.rawt.loads
+            # the strains are those of RotorSE
+            x = loads._inputs
+            f = strain_factors(x["xu_spar"], x["yu_spar"], x["EA"], x["EI11"], x["EI22"], x["alpha"])
+            E = x["EA"][0] / p["rotorse.A"][0]
+            np.testing.assert_allclose(E * f[0], blade_factors(p["rotorse.rs.strains.axial_root_sparU_load2stress"]), rtol=1e-10)
+            # spar caps: pressure on the suction side, tension on the other one
+            self.assertTrue(np.all(p["rawt.loads.blade_mean"][0, 0, 1:] < 0) and np.all(p["rawt.loads.blade_mean"][0, 1, 1:] > 0))
+            self.assertTrue(0.2 < p["rawt.constr_blade_fatigue"][:, 1:].max() < 2.0)
+            # the clearance is that of the static check, with another margin
+            ratio = lambda a: p[a + "_ratio"][0] / p[{"rawt.tip_deflection": "rawt.tip_deflection", "tcons.tip_deflection": "rotorse.rs.tip_pos.tip_deflection"}[a]][0]
+            np.testing.assert_allclose(ratio("rawt.tip_deflection") / ratio("tcons.tip_deflection"), 1.3 / 1.4175, rtol=1e-6)
+            self.check_load_factors(p)
+            of = ["rawt.constr_blade_fatigue", "rawt.tip_deflection_ratio", "rawt.constr_shaft_fatigue", "rawt.constr_bedplate_fatigue"]
+            self.derivatives(p, ["blade.opt_var.layer_2_opt"], of[:2], 3e-3)
+            self.derivatives(p, ["drivetrain.lss_diameter"], of[2:3], 3e-3)
+            self.derivatives(p, ["drivetrain.bedplate_flange_thickness"], of[3:], 0.03)  # the change of the mass on the tower is left out
+
+    def test_missing_options(self):
+        """Constraints that need an option of the module, and an option that needs flexible blades."""
+        base = {"merit_figure": "blade_mass", "driver": {"optimization": {"flag": True}},
+                "design_variables": {"drivetrain": {"lss_diameter": {"flag": True, "lower_bound": 0.5, "upper_bound": 6.0}}}}  # fmt: skip
+        with tempfile.TemporaryDirectory() as folder:
+            run = lambda part, k, **o: turbine("IEA-3p4-130-RWT.yaml", "modeling_options_iea3p4.yaml", folder, {**base, "constraints": {part: {k: {"flag": True}}}}, **o)
+            with self.assertRaisesRegex(ValueError, "drivetrain_fatigue"):
+                run("drivetrain", "lss_fatigue")
+            with self.assertRaisesRegex(ValueError, "blade_shapes"):
+                run("blade", "fatigue", blade_fatigue=True)
 
     def test_wrong_use(self):
         """RAWT needs the forward mode, and modules for the rotor and nacelle."""
