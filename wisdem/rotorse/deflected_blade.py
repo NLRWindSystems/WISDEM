@@ -26,6 +26,11 @@ logger = logging.getLogger("wisdem/weis")
 DEG = np.pi / 180.0
 
 
+def blade_deflects(rotorse_options):
+    """Whether any analysis needs the stiffness matrices of the sections for the shape of the loaded blade"""
+    return any(rotorse_options.get("aeroelastic_" + k, False) for k in ("deflection", "performance"))
+
+
 def _matvec(A, x):
     return np.einsum("...ij,...j->...i", A, x)
 
@@ -89,8 +94,9 @@ class BladeShape:
     PARAMETERS = dict(r=1, precurve=1, presweep=1, theta=1, K=36, I=36, offset=1, chord=1, pitch_load=0, Omega_load=0,
                       azimuth_load=0, precone=0, tilt=0)  # fmt: skip
 
-    def __init__(self, n):
-        self.n = n
+    def __init__(self, n, revolution=False):
+        """n: stations.  revolution: with the mean weight over one revolution, in place of that at azimuth_load"""
+        self.n, self.revolution = n, revolution
 
     def start(self, v):
         """Shape without loads"""
@@ -109,32 +115,39 @@ class BladeShape:
 
     def step(self, x, loads, v):
         """New shape for the shape x, the loads Np, Tp and Mp of the air on it (blades, 3 n), and the parameters v"""
-        n, m = self.n, len(x)
-        p, added = self.unpack(x)
-        Np, Tp, Mp = loads[:, :n], loads[:, n : 2 * n], loads[:, 2 * n :]
-        p0 = self.reference(v)
-        twist = v["theta"] + v["pitch_load"]
-        # the undeformed segments and those of this shape
-        R0 = _frames(p0, _middle(twist))
-        R = _frames(p, _middle(twist + added))
-        d0, d = p0[:, 1:] - p0[:, :-1], p[:, 1:] - p[:, :-1]
-        h, ds = np.sqrt(np.sum(d0 * d0, axis=-1)), np.sqrt(np.sum(d * d, axis=-1))
-        at = _middle(p)
+        return self.bent(self.strains(x, self.segment_loads(x, loads, v), v), v)
 
-        # ---- loads on the segments: air
+    def segments(self, x, v):
+        """Vectors along the segments of a shape, their middle, and their axes"""
+        p, added = self.unpack(x)
+        return p[:, 1:] - p[:, :-1], _middle(p), _frames(p, _middle(v["theta"] + v["pitch_load"] + added))
+
+    def segment_loads(self, x, loads, v):
+        """Forces, and moments about the middle, on the segments (blades, segments, 6)"""
+        n, m = self.n, len(x)
+        p, _ = self.unpack(x)
+        Np, Tp, Mp = loads[:, :n], loads[:, n : 2 * n], loads[:, 2 * n :]
+        d, at, R = self.segments(x, v)
+        d0 = np.diff(self.reference(v), axis=1)
+        h, ds = np.sqrt(np.sum(d0 * d0, axis=-1)), np.sqrt(np.sum(d * d, axis=-1))
+
+        # air
         F = _middle(self.aerodynamic_forces(p, Np, Tp)) * ds[..., None]
         arm = _middle(0.25 * v["chord"] - v["offset"])  # from the axis to the aerodynamic center, toward the trailing edge
         M = _middle(Mp)[..., None] * d + _cross(arm[..., None] * R[..., :, 1], F)
 
         # weight, and centrifugal forces
-        inertia = _middle(v["I"].reshape(m, n, 6, 6))
+        inertia = _middle(v["I"].reshape(-1, n, 6, 6))
         mass = inertia[..., 0, 0]
         center = np.stack((-inertia[..., 2, 4], inertia[..., 2, 3], 0.0 * mass), axis=-1) / mass[..., None]
         center = _matvec(R, center)
-        cone, tilt, azimuth = (DEG * v[k] for k in ("precone", "tilt", "azimuth_load"))
+        cone, tilt = DEG * v["precone"], DEG * v["tilt"]
         shaft = np.concatenate((np.cos(cone), 0.0 * cone, -np.sin(cone)), axis=1)[:, None]
-        down = DirectionVector(0.0, 0.0, -gravity).yawToHub(tilt / DEG).hubToAzimuth(azimuth / DEG).azimuthToBlade(cone / DEG)
-        weight = np.concatenate([np.broadcast_to(c, (m, 1)) for c in (down.x, down.y, down.z)], axis=1)[:, None]
+        weight = 0.0
+        for azimuth in (0.0, np.pi) if self.revolution else (DEG * v["azimuth_load"],):
+            down = DirectionVector(0.0, 0.0, -gravity).yawToHub(tilt / DEG).hubToAzimuth(azimuth / DEG).azimuthToBlade(cone / DEG)
+            weight = weight + np.concatenate([np.broadcast_to(c, (m, 1)) for c in (down.x, down.y, down.z)], axis=1)[:, None]
+        weight = 0.5 * weight if self.revolution else weight
         speed = (RPM2RS * v["Omega_load"])[..., None] ** 2
         across = lambda u: u - np.sum(u * shaft, axis=-1)[..., None] * shaft
         outward = lambda u: speed * across(u)
@@ -147,21 +160,30 @@ class BladeShape:
         across_shaft = np.eye(3) - shaft[..., :, None] * shaft[..., None, :]
         J = (J @ across_shaft) * speed[..., None]
         M = M + np.stack((J[..., 1, 2] - J[..., 2, 1], J[..., 2, 0] - J[..., 0, 2], J[..., 0, 1] - J[..., 1, 0]), axis=-1)
+        return np.concatenate((F, M), axis=-1)
 
-        # ---- forces and moments in the middle of the segments, from the loads beyond
+    def strains(self, x, loads, v):
+        """Strains and curvatures of the segments (blades, segments, 6) from the loads on the segments beyond"""
+        _, at, R = self.segments(x, v)
+        F, M = loads[..., :3], loads[..., 3:]
         beyond = lambda u: np.cumsum(u[:, ::-1], axis=1)[:, ::-1] - 0.5 * u
         force = beyond(F)
         moment = beyond(_cross(at, F) + M) - _cross(at, force)
         inward = np.swapaxes(R, -1, -2)
         internal = np.concatenate((_matvec(inward, force), _matvec(inward, moment)), axis=-1)
-        strain = np.linalg.solve(_middle(v["K"].reshape(m, n, 6, 6)), internal[..., None])[..., 0]
+        return np.linalg.solve(_middle(v["K"].reshape(-1, self.n, 6, 6)), internal[..., None])[..., 0]
 
-        # ---- shape from the strains, from root to tip
+    def bent(self, strain, v):
+        """Shape from the strains, from root to tip"""
+        n, m = self.n, len(strain)
+        p0, twist = self.reference(v), v["theta"] + v["pitch_load"]
+        d0, R0 = np.diff(p0, axis=1), _frames(p0, _middle(twist))
+        h = np.sqrt(np.sum(d0 * d0, axis=-1))
         bend = _matvec(R0, strain[..., 3:]) * h[..., None]
         whole, half = _turns(bend), _turns(0.5 * bend)
         length = d0 * (1.0 + strain[..., 2:3])
         turn = np.broadcast_to(np.eye(3), (m, 3, 3))
-        points, axes = [p0[:, 0]], []
+        points, axes = [np.broadcast_to(p0[:, 0], (m, 3))], []
         for i in range(n - 1):
             now = turn @ half[:, i]
             points.append(points[-1] + _matvec(now, length[:, i]))
@@ -173,6 +195,43 @@ class BladeShape:
         # the root is clamped
         turned = np.concatenate((0.0 * turned[:, :1], _to_stations(turned)[:, 1:]), axis=1)
         return np.concatenate((points.reshape(m, -1), turned), axis=1)
+
+    def slopes(self, x, loads, v, function=None):
+        """Derivatives of the step for one blade, with respect to "shape", "loads" and the parameters, by name.
+
+        With another function of the shape, the loads and the parameters: its derivatives.  Complex steps for many blades at the
+        same time give them.  The matrices K and I have most of the parameters, but a segment only depends on its own ones.
+        """
+        n, columns = self.n, dict(shape=x, loads=loads, **v)
+        out = {}
+        for name, value in columns.items():
+            if name in ("K", "I") or (name == "azimuth_load" and self.revolution):
+                continue
+            size = value.shape[1]
+            blades = {k: np.broadcast_to(u, (size, u.shape[1])) for k, u in columns.items()}
+            blades[name] = blades[name] + 1j * STEP * np.eye(size)
+            out[name] = (function or self.step)(blades.pop("shape"), blades.pop("loads"), blades).imag.T / STEP
+        if function is not None:
+            return out
+        segments = self.segment_loads(x, loads, v)
+        strain = self.strains(x, segments, v)
+        steps = 1j * STEP * np.eye(6 * (n - 1)).reshape(-1, n - 1, 6)
+        by_strain = self.bent(strain + steps, v).imag.T.reshape(-1, n - 1, 6) / STEP
+        by_load = self.bent(self.strains(np.repeat(x, len(steps), axis=0), segments + steps, v), v).imag.T.reshape(-1, n - 1, 6) / STEP
+        # a change dK of the stiffness K changes the strain e by -K^-1 dK e
+        inverse = np.linalg.inv(_middle(v["K"].reshape(1, n, 6, 6))[0])
+        by_K = -np.einsum("osa,sab,sc->osbc", by_strain, inverse, strain[0])
+        moved = np.broadcast_to(v["I"], (36, 36 * n)) + 1j * STEP * np.tile(np.eye(36), n)
+        many = lambda u: np.broadcast_to(u, (36, u.shape[1]))
+        change = self.segment_loads(many(x), many(loads), {**{k: many(u) for k, u in v.items()}, "I": moved}).imag / STEP
+        by_I = np.einsum("osa,csa->osc", by_load, change)
+        for name, segment in (("K", by_K), ("I", by_I)):
+            segment = 0.5 * segment.reshape(4 * n, n - 1, 36)  # of the mean of both ends
+            total = np.zeros((4 * n, n, 36))
+            total[:, 1:] += segment
+            total[:, :-1] += segment
+            out[name] = total.reshape(4 * n, -1)
+        return out
 
     def results(self, x, loads, v):
         """Loads of the air per length of the blade without loads, normal and tangential to it and along it, at the stations,
@@ -203,7 +262,7 @@ class Acceleration:
     def __call__(self, x, change):
         kind = np.result_type(x, change)
         self.unit = self.unit or np.max(np.abs(np.imag(change)))
-        flat = lambda y: np.concatenate((np.real(y), np.imag(y) / self.unit)) if self.unit else np.real(y)
+        flat = lambda y: np.concatenate((np.real(y), np.imag(y) / self.unit)) if self.unit else np.array(np.real(y))
         x, change = flat(x), flat(change)
         self.points = self.points[-self.memory :] + [(x, change)]
         x = x + self.share * change
@@ -216,6 +275,83 @@ class Acceleration:
         x = np.real(x)
         n = len(x) // 2
         return (x[:n] + 1j * self.unit * x[n:]).astype(kind)
+
+
+MOVED = dict(precurve=0, presweep=1, r=2)  # inputs of CCBlade that the shape replaces, and their place in the positions
+TIPS = dict(precurve="precurveTip", presweep="presweepTip", r="Rtip")
+
+
+def bent_inputs(inputs, x):
+    """Inputs of CCBlade for a shape x"""
+    n = len(inputs["r"])
+    p, added = x[: 3 * n].reshape(n, 3), x[3 * n :]
+    bent = {k: inputs[k] for k in inputs}
+    for k, j in MOVED.items():
+        bent[k] = p[:, j]
+        # the rotor ends a little beyond the last station
+        bent[TIPS[k]] = inputs[TIPS[k]] + (p[-1, j] - inputs[k][-1])
+    bent["theta"] = inputs["theta"] + added
+    return bent
+
+
+def split_shape(y, out, n):
+    """Derivatives of a result `out` of CCBlade in the shape of the blade, and in the inputs with a constant shape.
+
+    y are the `Inputs` with the bent blade.  The positions of the stations come from the shape and not from the inputs.  The tip
+    moves with the last station, but not if that moves in the undeformed blade.
+    """
+    J = out.d.tolil()
+    by_shape = np.zeros((len(out), 4 * n))
+    for k, j in MOVED.items():
+        by_shape[:, j : 3 * n : 3] = y.block(out, k).toarray()
+        tip = y.block(out, TIPS[k]).toarray()[:, 0]
+        by_shape[:, 3 * n - 3 + j] += tip
+        J[:, y.columns[k]] = 0.0
+        J[:, y.columns[k].stop - 1] = -tip[:, None]
+    by_shape[:, 3 * n :] = y.block(out, "theta").toarray()
+    return by_shape, J.tocsr()
+
+
+def parameters(inputs, **more):
+    """Inputs of the beam model, as one blade.  more: values by the names of BladeShape.PARAMETERS"""
+    names = {k: "section_offset_y" if k == "offset" else k for k in BladeShape.PARAMETERS}
+    return {k: np.reshape(more[k] if k in more else inputs[name], (1, -1)) for k, name in names.items()}
+
+
+def balance(shape, x, air, v, size, max_iterations=100, tolerance=1e-10):
+    """Shapes of blades in balance with their loads, and the number of rounds.
+
+    Parameters
+    ----------
+    shape : BladeShape
+    x : array (blades, 4 n)
+        start
+    air : function
+        air(x, i) gives the loads (blades, 3 n) on the blades i with the shapes x
+    v : dict
+        parameters of the beam model, for all blades or for each
+    size : float
+        length of the blade, for the tolerance
+    """
+    kind = np.result_type(x, *v.values())
+    x, steps, active = np.array(x, dtype=kind), [Acceleration() for _ in x], np.arange(len(x))
+    for rounds in range(1, max_iterations + 1):
+        loads = air(x[active], active)
+        change = shape.step(x[active], loads, {k: u if len(u) == 1 else u[active] for k, u in v.items()}) - x[active]
+        if np.iscomplexobj(change) and not np.iscomplexobj(x):
+            x = x.astype(complex)
+        for j, i in enumerate(active):
+            x[i] = steps[i](x[i], change[j])
+        largest = np.max(np.abs(np.real(change)), axis=1)  # m and deg
+        done = largest < tolerance * size
+        done &= np.max(np.abs(np.imag(change)), axis=1) <= 1e-9 * np.max(np.abs(np.imag(x[active])), axis=1)
+        active, largest = active[~done], largest[~done]
+        if len(active) == 0:
+            break
+    else:
+        message = "The deflected shape of the blade does not converge: the last step still moves it by {:.2g} m or deg"
+        logger.warning(message.format(np.max(largest)))
+    return x, rounds
 
 
 RESULTS = ("loads_Px", "loads_Py", "loads_Pz", "dx", "dy", "dz", "twist_deflection")
@@ -253,9 +389,6 @@ class DeflectedBladeLoads(SparseJacobianComponent):
         Elastic twist, positive if the leading edge turns upwind, which decreases the angle of attack.
     """
 
-    max_iterations = 100
-    tolerance = 1e-10  # over the length of the blade
-
     def initialize(self):
         self.options.declare("modeling_options")
 
@@ -274,54 +407,23 @@ class DeflectedBladeLoads(SparseJacobianComponent):
         )
         self.shape = BladeShape(n)
 
-    # ---- the rotor with a bent blade
-    MOVED = dict(precurve=0, presweep=1, r=2)
-    TIPS = dict(precurve="precurveTip", presweep="presweepTip", r="Rtip")
-
-    def bent_inputs(self, inputs, x):
-        """Inputs of CCBlade for a shape x"""
-        p, added = self.shape.unpack(x[None, :])
-        bent = {k: inputs[k] for k in inputs}
-        for k, j in self.MOVED.items():
-            bent[k] = p[0, :, j]
-            # the rotor ends a little beyond the last station
-            bent[self.TIPS[k]] = inputs[self.TIPS[k]] + (p[0, -1, j] - inputs[k][-1])
-        bent["theta"] = inputs["theta"] + added[0]
-        return bent
-
     def operating_point(self, inputs):
         return [inputs[k + "_load"][0] for k in ("V", "Omega", "pitch", "azimuth")]
 
     def air(self, inputs, discrete_inputs, x, airfoils):
         """Np, Tp and Mp in one row, for a shape x"""
-        rotor = make_rotor(self.bent_inputs(inputs, x), discrete_inputs, airfoils=airfoils)
+        rotor = make_rotor(bent_inputs(inputs, x), discrete_inputs, airfoils=airfoils)
         res = rotor.rotor.loads(*self.operating_point(inputs))
         return np.concatenate([np.ravel(res[k]) for k in ("Np", "Tp", "Mp")])
 
-    @staticmethod
-    def parameters(inputs):
-        """Inputs of the beam model, as one blade"""
-        names = {k: "section_offset_y" if k == "offset" else k for k in BladeShape.PARAMETERS}
-        return {k: np.reshape(inputs[name], (1, -1)) for k, name in names.items()}
-
     def balance(self, inputs, discrete_inputs):
         """Shape of the blade in balance, and the loads"""
-        v = self.parameters(inputs)
-        x = self.shape.start(v)[0]
+        v = parameters(inputs)
         airfoils = make_rotor(inputs, discrete_inputs).af
         size = np.max(np.abs(np.real(inputs["r"])))
-        steps = Acceleration()
-        for i in range(self.max_iterations):
-            loads = self.air(inputs, discrete_inputs, x, airfoils)
-            change = self.shape.step(x[None, :], loads[None, :], v)[0] - x
-            x = steps(x, change)
-            largest = np.max(np.abs(np.real(change)))  # m and deg
-            if largest < self.tolerance * size and np.max(np.abs(np.imag(change))) <= 1e-9 * np.max(np.abs(np.imag(x))):
-                break
-        else:
-            message = "The deflected shape of the blade does not converge: the last step still moves it by {:.2g} m or deg"
-            logger.warning(message.format(largest))
-        self.iterations = i + 1
+        air = lambda x, i: np.stack([self.air(inputs, discrete_inputs, one, airfoils) for one in x])
+        x, self.iterations = balance(self.shape, self.shape.start(v), air, v, size)
+        x = x[0]
         return x, self.air(inputs, discrete_inputs, x, airfoils), v
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
@@ -342,44 +444,21 @@ class DeflectedBladeLoads(SparseJacobianComponent):
         x, _, v = self.balance(inputs, discrete_inputs)
 
         # loads of the air with respect to the inputs of CCBlade, for the bent blade
-        y = Inputs(self.bent_inputs(inputs, x))
+        y = Inputs(bent_inputs(inputs, x))
         res = RotorDerivatives(make_rotor(y.values, discrete_inputs), y).loads(
             *(y[k + "_load"] for k in ("V", "Omega", "pitch", "azimuth")), ["Np", "Tp", "Mp"]
         )
         air = concatenate([res[k] for k in ("Np", "Tp", "Mp")])
-        # The positions of the stations come from the shape and not from the inputs.  The tip moves with the last station,
-        # but not if that moves in the undeformed blade.
-        L, L_x = air.d.tolil(), np.zeros((3 * n, 4 * n))
-        for k, j in self.MOVED.items():
-            L_x[:, j : 3 * n : 3] = y.block(air, k).toarray()
-            tip = y.block(air, self.TIPS[k]).toarray()[:, 0]
-            L_x[:, 3 * n - 3 + j] += tip
-            L[:, y.columns[k]] = 0.0
-            L[:, y.columns[k].stop - 1] = -tip[:, None]
-        L_x[:, 3 * n :] = y.block(air, "theta").toarray()
-
-        # the step of the shape and the results, with complex steps for many blades at the same time
-        columns = dict(shape=x[None, :], loads=air.v[None, :], **v)
-        G, R = {}, {}
-        for name, value in columns.items():
-            size = value.shape[1]
-            G[name], R[name] = np.zeros((4 * n, size)), np.zeros((len(RESULTS) * n, size))
-            for first in range(0, size, 256):
-                part = np.arange(first, min(first + 256, size))
-                moved = np.repeat(value.astype(complex), len(part), axis=0)
-                moved[np.arange(len(part)), part] += 1j * STEP
-                blades = {k: np.broadcast_to(u, (len(part), u.shape[1])) for k, u in columns.items()}
-                blades[name] = moved
-                state = blades.pop("shape"), blades.pop("loads"), blades
-                G[name][:, part] = shape.step(*state).imag.T / STEP
-                R[name][:, part] = shape.results(*state).imag.T / STEP
+        L_x, L = split_shape(y, air, n)
+        G = shape.slopes(x[None, :], air.v[None, :], v)
+        R = shape.slopes(x[None, :], air.v[None, :], v, shape.results)
 
         # results with respect to loads and parameters, with the change of the shape: adjoint method
         change = np.eye(4 * n) - G["shape"] - G["loads"] @ L_x
         adjoint = np.linalg.solve(change.T, (R["shape"] + R["loads"] @ L_x).T).T
-        J = sparse.csr_matrix(R["loads"] + adjoint @ G["loads"]) @ L.tocsr()
+        J = sparse.csr_matrix(R["loads"] + adjoint @ G["loads"]) @ L
         for k in v:
-            J = J + y.matrix(R[k] + adjoint @ G[k], "section_offset_y" if k == "offset" else k)
+            J = J + y.matrix(R.get(k, 0.0) + adjoint @ G[k], "section_offset_y" if k == "offset" else k)
         J.sort_indices()
         value = shape.results(x[None, :], air.v[None, :], v)[0]
         out = {k: Dual(value[i * n : (i + 1) * n], J[i * n : (i + 1) * n]) for i, k in enumerate(RESULTS)}

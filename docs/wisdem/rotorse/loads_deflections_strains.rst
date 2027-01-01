@@ -57,8 +57,60 @@ A positive twist turns the leading edge upwind and lowers the angle of attack.
 The beam model (``wisdem/rotorse/deflected_blade.py``) is a cantilever with finite rotations and the full stiffness and inertia matrices of the sections, with the weight, the centrifugal forces, and the pitching moment of the air at the aerodynamic center. All derivatives are analytic. They include the change of the shape by the implicit function theorem.
 
 - The twist depends on the distance between the aerodynamic center and the shear center, which is a few percent of the chord, and on the torsional stiffness. With this option both come from the shear flow in the skins and webs, see :ref:`precomp`. The twist remains the least certain result. For the IEA 15 MW blade at 10 m/s, the section properties of WISDEM give a twist of 5.5 deg and a tip deflection of 11.4 m, and the published ones 3.5 deg and 13.1 m. For the IEA 3.4 MW blade both agree within 0.4 deg and 0.4 m.
-- The loads of the hub and the power curve are still those of the blade without deflections.
+- The loads of the hub and the power curve are still those of the blade without deflections, unless the next option is used too.
 - The shape is that for a steady wind. A short gust may pass before the blade reaches it.
+
+
+Power curve and hub loads of the deflected blade
+------------------------------------------------
+A second option uses the deflected blade for every wind speed of the power curve, and for the loads of the hub in the design gust:
+
+.. code-block:: yaml
+
+    WISDEM:
+        RotorSE:
+            aeroelastic_performance: True
+
+The rotor speed, the pitch angle, the rated point, the energy yield, and the thrust then belong to the blade in the shape that it takes at that operating point. This shape balances the loads averaged over one revolution. Both options are independent of each other and off by default. They change the reference turbines as follows, with both on for the last column:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Turbine
+     - Annual energy
+     - Rated wind speed
+     - Rated thrust
+     - Thrust of the hub in the gust
+     - Flapwise moment at the root in the gust
+   * - IEA 3.4 MW
+     - +0.6%
+     - 10.2 to 10.2 m/s
+     - 0.51 to 0.51 MN
+     - 0.77 to 0.78 MN
+     - 11.2 to 11.2 MNm
+   * - NREL 5 MW
+     - -0.1%
+     - 12.0 to 12.0 m/s
+     - 0.59 to 0.59 MN
+     - 1.12 to 1.12 MN
+     - 15.9 to 15.8 MNm
+   * - IEA 15 MW
+     - -1.0%
+     - 10.7 to 11.0 m/s
+     - 2.46 to 2.12 MN
+     - 3.85 to 3.39 MN
+     - 102 to 86 MNm
+   * - IEA 22 MW
+     - -0.7%
+     - 11.4 to 12.2 m/s
+     - 3.12 to 2.64 MN
+     - 5.64 to 4.82 MN
+     - 175 to 140 MNm
+
+- Blades that twist toward a lower angle of attack need less pitch above rated wind speed, about 2 to 3 deg less for the IEA 15 MW turbine.
+- Peak thrust shaving is a fraction of the largest thrust without shaving. This thrust is that of the deflected blade too, so that the limit is lower, which adds to the higher rated wind speed of the IEA 22 MW turbine.
+- The power curve takes 2 to 4 s longer, and its derivatives about 2 s. ``wisdem/rotorse/deflected_rotor.py`` contains the calculation, with analytic derivatives.
+- The design of the twist from the angle of attack and the surfaces of the power coefficient for the controller still use the blade without deflections.
 
 
 Strains

@@ -12,6 +12,7 @@ from wisdem.ccblade.ccblade_component import CCBladeLoads, CCBladeEvaluate
 from wisdem.rotorse.geometry_tools.geometry import remap2grid
 from wisdem.commonse.component import ExplicitComponent
 from wisdem.rotorse.deflected_blade import DeflectedBladeLoads
+from wisdem.rotorse.deflected_rotor import BEAM_INPUTS, DeflectedHubLoads
 from wisdem.commonse.frame import SECTION, Links, ModeShapes, frame_model, linear_loads
 
 logger = logging.getLogger("wisdem/weis")
@@ -1384,10 +1385,11 @@ class RotorStructure(Group):
 
         self.add_subsystem("strains", ComputeStrains(modeling_options=modeling_options), promotes=promoteListStrains)
         self.add_subsystem("tip_pos", TipDeflection(), promotes=["tilt"] if aeroelastic else ["tilt", "pitch_load"])
+        performance = modeling_options["WISDEM"]["RotorSE"].get("aeroelastic_performance", False)
         self.add_subsystem(
             "aero_hub_loads",
-            CCBladeEvaluate(modeling_options=modeling_options),
-            promotes=promoteListAeroLoads + ["presweep", "presweepTip"],
+            (DeflectedHubLoads if performance else CCBladeEvaluate)(modeling_options=modeling_options),
+            promotes=promoteListAeroLoads + ["presweep", "presweepTip"] + (BEAM_INPUTS if performance else []),
         )
         if not modeling_options["user_elastic"]["blade"]:
 

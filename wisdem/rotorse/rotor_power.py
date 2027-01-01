@@ -30,6 +30,7 @@ from wisdem.commonse.utilities import smooth_abs, smooth_min
 from wisdem.commonse.distribution import WeibullWithMeanCDF
 from wisdem.commonse.component import ExplicitComponent
 from wisdem.commonse.solvers import bracketed_newton
+from wisdem.rotorse.deflected_rotor import BEAM_INPUTS, DeflectedRotor, DeflectedRotorDerivatives, add_beam_inputs, deflected_rotor
 from wisdem.drivetrainse.generator import N_LOAD
 
 logger = logging.getLogger("wisdem/weis")
@@ -84,7 +85,8 @@ class RotorPower(Group):
                 "wakerotation",
                 "usecd",
                 "nSector",
-            ],
+            ]
+            + (BEAM_INPUTS if modeling_options["WISDEM"]["RotorSE"].get("aeroelastic_performance", False) else []),
         )
         self.add_subsystem("gust", GustETM(std=modeling_options["WISDEM"]["RotorSE"]["gust_std"]))
         self.add_subsystem("cdf", WeibullWithMeanCDF(nspline=modeling_options["WISDEM"]["RotorSE"]["n_pc_spline"]))
@@ -167,11 +169,16 @@ class ComputePowerCurve(SparseJacobianComponent):
     The derivatives are analytic.  Those of the pitch angles and of the rated wind speed follow from the equations that
     define them.  With the airfoil tables the Jacobian has about 470 x 84000 entries, too many for a dense matrix, but few
     of them are not zero.
+
+    With the option aeroelastic_performance, the blades are bent and twisted by their loads at every operating point.
     """
 
     def initialize(self):
         self.options.declare("modeling_options")
         self.options.declare("debug", default=False)
+
+    def _rotor(self, inputs, discrete_inputs):
+        return (deflected_rotor if self.deflected else make_rotor)(inputs, discrete_inputs)
 
     def setup(self):
         modeling_options = self.options["modeling_options"]
@@ -182,6 +189,7 @@ class ComputePowerCurve(SparseJacobianComponent):
         self.fix_pitch_regI12 = modeling_options["WISDEM"]["RotorSE"]["fix_pitch_regI12"]
         self.n_pc = modeling_options["WISDEM"]["RotorSE"]["n_pc"]
         self.n_pc_spline = modeling_options["WISDEM"]["RotorSE"]["n_pc_spline"]
+        self.deflected = modeling_options["WISDEM"]["RotorSE"].get("aeroelastic_performance", False)
         self._solution = None  # the last operating points
 
         # parameters
@@ -256,6 +264,9 @@ class ComputePowerCurve(SparseJacobianComponent):
         self.add_input("precurveTip", val=0.0, units="m", desc="precurve at tip")
         self.add_input("presweep", val=np.zeros(n_span), units="m", desc="presweep at each section")
         self.add_input("presweepTip", val=0.0, units="m", desc="presweep at tip")
+
+        if self.deflected:
+            add_beam_inputs(self, n_span)
 
         # self.add_discrete_input('airfoils',  val=[0]*n_span,                      desc='CCAirfoil instances')
         self.add_input("airfoils_cl", val=np.zeros((n_span, n_aoa, n_Re)), desc="lift coefficients, spanwise")
@@ -392,7 +403,7 @@ class ComputePowerCurve(SparseJacobianComponent):
         key = np.concatenate(key)
         if self._solution is None or not np.array_equal(key, self._solution[0]):
             real = {k: np.real(inputs[k]) for k in inputs}
-            ccblade = make_rotor(real, discrete_inputs) if np.iscomplexobj(U) else ccblade
+            ccblade = self._rotor(real, discrete_inputs) if np.iscomplexobj(U) else ccblade
             search = _PowerCurve(ccblade.rotor, driveEta.real, real)
             search.speed = lambda U: np.real(speed(U))
             search.U_limit = np.real(U_limit)
@@ -440,7 +451,7 @@ class ComputePowerCurve(SparseJacobianComponent):
                 shearExp=inputs["shearExp"],
                 nBlades=discrete_inputs["nBlades"],
             )
-        self.ccblade = make_rotor(inputs, discrete_inputs)
+        self.ccblade = self._rotor(inputs, discrete_inputs)
         one = lambda name: inputs[name][0]
         U, U_limit, speed, driveEta, Rtip_cone = self._regulation(inputs, discrete_inputs)
         tsr = one("tsr_operational")
@@ -547,13 +558,15 @@ class ComputePowerCurve(SparseJacobianComponent):
         if self.n_load > 0:
             drivetrain += ["map_load", "generator_efficiency_map"]
         blade = ["r", "chord", "theta", "precurve", "presweep", "presweepTip"] + ROTOR_SCALARS + ROTOR_TABLES
+        if self.deflected:
+            blade += ["airfoils_cm"] + BEAM_INPUTS
         everything = list(dict.fromkeys(limits + control + drivetrain + blade))
         outputs = [k for k in self._var_rel_names["output"] if k != "V_R25"]
         self.declare_partials("V_R25", limits)
         self.declare_partials(outputs, everything)
 
     def derivatives(self, inputs, discrete_inputs):
-        ccblade = make_rotor(inputs, discrete_inputs)
+        ccblade = self._rotor(inputs, discrete_inputs)
         regulation = self._regulation(inputs, discrete_inputs)
         points, search = self._operating_points(inputs, discrete_inputs, ccblade, *regulation[:4])
         if "slope" not in points:
@@ -600,7 +613,8 @@ class ComputePowerCurve(SparseJacobianComponent):
         driveEta = Dual(values.efficiency, (x["gearbox_efficiency"] * gen_eff).d)
         driveEta = DrivetrainEfficiency(Dual(values.rpm, lss_rpm.d), driveEta, load, P_rated)
 
-        curve = _PowerCurveDerivatives(RotorDerivatives(ccblade, x), driveEta, P_rated, x["control_pitch"], x["min_pitch_limit"], speed, U_limit)
+        rotor = DeflectedRotorDerivatives(ccblade, x, discrete_inputs) if self.deflected else RotorDerivatives(ccblade, x)
+        curve = _PowerCurveDerivatives(rotor, driveEta, P_rated, x["control_pitch"], x["min_pitch_limit"], speed, U_limit)
         max_T = None
         if points["unshaved"] is not None:
             U_rated, pitch_rated = curve.rated(points["unshaved"], None)
@@ -725,6 +739,7 @@ class _PowerCurve:
 
     def __init__(self, rotor, efficiency, inputs):
         self.rotor, self.efficiency = rotor, efficiency
+        self.deflects = isinstance(rotor, DeflectedRotor)
         self.P_rated, self.fine_pitch = inputs["rated_power"][0], inputs["control_pitch"][0]
         limit = inputs["min_pitch_limit"][0]
         self.lowest = limit if np.real(limit) < np.real(self.fine_pitch) else self.fine_pitch
@@ -882,8 +897,14 @@ class _PowerCurve:
     def _regions_1_and_2(self, U, max_T, fix):
         """Points below rated power, and rated conditions or None."""
         # Power at the pitch angle of region 2 shows how many points are needed
-        above = np.flatnonzero(self.run(U, self.speed(U), np.full(len(U), float(self.fine_pitch))).P >= 1.0)
-        n = above[0] + 1 if len(above) else len(U)
+        n = 0
+        while n < len(U):
+            # Blades that bend may break down at wind speeds far beyond, so that these are left out
+            part = U[n : n + 1] if self.deflects else U
+            above = np.flatnonzero(self.run(part, self.speed(part), np.full(len(part), float(self.fine_pitch))).P >= 1.0)
+            n += above[0] + 1 if len(above) else len(part)
+            if len(above) > 0:
+                break
         x, kind = self._below_rated(U[:n], max_T, fix)
         while True:
             P = self.run(U[:n], self.speed(U[:n]), x).P

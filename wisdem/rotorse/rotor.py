@@ -1,5 +1,6 @@
 import openmdao.api as om
 
+from wisdem.rotorse.deflected_blade import blade_deflects
 from wisdem.rotorse.blade_cost import BladeCost, BladeSplit, TotalBladeCosts
 from wisdem.rotorse.rotor_power import RotorPower, NoStallConstraint
 from wisdem.commonse.component import ExplicitComponent
@@ -300,9 +301,11 @@ class RotorSE(om.Group):
         self.add_subsystem("perf", RotorSEPerf(modeling_options=modeling_options), promotes=["*"])
 
         # Stiffness and inertia of the sections for the deflected shape
-        if modeling_options["WISDEM"]["RotorSE"].get("aeroelastic_deflection", False):
-            self.connect("re.K", "rs.K")
-            self.connect("re.I", "rs.I")
+        for k in ("K", "I"):
+            if blade_deflects(modeling_options["WISDEM"]["RotorSE"]):
+                self.connect("re." + k, "rs." + k)
+            if modeling_options["WISDEM"]["RotorSE"].get("aeroelastic_performance", False):
+                self.connect("re." + k, "rp." + k)
 
         # Connections to RotorPower
         self.connect("wt_class.V_mean", "rp.cdf.xbar")

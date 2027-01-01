@@ -8,6 +8,7 @@ from wisdem.commonse.cnumpy import PchipInterpolator
 from wisdem.precomp import PreComp, Profile, CompositeSection, Orthotropic2DMaterial
 from wisdem.precomp.section_derivatives import OUTPUTS, arc_jacobian, profile_jacobian, section_jacobian, section_shear
 from wisdem.precomp.shear_flow import SHEAR_OUTPUTS
+from wisdem.rotorse.deflected_blade import blade_deflects
 from wisdem.rotorse.parametrize_rotor import pchip_jacobian
 from wisdem.commonse.utilities import arc_length, trapz_deriv
 from wisdem.precomp.precomp_to_beamdyn import pc2bd_K, pc2bd_I, TransformCrossSectionMatrix
@@ -40,7 +41,7 @@ class RunPreComp(ExplicitComponent):
         self.spar_cap_ps_var = rotorse_options["spar_cap_ps"]
 
         # The loads on the bent blade need the shear center and torsional stiffness from the shear flow in the walls
-        self.twists = rotorse_options.get("aeroelastic_deflection", False)
+        self.twists = blade_deflects(rotorse_options)
         self.shear_outputs = list(SHEAR_OUTPUTS) if self.twists else []
 
         # Outer geometry
@@ -913,7 +914,7 @@ class generate_KI(ExplicitComponent):
         rotorse_options  = modopt['WISDEM']['RotorSE']
         self.n_span = n_span = rotorse_options['n_span']
 
-        self.shear_inputs = list(SHEAR_OUTPUTS) if rotorse_options.get("aeroelastic_deflection", False) else []
+        self.shear_inputs = list(SHEAR_OUTPUTS) if blade_deflects(rotorse_options) else []
         for name, units, desc in zip(self.shear_inputs, ("N*m**2", "m", "m"), (
             "Torsional stiffness about the shear center from the shear flow in all cells of the section",
             "Distance of the shear center from the reference axis toward the suction side",
@@ -1552,7 +1553,7 @@ class RotorElasticity(Group):
             "flap_iner",
         ]
 
-        if modeling_options["WISDEM"]["RotorSE"].get("aeroelastic_deflection", False):
+        if blade_deflects(modeling_options["WISDEM"]["RotorSE"]):
             promote_list += SHEAR_OUTPUTS
 
         if modeling_options["user_elastic"]["blade"]:

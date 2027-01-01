@@ -155,6 +155,10 @@ properties:
                         type: boolean
                         default: False
                         description: If True, the loads at the gust for the blade structure are those on the bent and twisted blade, which CCBlade and a beam model find in turns until loads and shape are in balance. The tip deflection is that of this shape. The beam model has the 6x6 stiffness matrices of the sections, with the shear center and torsional stiffness from the shear flow in the walls. If False, the loads are those on the undeformed blade.
+                    aeroelastic_performance:
+                        type: boolean
+                        default: False
+                        description: If True, the power curve with its pitch angles and rated conditions, and the loads of the hub, are those of a rotor whose blades are bent and twisted by their mean loads over one revolution at every wind speed. The design gust then starts from these pitch angles. This takes a few seconds for each evaluation of the rotor. If False, the blades keep their undeformed shape. Independent of aeroelastic_deflection, which is about the loads along the blade at the gust.
                     n_sector:
                         type: integer
                         default: 4

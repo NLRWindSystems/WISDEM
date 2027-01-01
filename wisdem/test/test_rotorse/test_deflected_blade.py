@@ -40,7 +40,7 @@ def inertia(mass, center, edge, flap):
     return I + np.triu(I, 1).swapaxes(1, 2)
 
 
-def problem(cls=DeflectedBladeLoads, **values):
+def problem(cls=DeflectedBladeLoads, options=None, **values):
     """A flexible blade of 70 m in a sheared and inclined wind"""
     data = np.load(os.path.join(HERE, "..", "test_ccblade", "smaller_dataset.npz"), allow_pickle=True)
     cl, cd, cm = (np.moveaxis(data[k][:, :, :, np.newaxis], 0, 1)[:, :, :, 0] for k in ("cl", "cd", "cm"))
@@ -49,7 +49,7 @@ def problem(cls=DeflectedBladeLoads, **values):
     more = lambda y: np.apply_along_axis(lambda v: np.interp(fine, (data["r"] - data["r"][0]) / np.ptp(data["r"]), v), 0, y)
     cl, cd, cm, r, chord, theta = (more(y) for y in (cl, cd, cm, data["r"], data["chord"], data["theta"]))
     n_aoa, n_Re = cl.shape[1:]
-    options = {"WISDEM": {"RotorSE": {"n_span": n, "n_aoa": n_aoa, "n_Re": n_Re}}}
+    options = {"WISDEM": {"RotorSE": {"n_span": n, "n_aoa": n_aoa, "n_Re": n_Re, **(options or {})}}}
     prob = om.Problem(reports=False)
     prob.model.add_subsystem("comp", cls(modeling_options=options), promotes=["*"])
     prob.setup(force_alloc_complex=True)

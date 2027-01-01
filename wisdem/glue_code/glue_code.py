@@ -1,6 +1,7 @@
 import wisdem.commonse.cnumpy as np
 import openmdao.api as om
 
+from wisdem.rotorse.deflected_blade import blade_deflects
 from wisdem.rotorse.rotor import RotorAngles, RotorSE, RotorSEPerf, RotorSEProp
 from wisdem.towerse.tower import TowerHeel, TowerSE, TowerSEPerf, TowerSEProp
 from wisdem.orbit.orbit_api import Orbit
@@ -197,10 +198,13 @@ class WT_RNTA(om.Group):
             if not modeling_options["user_elastic"]["blade"]:
                 self.connect("blade.interp_airfoils.coord_xy_interp", "rotorse.re.coord_xy_interp")
 
-            if modeling_options["WISDEM"]["RotorSE"]["aeroelastic_deflection"]:
-                self.connect("rotorse.re.K", "rotorse.rs.K")
-                self.connect("rotorse.re.I", "rotorse.rs.I")
-                self.connect("blade.pa.section_offset_y_param", "rotorse.rs.section_offset_y")
+            rotor_parts = ["rs"] if blade_deflects(modeling_options["WISDEM"]["RotorSE"]) else []
+            if modeling_options["WISDEM"]["RotorSE"]["aeroelastic_performance"]:
+                rotor_parts.append("rp")
+            for part in rotor_parts:
+                self.connect("rotorse.re.K", f"rotorse.{part}.K")
+                self.connect("rotorse.re.I", f"rotorse.{part}.I")
+                self.connect("blade.pa.section_offset_y_param", f"rotorse.{part}.section_offset_y")
 
             # Connections to rotor elastic and frequency analysis
             if not modeling_options["user_elastic"]["blade"]:

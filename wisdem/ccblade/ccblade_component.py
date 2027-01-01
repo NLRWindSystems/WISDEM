@@ -542,6 +542,12 @@ class CCBladeEvaluate(ExplicitComponent):
 
     """
 
+    def make_rotor(self, inputs, discrete_inputs):
+        return make_rotor(inputs, discrete_inputs)
+
+    def make_derivatives(self, x, inputs, discrete_inputs):
+        return RotorDerivatives(self.make_rotor(inputs, discrete_inputs), x)
+
     def initialize(self):
         self.options.declare("modeling_options")
 
@@ -598,8 +604,8 @@ class CCBladeEvaluate(ExplicitComponent):
         self.add_output("CMhub", val=np.zeros(3), desc="Aerodynamic moment coefficients at hub center in the hub c.s.")
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
-        ccblade = make_rotor(inputs, discrete_inputs)
-        loads, _ = ccblade.evaluate(inputs["V_load"], inputs["Omega_load"], inputs["pitch_load"], coefficients=True)
+        rotor = self.make_rotor(inputs, discrete_inputs).rotor
+        loads = rotor.evaluate(inputs["V_load"], inputs["Omega_load"], inputs["pitch_load"], coefficients="turbine")
         for k in ("P", "Mb", "CP", "CMb"):
             outputs[k] = loads[k]
         outputs["Fhub"] = np.array([loads[k] for k in ("T", "Y", "Z")])
@@ -613,7 +619,7 @@ class CCBladeEvaluate(ExplicitComponent):
 
     def compute_partials(self, inputs, partials, discrete_inputs):
         x = Inputs(inputs)
-        rotor = RotorDerivatives(make_rotor(inputs, discrete_inputs), x)
+        rotor = self.make_derivatives(x, inputs, discrete_inputs)
         force, moment = ["T", "Y", "Z"], ["Q", "My", "Mz"]
         names = dict(P=["P"], Mb=["Mb"], Fhub=force, Mhub=moment, CP=["CP"], CMb=["CMb"])
         names.update(CFhub=["C" + k for k in force], CMhub=["C" + k for k in moment])

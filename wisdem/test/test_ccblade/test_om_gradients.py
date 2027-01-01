@@ -10,10 +10,11 @@ from wisdem.ccblade.ccblade_component import CCBladeLoads, CCBladeTwist, CCBlade
 np.random.seed(314)
 
 
-def assert_partials(comp, directions=None, tol=1e-6):
+def assert_partials(comp, directions=None, tol=1e-6, floor=1e-6):
     """Compare the partial derivatives of a component with complex steps of compute, and its reverse with its forward mode.
 
     directions : dictionaries of input changes; by default a random change of every input, one at a time
+    floor : the changes of outputs are compared relative to the largest one, or to this part of the output if that is larger
     """
     rng = np.random.default_rng(0)
     x = {k: comp._inputs[k].copy() for k in comp._inputs}
@@ -34,7 +35,7 @@ def assert_partials(comp, directions=None, tol=1e-6):
         expected = comp.directional_derivative(x, direction)
         forward = product(comp._dinputs, direction, "fwd")
         for k, y in expected.items():
-            scale = max(np.max(np.abs(y)), 1e-6 * np.max(np.abs(comp._outputs[k])), 1e-14)
+            scale = max(np.max(np.abs(y)), floor * np.max(np.abs(comp._outputs[k])), 1e-14)
             np.testing.assert_allclose(forward[k] / scale, y / scale, atol=tol, err_msg="{} wrt {}".format(k, list(direction)))
         weights = {k: rng.uniform(-1, 1, v.shape) / max(np.max(np.abs(v)), 1e-14) for k, v in forward.items()}
         reverse = product(comp._dresiduals, weights, "rev")
