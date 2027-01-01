@@ -53,6 +53,10 @@ class RunPreComp(ExplicitComponent):
         self.te_ps_var = rotorse_options["te_ps"]
         self.spar_cap_ss_var = rotorse_options["spar_cap_ss"]
         self.spar_cap_ps_var = rotorse_options["spar_cap_ps"]
+        layers = [name.lower() for name in rotorse_options.get("layer_name", [])]
+        for k in ("spar_cap_ss", "spar_cap_ps", "te_ss", "te_ps"):
+            if layers and rotorse_options[k].lower() not in layers + ["none"]:
+                logger.warning(f"RotorSE: the blade has no layer {rotorse_options[k]} ({k}), so that its strains are those at the nose")
 
         # Without the corrections, the loads on the bent blade still need the shear center and torsional stiffness from the shear flow
         self.corrected = corrects_precomp(rotorse_options)
@@ -490,7 +494,7 @@ class RunPreComp(ExplicitComponent):
         layer_name = self.options["modeling_options"]["WISDEM"]["RotorSE"]["layer_name"]
 
         def middle(name, plies):
-            regions = [j for j, v in enumerate(plies) for k in v if layer_name[k] == name]
+            regions = [j for j, v in enumerate(plies) for k in v if layer_name[k].lower() == name.lower()]
             return regions[len(regions) // 2] if regions else None
 
         sec.spar_ss, sec.te_ss = middle(self.spar_cap_ss_var, upper[2]), middle(self.te_ss_var, upper[2])

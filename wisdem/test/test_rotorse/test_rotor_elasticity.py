@@ -441,6 +441,28 @@ class TestRE(unittest.TestCase):
         discrete = dict(build_layer=np.array([0, 1, 1, 1, 1, 1, 1, -1, -2]), mat_name=["triax", "uni", "foam", "biax"])
         return rel.RunPreComp(modeling_options=options, opt_options={}), inputs, discrete
 
+    def test_layer_names_for_strains(self):
+        """Upper and lower case do not matter for the layers with the strains, and a missing layer gives a warning"""
+        places = []
+        for change in (str, str.upper, lambda name: "missing"):
+            comp, inputs, discrete = self.precomp(0.0)
+            rotorse = comp.options["modeling_options"]["WISDEM"]["RotorSE"]
+            rotorse.update({k: change(rotorse[k]) for k in ("spar_cap_ss", "spar_cap_ps", "te_ss", "te_ps")})
+            prob = om.Problem(reports=False)
+            prob.model.add_subsystem("c", comp)
+            if change("a") == "missing":
+                with self.assertLogs("wisdem/weis", "WARNING") as log:
+                    prob.setup()
+                self.assertEqual(len(log.output), 4)
+            else:
+                prob.setup()
+            for k, v in {**inputs, **discrete}.items():
+                prob["c." + k] = v
+            prob.run_model()
+            places.append(np.array([prob["c." + k] for k in ("xu_spar", "yu_spar", "xl_spar", "yl_spar", "xu_te", "yl_te")]))
+        npt.assert_array_equal(places[0], places[1])
+        self.assertGreater(np.abs(places[0] - places[2]).max(), 0.1)
+
     def test_partials_precomp(self):
         for te_gap in (0.0, 0.01):  # sharp trailing edge, and flatback with a web there
             with self.subTest(te_gap=te_gap):
