@@ -242,8 +242,8 @@ class TestRS(unittest.TestCase):
         ]
 
         freqs = [
-            8.35357361e-01, 1.21998187e+00, 2.95769722e+00, 4.05835475e+00, 6.83596269e+00,
-            9.41306080e+00, 1.22688842e+01, 1.26397493e+01, 1.65112142e+01, 1.90692823e+01,
+            8.35911726e-01, 1.21882866e+00, 2.95745762e+00, 4.05358756e+00, 6.84096926e+00,
+            9.40411433e+00, 1.23059152e+01, 1.26463223e+01, 1.64867868e+01, 1.91801296e+01,
         ]
 
         npt.assert_almost_equal(outputs["dx"], dx, decimal=2)
@@ -509,6 +509,46 @@ class TestRS(unittest.TestCase):
 
         inputs = dict(rho=1.2, mu=1.8e-5, chord=some(1, 5), r_blade=r, maxOmega=1.2, V_out=25.0)
         assert_partials(pr.ComputeReynolds(n_span=n), inputs)
+
+    def test_strains_where_principal_axes_turn(self):
+        """Where the flapwise and the edgewise stiffness cross, the principal axes turn by 90 degrees.  The strains have to follow
+        the exact solution of a cantilever with loads in two directions, also for few elements."""
+        n = 11
+        r = np.linspace(2.0, 62.0, n)
+        x = (r - 2.0) / 60.0
+        theta = np.deg2rad(20.0 * (1.0 - x) ** 2)
+        c, s = np.cos(theta), np.sin(theta)
+        flap, edge, both = 1e10 * (1.6 - 1.3 * x) * np.exp(-x), 1e10 * (1.1 - 0.4 * x) * np.exp(-x), 3e8 * np.exp(-x)
+        self.assertTrue(flap[0] > edge[0] and flap[-1] < edge[-1])
+        loads = 100.0 * (1.0 + x), 60.0 * (2.0 - x)  # in the blade c.s., too small to matter for the stiffness
+        every = lambda v: np.full(n, v)
+
+        options = {"WISDEM": {"RotorSE": {"n_span": n, "n_freq": 10}}}
+        frame = rs.RunFrame3DD(modeling_options=options)
+        frame.n_span, frame.n_freq = n, 10
+        inputs = dict(r=r, x_az=0 * r, y_az=0 * r, z_az=r, theta=np.rad2deg(theta), A=every(0.5), EA=every(1e10), GJ=every(1e9))
+        inputs.update(EIxx=edge, EIyy=flap, EIxy=both, rhoA=every(500.0), rhoJ=every(500.0))
+        inputs.update(Px_af=loads[0] * c - loads[1] * s, Py_af=loads[1] * c + loads[0] * s, Pz_af=every(0.0))
+        outputs = {}
+        frame.compute(inputs, outputs)
+
+        # Moments of the loads, which are linear along the blade, about all stations
+        fine = np.linspace(r[0], r[-1], 6001)
+        moment = [[np.trapezoid(np.interp(fine, r, p) * np.maximum(fine - z, 0.0), fine) for z in r] for p in loads]
+        Mx, My = moment[0] * c - moment[1] * s, moment[1] * c + moment[0] * s
+        det = flap * edge - both**2
+        kx, ky = (edge * Mx - both * My) / det, (flap * My - both * Mx) / det
+
+        strains = rs.ComputeStrains(modeling_options=options)
+        for x_spar, y_spar in ((1.0, 0.0), (0.0, 1.0), (0.6, -0.4)):
+            inputs = {k: outputs[k] for k in ("EI11", "EI22", "alpha", "M1", "M2")}
+            inputs.update(chord=every(3.0), EA=every(1e10), A=every(0.5), F3=every(0.0))
+            for k in ("u_spar", "l_spar", "u_te", "l_te"):
+                inputs["x" + k], inputs["y" + k] = every(x_spar), every(y_spar)
+            result = {}
+            strains.compute(inputs, result)
+            expected = -kx * x_spar - ky * y_spar
+            npt.assert_allclose(result["strainU_spar"], expected, atol=2e-4 * np.abs(expected).max())
 
     def test_partials_frame(self):
         nrel5mw = np.load(ARCHIVE1)

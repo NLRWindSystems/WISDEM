@@ -27,7 +27,7 @@ class TestRegression(unittest.TestCase):
         self.assertAlmostEqual(wt_opt["rotorse.blade_mass"][0], 66921.570069244, -1)  # new value: corrections of PreComp
         self.assertAlmostEqual(wt_opt["rotorse.rp.AEP"][0] * 1.0e-6, 77.359351, 1)
         self.assertAlmostEqual(wt_opt["financese.lcoe"][0] * 1.0e3, 76.745060, 0)
-        self.assertAlmostEqual(wt_opt["rotorse.rs.tip_pos.tip_deflection"][0], 23.239619, 1)
+        self.assertAlmostEqual(wt_opt["rotorse.rs.tip_pos.tip_deflection"][0], 23.326948, 1)
         self.assertAlmostEqual(wt_opt["towerse.z_param"][-1], 144.386, 3)
 
 

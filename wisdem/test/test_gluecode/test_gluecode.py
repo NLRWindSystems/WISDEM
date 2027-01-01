@@ -28,7 +28,7 @@ def no_wombat_model_file(tmp_path_factory, model_file):
 
 @pytest.mark.parametrize(
     "corrections, blade_mass, lcoe, tip_deflection",
-    [(True, 16240.484862987, 53.670110, 4.471668), (False, 16485.735184961, 53.678067, 4.437464)],
+    [(True, 16240.484862987, 53.670110, 4.484776), (False, 16485.735184961, 53.678067, 4.450547)],
     ids=["corrected", "original PreComp"],
 )
 def test_5MW(corrections, blade_mass, lcoe, tip_deflection, tmp_path):
@@ -60,7 +60,7 @@ def test_15MW(no_wombat_model_file, subtests):
             66921.570069244, abs=1
         )  # new value: corrections of PreComp
         assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(72.346816, abs=1.0)
-        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(23.239619, abs=0.1)
+        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(23.326948, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(144.386, abs=0.001)
 
     wt_opt, _, _ = run_wisdem(fname_wt_input, no_wombat_model_file, fname_analysis_options)
@@ -70,7 +70,7 @@ def test_15MW(no_wombat_model_file, subtests):
             66921.570069244, abs=1
         )  # new value: corrections of PreComp
         assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(77.041991, abs=1.0)
-        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(23.239619, abs=0.1)
+        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(23.326948, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(144.386, abs=0.001)
 
 
@@ -87,7 +87,7 @@ def test_3p4MW(no_wombat_model_file, subtests):
             14302.802563282, abs=0.1
         )  # new value: corrections of PreComp
         assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(37.322251, abs=0.1)
-        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(7.735723, abs=0.1)
+        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(7.755240, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(107.563, abs=0.001)
 
     wt_opt, _, _ = run_wisdem(fname_wt_input, no_wombat_model_file, fname_analysis_options)
@@ -97,7 +97,7 @@ def test_3p4MW(no_wombat_model_file, subtests):
             14302.802563282, abs=0.1
         )  # new value: corrections of PreComp
         assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(40.029669, abs=0.1)
-        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(7.735723, abs=0.1)
+        assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(7.755240, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(107.563, abs=0.001)
 
 

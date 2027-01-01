@@ -13,12 +13,19 @@ from wisdem.rotorse.geometry_tools.geometry import remap2grid
 from wisdem.commonse.component import ExplicitComponent
 from wisdem.rotorse.deflected_blade import DeflectedBladeLoads
 from wisdem.rotorse.deflected_rotor import BEAM_INPUTS, DeflectedHubLoads
-from wisdem.commonse.frame import SECTION, Links, ModeShapes, frame_model, linear_loads
+from wisdem.commonse.frame import SECTION, Links, ModeShapes, frame_model
 
 logger = logging.getLogger("wisdem/weis")
 
-# Columns of the forces at the ends of the elements in gradframe for the outputs of RunFrame3DD
-FORCES = {"F2": 2, "F3": 0, "M1": 4, "M2": 5}
+# Columns of the forces at the ends of the elements in gradframe for the outputs of RunFrame3DD, which are the two components
+# along y and z of a vector.  F1 is not an output
+FORCES = {("F1", "F2"): (1, 2), ("M1", "M2"): (4, 5)}
+
+
+def _turn(y, z, angle):
+    """Components of a vector in axes that are turned by angle (rad)"""
+    c, s = np.cos(angle), np.sin(angle)
+    return y * c + z * s, z * c - y * s
 
 
 def _vector_partials(vector, angles):
@@ -463,24 +470,36 @@ class RunFrame3DD(ExplicitComponent):
         dalpha = {"EIxx": -0.5 * s / size, "EIyy": 0.5 * s / size, "EIxy": c / size}
         return dEI11, dEI22, dalpha
 
-    def section(self, inputs, EI11, EI22):
-        """Section properties of gradframe at the nodes, and their derivatives as {(property, input): values}"""
+    def element_axes(self, inputs):
+        """Bending stiffness of the elements about their local axes y and z, the angle of these axes to those of the airfoil, and
+        the angle of the local axes in the blade c.s. (rad)
+
+        The elements have the mean stiffness of their nodes.  The principal axes follow from this mean.  The mean of the principal
+        axes of both nodes is not the same: these turn by 90 degrees where the flapwise and the edgewise stiffness are equal.
+        """
+        mean = {k: util.nodal2sectional(inputs[k])[0] for k in ("EIxx", "EIyy", "EIxy")}
+        if self.options["pbeam"]:
+            # Work in airfoil c.s. for both global and local c.s.
+            return mean, mean["EIyy"], mean["EIxx"], 0.0 * mean["EIxx"], 0.0 * mean["EIxx"]
+        # Global c.s. is blade, local element c.s. is airfoil (twist + principle rotation)
+        EI11, EI22, alpha = self.principal(mean)
+        return mean, EI11, EI22, alpha, util.nodal2sectional(np.deg2rad(inputs["theta"]))[0] + alpha
+
+    def section(self, inputs):
+        """Section properties of gradframe for the nodes except for Iy and Iz, and their derivatives as {(property, input): values}"""
         A, EA, GJ, rhoA, rhoJ = (inputs[k] for k in ("A", "EA", "GJ", "rhoA", "rhoJ"))
-        E = EA / A
         rho = rhoA / A
         J = rhoJ / rho
         # Shear stiffness is not used
-        values = dict(A=A, Asy=np.full(len(A), 1e-6), Asz=np.full(len(A), 1e-6), J=J, Iy=EI11 / E, Iz=EI22 / E, E=E, G=GJ / J, rho=rho)
+        values = dict(A=A, Asy=np.full(len(A), 1e-6), Asz=np.full(len(A), 1e-6), J=J, E=EA / A, G=GJ / J, rho=rho)
         d = {
             ("A", "A"): np.ones(len(A)),
-            ("E", "EA"): 1.0 / A, ("E", "A"): -E / A,
+            ("E", "EA"): 1.0 / A, ("E", "A"): -EA / A**2,
             ("rho", "rhoA"): 1.0 / A, ("rho", "A"): -rho / A,
             ("J", "rhoJ"): 1.0 / rho, ("J", "A"): J / A, ("J", "rhoA"): -J / rhoA,
             ("G", "GJ"): 1.0 / J, ("G", "rhoJ"): -GJ / J / rhoJ, ("G", "A"): -GJ / J / A, ("G", "rhoA"): GJ / J / rhoA,
         }  # fmt: skip
-        for k in ("Iy", "Iz"):
-            d[k, "A"], d[k, "EA"], d[k, "EI"] = values[k] / A, -values[k] / EA, 1.0 / E
-        return np.stack([values[k] for k in SECTION], axis=1), d
+        return values, d
 
     def model(self, inputs):
         """The model of gradframe: a cantilever along the reference axis.
@@ -490,26 +509,35 @@ class RunFrame3DD(ExplicitComponent):
         """
         n = self.n_span
         pbeam = self.options["pbeam"]
-        P = np.stack([inputs["Pz_af"], inputs["Py_af"], inputs["Px_af"]], axis=1)
-        if pbeam:
-            # Work in airfoil c.s. for both global and local c.s.
-            EI11, EI22, roll = inputs["EIyy"], inputs["EIxx"], np.zeros(n - 1)
-        else:
-            # Global c.s. is blade, local element c.s. is airfoil (twist + principle rotation)
-            EI11, EI22, alpha = self.principal(inputs)
-            roll = util.nodal2sectional(np.deg2rad(inputs["theta"]) + alpha)[0]
-            c, s = np.cos(alpha), np.sin(alpha)
-            P = np.stack([P[:, 0], P[:, 2] * s + P[:, 1] * c, P[:, 2] * c - P[:, 1] * s], axis=1)
-        section = util.nodal2sectional(self.section(inputs, EI11, EI22)[0])[0]
+        _, EI11, EI22, _, roll = self.element_axes(inputs)
+        section = {k: util.nodal2sectional(v)[0] for k, v in self.section(inputs)[0].items()}
+        section["Iy"], section["Iz"] = EI11 / section["E"], EI22 / section["E"]
+        section = np.stack([section[k] for k in SECTION], axis=1)
 
         xyz = np.stack([np.zeros(n), np.zeros(n), inputs["r"]], axis=1)
         elem = np.arange(n - 1)
+        # The loads at both ends of an element, from the c.s. of the airfoil there to that of the element
+        loads = []
+        for node in (elem, elem + 1):
+            y, z = _turn(inputs["Py_af"][node], inputs["Px_af"][node], self.load_angle(inputs, roll, node))
+            loads += [inputs["Pz_af"][node], y, z]
+        dist_load = np.stack([np.zeros(n - 1), np.ones(n - 1)] + loads, axis=1)
         # The loads already have gravity and centrifugal forces.  Without pbeam the deflected structure is in equilibrium, which
         # includes the stiffening by rotation.
         return frame_model(
-            xyz, np.c_[elem, elem + 1], section, {0: "all"}, roll=roll, cases=[dict(dist_load=(elem, linear_loads(P)))],
+            xyz, np.c_[elem, elem + 1], section, {0: "all"}, roll=roll, cases=[dict(dist_load=(elem, dist_load))],
             shear=False, geometric=not pbeam,
         )  # fmt: skip
+
+    def load_angle(self, inputs, roll, node):
+        """Angle from the axes of the airfoil at the nodes to those of the elements next to them (rad)"""
+        return 0.0 * roll if self.options["pbeam"] else roll - np.deg2rad(inputs["theta"][node])
+
+    def force_angle(self, inputs, alpha):
+        """Angle from the axes of the element at each node to the principal axes of the node (rad).  The first element gives the
+        forces of the first node, and the others have those of the end of the element before."""
+        roll = self.element_axes(inputs)[4]
+        return 0.0 * alpha if self.options["pbeam"] else np.deg2rad(inputs["theta"]) + alpha - np.r_[roll[:1], roll]
 
     def modes(self, model):
         """Modes about the loaded state, with enough of them to find those of all directions"""
@@ -527,8 +555,13 @@ class RunFrame3DD(ExplicitComponent):
         outputs["root_F"] = -static.reactions[0, :3]
         outputs["root_M"] = -static.reactions[0, 3:]
         # shear and bending w.r.t. principal axes
-        for name, i in FORCES.items():
-            outputs[name] = np.r_[-static.end_forces[0, i], static.end_forces[:, 6 + i]]
+        ends = np.concatenate((-static.end_forces[:1, :6], static.end_forces[:, 6:]))
+        outputs["F3"] = ends[:, 0]
+        angle = self.force_angle(inputs, alpha)
+        for names, (i, k) in FORCES.items():
+            for name, v in zip(names, _turn(ends[:, i], ends[:, k], angle)):
+                if name != "F1":
+                    outputs[name] = v
         # Displacements in global (blade) c.s.
         outputs["dx"] = -static.disp[:, 0]
         outputs["dy"] = static.disp[:, 1]
@@ -551,34 +584,60 @@ class RunFrame3DD(ExplicitComponent):
         links = Links(model)
         links.add("xyz", (np.arange(self.n_span), 2), "r", np.arange(self.n_span))
 
-        dEI11, dEI22, dalpha = self.principal_partials(inputs)
-        EI11, EI22, alpha = self.principal(inputs)
+        mean, EI11, EI22, _, roll = self.element_axes(inputs)
         if pbeam:
-            one = np.ones(self.n_span)
-            EI11, EI22, dEI11, dEI22 = inputs["EIyy"], inputs["EIxx"], {"EIyy": one}, {"EIxx": one}
-        for (name, wrt), v in self.section(inputs, EI11, EI22)[1].items():
-            stiffness = {"Iy": dEI11, "Iz": dEI22}[name] if wrt == "EI" else {wrt: 1.0}
-            for k, dEI in stiffness.items():
-                for node in (elem, elem + 1):  # elements have the average of their nodes
-                    links.add("section", (elem, SECTION[name]), k, node, 0.5 * (v * dEI)[node])
-
+            one = np.ones(len(elem))
+            dEI11, dEI22, dalpha = {"EIyy": one}, {"EIxx": one}, {}
+        else:
+            dEI11, dEI22, dalpha = self.principal_partials(mean)
+        nodal, dnodal = self.section(inputs)
+        E = util.nodal2sectional(nodal["E"])[0]
+        angles = self.angle_partials(dalpha)
         load = "case0.dist_load"
-        x, y, z = 2, 1, 0  # local directions of the loads in the airfoil c.s.
-        c, s = (1.0, 0.0) if pbeam else (np.cos(alpha), np.sin(alpha))
-        Px, Py = inputs["Px_af"], inputs["Py_af"]
-        one = np.ones(self.n_span)
-        terms = [("Pz_af", z, one), ("Px_af", x, c * one), ("Py_af", x, -s * one), ("Px_af", y, s * one), ("Py_af", y, c * one)]
-        if not pbeam:
-            for node in (elem, elem + 1):
-                links.add("roll", elem, "theta", node, np.deg2rad(0.5))
-                for k, d in dalpha.items():
-                    links.add("roll", elem, k, node, 0.5 * d[node])
-            for k, d in dalpha.items():
-                terms += [(k, x, (-s * Px - c * Py) * d), (k, y, (c * Px - s * Py) * d)]
-        for wrt, i, d in terms:
-            links.add(load, (elem, 2 + i), wrt, elem, d[:-1])
-            links.add(load, (elem, 5 + i), wrt, elem + 1, d[1:])
+        y, z = 1, 2  # local directions of the loads
+        for node in (elem, elem + 1):  # elements have the average of their nodes
+            for (name, wrt), v in dnodal.items():
+                links.add("section", (elem, SECTION[name]), wrt, node, 0.5 * v[node])
+            for name, EI, dEI in (("Iy", EI11, dEI11), ("Iz", EI22, dEI22)):
+                for wrt, v in dEI.items():
+                    links.add("section", (elem, SECTION[name]), wrt, node, 0.5 * v / E)
+                for wrt in ("EA", "A"):
+                    links.add("section", (elem, SECTION[name]), wrt, node, -0.5 * EI / E**2 * dnodal["E", wrt][node])
+            for wrt, v in angles.items():
+                links.add("roll", elem, wrt, node, v)
+
+        for at, node in ((2, elem), (5, elem + 1)):
+            angle = self.load_angle(inputs, roll, node)
+            Py, Pz = _turn(inputs["Py_af"][node], inputs["Px_af"][node], angle)
+            c, s = np.cos(angle), np.sin(angle)
+            links.add(load, (elem, at), "Pz_af", node)
+            for wrt, i, v in (("Py_af", y, c), ("Px_af", y, s), ("Py_af", z, -s), ("Px_af", z, c)):
+                links.add(load, (elem, at + i), wrt, node, v)
+            for i, v in ((y, Pz), (z, -Py)):  # by angle
+                for wrt, d in angles.items():
+                    for other in (elem, elem + 1):
+                        links.add(load, (elem, at + i), wrt, other, v * d)
+                if not pbeam:
+                    links.add(load, (elem, at + i), "theta", node, -np.deg2rad(v))
         return links
+
+    def angle_partials(self, dalpha):
+        """Derivatives of the angle of the elements with respect to the inputs at each of their nodes"""
+        if self.options["pbeam"]:
+            return {}
+        return {"theta": np.full(self.n_span - 1, np.deg2rad(0.5)), **{k: 0.5 * v for k, v in dalpha.items()}}
+
+    def force_angle_partials(self, inputs, dalpha):
+        """Derivatives of force_angle as matrices, from those of alpha at the nodes"""
+        if self.options["pbeam"]:
+            return {}
+        n = self.n_span
+        before = np.r_[0, np.arange(n - 1)]  # the element of each node
+        d = {k: np.diag(v) for k, v in {"theta": np.full(n, np.deg2rad(1.0)), **dalpha}.items()}
+        for k, v in self.angle_partials(self.principal_partials(self.element_axes(inputs)[0])[2]).items():
+            for node in (before, before + 1):
+                d[k][np.arange(n), node] -= v[before]
+        return d
 
     def compute_partials(self, inputs, partials):
         dEI11, dEI22, dalpha = self.principal_partials(inputs)
@@ -587,15 +646,26 @@ class RunFrame3DD(ExplicitComponent):
 
         n_freq = self.n_freq
         model = self.model(inputs)
-        model.static(0)
+        static = model.static(0)
         modes, shapes = self.modes(model)
+        angle = self.force_angle(inputs, self.principal(inputs)[2])
+        dangle = self.force_angle_partials(inputs, dalpha)
+        c, s = np.cos(angle)[:, np.newaxis], np.sin(angle)[:, np.newaxis]
+        forces = np.concatenate((-static.end_forces[:1, :6], static.end_forces[:, 6:]))
         links = self.links(model, inputs)
         J = links.jacobian(["case0.disp", "case0.reactions", "case0.end_forces", "freq", "shapes"], {k: inputs[k].size for k in inputs})
         for wrt in {k for _, k in J}:
             disp, reactions, ends = (J["case0." + k, wrt] for k in ("disp", "reactions", "end_forces"))
             partials["root_F", wrt], partials["root_M", wrt] = -reactions[:3], -reactions[3:6]
-            for name, i in FORCES.items():
-                partials[name, wrt] = np.r_[-ends[i : i + 1], ends[6 + i :: 12]]
+            at_nodes = lambda i: np.r_[-ends[i : i + 1], ends[6 + i :: 12]]
+            partials["F3", wrt] = at_nodes(0)
+            for (first, second), (i, k) in FORCES.items():
+                dy, dz = at_nodes(i), at_nodes(k)
+                by_angle = dangle.get(wrt, 0.0)
+                y, z = (v[:, np.newaxis] for v in _turn(forces[:, i], forces[:, k], angle))
+                if first != "F1":
+                    partials[first, wrt] = dy * c + dz * s + z * by_angle
+                partials[second, wrt] = dz * c - dy * s - y * by_angle
             partials["dx", wrt], partials["dy", wrt], partials["dz", wrt] = -disp[0::6], disp[1::6], -disp[2::6]
 
             freq = np.zeros((n_freq, inputs[wrt].size))

@@ -242,37 +242,35 @@ Effect on the reference turbines
      - 68.23 to 66.92
      - 83.83 to 82.34
    * - Tip deflection in the design gust (m)
-     - 7.66 to 7.74
-     - 4.44 to 4.47
-     - 22.98 to 23.24
-     - 30.81 to 31.10
+     - 7.67 to 7.76
+     - 4.45 to 4.48
+     - 23.06 to 23.33
+     - 30.85 to 31.11
    * - First flapwise frequency (Hz)
-     - 0.809 to 0.810
-     - 0.952 to 0.956
-     - 0.568 to 0.569
+     - 0.807 to 0.808
+     - 0.951 to 0.956
+     - 0.567 to 0.568
      - 0.439 to 0.441
    * - First edgewise frequency (Hz)
-     - 1.041 to 1.043
+     - 1.037 to 1.039
      - 1.076 to 1.080
-     - 0.708 to 0.707
-     - 0.530 to 0.534
+     - 0.705 to 0.705
+     - 0.527 to 0.530
    * - First torsional frequency (Hz)
-     - 7.93 to 9.07
-     - 8.95 to 10.42
-     - 6.46 to 6.75
-     - 6.10 to 6.49
+     - 7.93 to 9.09
+     - 8.98 to 10.44
+     - 6.47 to 6.76
+     - 6.12 to 6.51
    * - Largest strain in the spar cap (microstrain)
-     - 3137 to 3160
-     - 1811 to 1820
-     - 3870 to 3906
-     - 4092 to 4125 [#names]_
+     - 3169 to 3192
+     - 1855 to 1866
+     - 3860 to 3894
+     - 4107 to 4141
    * - Cost of energy
      - -0.04%
      - -0.02%
      - -0.02%
      - -0.02%
-
-.. [#names] With the names of the spar caps in the modeling options written as in the file of the blade, ``spar_cap_ss`` and ``spar_cap_ps``.
 
 The energy production, the rated conditions and the thrust do not change, unless the analysis includes the deflection of the blades. The tower is the same, but its second and higher frequencies rise by up to 1% because the rotor is lighter.
 

@@ -40,15 +40,15 @@ CCBlade and a beam model take turns until the shape and the loads of the blade a
      - Flapwise moment at the root
      - Elastic twist of the tip
    * - IEA 3.4 MW
-     - 7.7 to 8.5 m
+     - 7.8 to 8.5 m
      - 11.2 to 11.2 MNm
      - -0.1 deg
    * - NREL 5 MW
      - 4.5 to 4.6 m
-     - 15.8 to 15.7 MNm
+     - 15.9 to 15.7 MNm
      - -0.4 deg
    * - IEA 15 MW
-     - 23.2 to 20.2 m
+     - 23.3 to 20.2 m
      - 101 to 85 MNm
      - 8.2 deg
    * - IEA 22 MW
@@ -97,7 +97,7 @@ The rotor speed, the pitch angle, the rated point, the energy yield, and the thr
      - 12.0 to 12.0 m/s
      - 0.59 to 0.58 MN
      - 1.12 to 1.12 MN
-     - 15.8 to 15.8 MNm
+     - 15.9 to 15.8 MNm
    * - IEA 15 MW
      - -1.0%
      - 10.7 to 11.1 m/s
@@ -125,6 +125,10 @@ RotorSE estimates the strains in the mid-point of the spar caps and of the trail
     :label: strain
 
     \epsilon(x,y) = \frac{M_1}{[EI]_1} y - \frac{M_2}{[EI]_2} x + \frac{N}{[EA]}
+
+The moments :math:`M_1` and :math:`M_2` refer to the principal axes of the section. These turn by 90 degrees where the flapwise and the edgewise stiffness are equal, usually in the inner quarter of the blade. The beam elements have the principal axes of their own mean stiffness, and the moments at their ends are turned into the axes of the section there, so that the strains have no jump at this place.
+
+The options ``spar_cap_ss``, ``spar_cap_ps``, ``te_ss`` and ``te_ps`` of RotorSE name the layers whose strains are wanted. Upper and lower case do not matter. WISDEM gives a warning if the blade does not have such a layer, because the strain is then that at the nose.
 
 Buckling
 ========
