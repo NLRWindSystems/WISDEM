@@ -126,6 +126,38 @@ def pc2bd_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, GJ,
 
     return K_ref
 
+def corrected_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, GJ, x_tc, y_tc, x_sc, y_sc, GA_flap, GA_edge,
+                GA_flap_edge):
+    """
+    6x6 stiffness matrix at the x=0 y=0 from the corrected section properties,
+    see precomp/corrections.py.  The axial and bending stiffnesses and the
+    couplings are about the tension center, the torsional stiffness is that
+    about the shear center, where the shear forces act
+    INPUTS: see pc2bd_K, and
+        - x_sc, y_sc: coordinates of the shear center
+        - GA_flap, GA_edge: shear stiffness along x and y
+        - GA_flap_edge: coupling of both
+    """
+    zero = 0. * EA
+    K_tc = _matrices([
+        [zero, zero, zero    , zero    , zero    , zero   ],
+        [zero, zero, zero    , zero    , zero    , zero   ],
+        [zero, zero, EA      , EA_EIxx , EA_EIyy , EA_GJ  ],
+        [zero, zero, EA_EIxx , EIxx    , EIxy    , EIxx_GJ],
+        [zero, zero, EA_EIyy , EIxy    , EIyy    , EIyy_GJ],
+        [zero, zero, EA_GJ   , EIxx_GJ , EIyy_GJ , zero   ],
+    ])
+    K_sc = _matrices([
+        [GA_flap     , GA_flap_edge, zero, zero, zero, zero],
+        [GA_flap_edge, GA_edge     , zero, zero, zero, zero],
+        [zero        , zero        , zero, zero, zero, zero],
+        [zero        , zero        , zero, zero, zero, zero],
+        [zero        , zero        , zero, zero, zero, zero],
+        [zero        , zero        , zero, zero, zero, GJ  ],
+    ])
+    move = TransformCrossSectionMatrix().CrossSectionTranslationMatrix
+    return _congruence(move(-x_tc, -y_tc), K_tc) + _congruence(move(-x_sc, -y_sc), K_sc)
+
 def pc2bd_I(rhoA, edge_iner, flap_iner, rhoJ, x_cg, y_cg, Tw_iner, aero_twist):
     """
     Given PreComp cross-sectional inertia inputs, 
