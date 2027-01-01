@@ -391,6 +391,7 @@ class TestRE(unittest.TestCase):
                         x_sc_back = prob.get_val("x_sc")
                         y_sc_back = prob.get_val("y_sc")
                         GJ_back = prob.get_val("GJ")
+                        npt.assert_allclose(prob.get_val("EIxy"), EIxy, rtol=1e-6)
                         npt.assert_almost_equal(Tw_iner, Tw_iner_back, decimal=6)
                         npt.assert_almost_equal(x_cg, x_cg_back, decimal=6)
                         npt.assert_almost_equal(np.abs(edge_iner-edge_iner_back)/edge_iner, 0.0, decimal=6)
@@ -546,6 +547,33 @@ class TestRE(unittest.TestCase):
                 npt.assert_allclose(-stretch[:, 0, 2] / stretch[:, 0, 0], v["x_tc"], atol=1e-3)
                 npt.assert_allclose(1.0 / S[:, 5, 5], v["GJ"], rtol=2e-3)
                 npt.assert_allclose(S[:, 5, 0] / S[:, 5, 5], v["y_sc"], atol=2e-3)
+
+    def test_sign_of_flap_edge_coupling(self):
+        """In a section of one material the bending stiffness and the inertia have the same distribution, with their coupling"""
+        E, rho = 2e10, 1.5e3
+        for corrections in (True, False):
+            comp, inputs, discrete = self.precomp(0.01 if corrections else 0.0, corrections)
+            inputs.update(E=np.full((4, 3), E), G=np.full((4, 3), 0.5 * E), nu=np.zeros((4, 3)), rho=np.full(4, rho), joint_mass=0.0)
+            if not corrections:  # only without webs, also at the trailing edge, do the results of PreComp refer to the tension center
+                inputs["layer_thickness"][-2:] = 1e-9
+            prob = om.Problem(reports=False)
+            prob.model.add_subsystem("c", comp)
+            options = comp.options["modeling_options"]
+            matrix = generate_KI(modeling_options=options)
+            prob.model.add_subsystem("m", matrix)
+            prob.setup()
+            for k, v in {**inputs, **discrete}.items():
+                prob["c." + k] = v
+            prob.run_model()
+            for k in matrix._var_rel_names["input"]:
+                prob["m." + k] = inputs["theta"] if k == "theta" else prob["c." + k]
+            prob.run_model()
+            # about the tension center, which is the center of mass
+            x, y = prob["c.x_tc"], prob["c.y_tc"]
+            bending = prob["m.K"][:, 3, 4] / E + prob["c.rhoA"] / rho * x * y
+            inertia = prob["m.I"][:, 3, 4] / rho + prob["c.rhoA"] / rho * x * y
+            self.assertGreater(np.abs(inertia).min(), 0.0)
+            npt.assert_allclose(bending, inertia, rtol=1e-2, atol=1e-2 * np.abs(inertia).max(), err_msg=str(corrections))
 
     def test_corrected_tube(self):
         """A thick tube, whose properties are known.  Those of PreComp contain too much material."""

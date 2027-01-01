@@ -161,6 +161,18 @@ where :math:`I` contains the bending stiffnesses about the tension center. The e
 **Effect.** Only the 6x6 matrices contain the shear stiffness, for example for BeamDyn. The beam model of RotorSE still neglects shear deformation.
 
 
+Sign of the flap-edge coupling in the 6x6 matrices
+--------------------------------------------------
+
+This change applies with and without the corrections, because it concerns the 6x6 matrices of WISDEM and not PreComp. ``EIxy`` is the integral of :math:`E x y`, with :math:`x` toward the suction side and :math:`y` toward the trailing edge. In the axes of BeamDyn, the curvatures cause the strain :math:`\kappa_x y - \kappa_y x`, so that the element in row 4 and column 5 is
+
+.. math::
+
+    K_{45} = - \int E\, x\, y\, dA = - EI_{xy}
+
+about the tension center. Until the end of 2026 the matrices contained :math:`+EI_{xy}`, while the contribution of the position of the tension center, and the inertia matrix, had the right sign. The matrices now agree with finite elements. This only changes results of BeamDyn and those of the options ``aeroelastic_deflection`` and ``aeroelastic_performance``: for the IEA 15 MW blade in the design gust, the twist of the tip is 7.6 instead of 8.2 deg, and its deflection 20.8 instead of 20.2 m. For blades given by their 6x6 matrices (``user_elastic``), ``EIxy`` follows with the same sign.
+
+
 Comparison with finite elements
 -------------------------------
 

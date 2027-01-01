@@ -1504,7 +1504,7 @@ class KI_to_Elastic(ExplicitComponent):
         outputs["EA_EIyy"] = K_tc[:, 2, 4]
         outputs["EIxx"] = K_tc[:, 3, 3]
         outputs["EIyy"] = K_tc[:, 4, 4]
-        outputs["EIxy"] = K_tc[:, 3, 4]
+        outputs["EIxy"] = -K_tc[:, 3, 4]  # the integral of E x y, see pc2bd_K
         outputs["GJ"] = K_tc[:, 5, 5]
         outputs["EA_GJ"] = K_tc[:, 2, 5]
         outputs["EIxx_GJ"] = K_tc[:, 3, 5]

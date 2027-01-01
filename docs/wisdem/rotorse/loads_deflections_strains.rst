@@ -40,27 +40,27 @@ CCBlade and a beam model take turns until the shape and the loads of the blade a
      - Flapwise moment at the root
      - Elastic twist of the tip
    * - IEA 3.4 MW
-     - 7.8 to 8.5 m
-     - 11.2 to 11.2 MNm
-     - -0.1 deg
+     - 7.8 to 8.4 m
+     - 11.2 to 11.1 MNm
+     - -0.5 deg
    * - NREL 5 MW
-     - 4.5 to 4.6 m
-     - 15.9 to 15.7 MNm
+     - 4.5 to 4.5 m
+     - 15.9 to 15.8 MNm
      - -0.4 deg
    * - IEA 15 MW
-     - 23.3 to 20.2 m
-     - 101 to 85 MNm
-     - 8.2 deg
+     - 23.3 to 20.8 m
+     - 101 to 87 MNm
+     - 7.6 deg
    * - IEA 22 MW
      - 31.1 to 28.6 m
-     - 174 to 136 MNm
-     - 7.3 deg
+     - 174 to 137 MNm
+     - 7.2 deg
 
 A positive twist turns the leading edge upwind and lowers the angle of attack.
 
 The beam model (``wisdem/rotorse/deflected_blade.py``) is a cantilever with finite rotations and the full stiffness and inertia matrices of the sections, with the weight, the centrifugal forces, and the pitching moment of the air at the aerodynamic center. All derivatives are analytic. They include the change of the shape by the implicit function theorem.
 
-- The twist depends on the distance between the aerodynamic center and the shear center, which is a few percent of the chord, and on the torsional stiffness. Both come from the shear flow in the skins and webs, see :ref:`precomp`, also if the corrections of PreComp are off. The twist remains the least certain result. For the IEA 15 MW blade at 10 m/s, the section properties of WISDEM give a twist of 5.6 deg and a tip deflection of 11.5 m, and the published ones 3.5 deg and 13.1 m. For the IEA 3.4 MW blade both agree within 0.4 deg and 0.4 m.
+- The twist depends on the distance between the aerodynamic center and the shear center, which is a few percent of the chord, and on the torsional stiffness. Both come from the shear flow in the skins and webs, see :ref:`precomp`, also if the corrections of PreComp are off. The twist remains the least certain result. For the IEA 15 MW blade at 10 m/s, the section properties of WISDEM give a twist of 5.3 deg and a tip deflection of 11.7 m, and the published ones 3.5 deg and 13.2 m. For the IEA 3.4 MW blade both agree within 0.2 deg and 0.2 m.
 - The loads of the hub and the power curve are still those of the blade without deflections, unless the next option is used too.
 - The shape is that for a steady wind. A short gust may pass before the blade reaches it.
 
@@ -89,27 +89,27 @@ The rotor speed, the pitch angle, the rated point, the energy yield, and the thr
    * - IEA 3.4 MW
      - +0.6%
      - 10.2 to 10.2 m/s
-     - 0.51 to 0.51 MN
-     - 0.77 to 0.78 MN
-     - 11.2 to 11.2 MNm
+     - 0.51 to 0.52 MN
+     - 0.77 to 0.77 MN
+     - 11.2 to 11.1 MNm
    * - NREL 5 MW
      - -0.1%
      - 12.0 to 12.0 m/s
-     - 0.59 to 0.58 MN
+     - 0.59 to 0.59 MN
      - 1.12 to 1.12 MN
      - 15.9 to 15.8 MNm
    * - IEA 15 MW
-     - -1.0%
-     - 10.7 to 11.1 m/s
-     - 2.46 to 2.11 MN
-     - 3.85 to 3.38 MN
-     - 101 to 86 MNm
+     - -0.8%
+     - 10.7 to 11.0 m/s
+     - 2.46 to 2.14 MN
+     - 3.85 to 3.42 MN
+     - 101 to 87 MNm
    * - IEA 22 MW
      - -0.7%
      - 11.4 to 12.2 m/s
      - 3.12 to 2.64 MN
-     - 5.63 to 4.81 MN
-     - 174 to 139 MNm
+     - 5.63 to 4.82 MN
+     - 174 to 140 MNm
 
 - Blades that twist toward a lower angle of attack need less pitch above rated wind speed, about 2 to 3 deg less for the IEA 15 MW turbine.
 - Peak thrust shaving is a fraction of the largest thrust without shaving. This thrust is that of the deflected blade too, so that the limit is lower, which adds to the higher rated wind speed of the IEA 22 MW turbine.

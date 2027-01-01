@@ -79,7 +79,9 @@ def pc2bd_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, GJ,
         - EA: axial stiffness
         - EIxx: edge stiffness
         - EIyy: flap stiffness
-        - EIxy: edge-flap cross term
+        - EIxy: edge-flap cross term, the integral of E x y with x toward the
+          suction side and y toward the trailing edge. The strain from the
+          curvatures is kx y - ky x, so that the matrix contains -EIxy
         - EA_EIxx: axial-edge cross term
         - EA_EIyy: axial-flap cross term
         - EIxx_GJ: edge-torsion cross term
@@ -109,8 +111,8 @@ def pc2bd_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, GJ,
         [G_est*A_est_yy  , 0.          , 0.      , 0.      , 0.      , 0.     ],
         [0.           , G_est*A_est_xx , 0.      , 0.      , 0.      , 0.     ],
         [0.           , 0.              , EA      , EA_EIxx , EA_EIyy , EA_GJ  ],
-        [0.           , 0.              , EA_EIxx , EIxx    , EIxy    , EIxx_GJ],
-        [0.           , 0.              , EA_EIyy , EIxy    , EIyy    , EIyy_GJ],
+        [0.           , 0.              , EA_EIxx , EIxx    , -EIxy   , EIxx_GJ],
+        [0.           , 0.              , EA_EIyy , -EIxy   , EIyy    , EIyy_GJ],
         [0.           , 0.              , EA_GJ   , EIxx_GJ , EIyy_GJ , GJ     ],
     ])
     
@@ -143,8 +145,8 @@ def corrected_K(EA, EIxx, EIyy, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ,
         [zero, zero, zero    , zero    , zero    , zero   ],
         [zero, zero, zero    , zero    , zero    , zero   ],
         [zero, zero, EA      , EA_EIxx , EA_EIyy , EA_GJ  ],
-        [zero, zero, EA_EIxx , EIxx    , EIxy    , EIxx_GJ],
-        [zero, zero, EA_EIyy , EIxy    , EIyy    , EIyy_GJ],
+        [zero, zero, EA_EIxx , EIxx    , -EIxy   , EIxx_GJ],
+        [zero, zero, EA_EIyy , -EIxy   , EIyy    , EIyy_GJ],
         [zero, zero, EA_GJ   , EIxx_GJ , EIyy_GJ , zero   ],
     ])
     K_sc = _matrices([
