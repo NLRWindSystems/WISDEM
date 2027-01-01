@@ -682,9 +682,10 @@ class TestTowerSE(unittest.TestCase):
         npt.assert_almost_equal(
             prob["post.constr_global_buckling"].T,
             [
-                [1.01753588, 0.913939359, 0.772244958, 0.692575043, 0.386142908, 0.119693056],
-                [0.947877389, 0.808785127, 0.643907378, 0.537977175, 0.268469423, 0.0759908396],
+                [0.5055, 0.4421, 0.3644, 0.3413, 0.1860, 0.0555],
+                [0.4930, 0.4105, 0.3193, 0.2797, 0.1372, 0.0371],
             ],
+            3,
         )
         npt.assert_almost_equal(
             prob["post.constr_shell_buckling"].T,

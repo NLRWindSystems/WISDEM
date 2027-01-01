@@ -350,7 +350,8 @@ utilization criterion.
 Shell buckling and global buckling of members with circular cross sections, including the
 tower, are evaluated with the DNVGL method for cylindrical shells. The length of
 the shell between supports is the distance between ring stiffeners, or the length of the beam element if that is
-shorter. Members with rectangular cross sections are evaluated with
+shorter. The length for global buckling is that of the member outside of joints, and twice that length if one of its
+ends is free. Members with rectangular cross sections are evaluated with
 the yield criterion and the global buckling criterion of the Eurocode
 :cite:`Eurocode`. Shell buckling is not evaluated for them.
 

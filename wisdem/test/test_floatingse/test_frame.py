@@ -428,6 +428,7 @@ class TestFloatingPost(unittest.TestCase):
         for k, v in zip(self.names, rows.T):
             p["platform_elem_" + k][:n] = v
         p["platform_elem_memid"][:n] = list(memid)
+        p["platform_elem_k_buckling"][:n] = [2.0 if k == 0 else 1.0 for k in memid]
         p["platform_elem_qdyn"][:n] = 100.0
         for k, f in (("Fz", 1.0), ("Vx", 0.2), ("Vy", 0.1), ("Mxx", 1.0), ("Myy", 3.0), ("Mzz", 0.5)):
             p["platform_" + k][:n] = f * loads

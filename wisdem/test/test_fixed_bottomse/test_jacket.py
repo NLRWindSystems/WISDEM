@@ -207,10 +207,10 @@ class Test(unittest.TestCase):
         check_partials(prob.model.perf.frame3dd, loose=self.LOOSE + ["tower_fore_aft_modes", "tower_side_side_modes"])
 
     def testBucklingPartials(self):
-        """The critical stress for global buckling depends on all elements, or only on their yield stress if it is at its lower bound."""
+        """Each leg or brace buckles on its own, and loads above the Euler load of a brace are not safe."""
         rng = np.random.default_rng(2)
         opt = self.options(n_dlc=2)
-        for load, free in ((1.0, True), (300.0, False)):
+        for load in (1.0, 300.0):
             with self.subTest(load=load):
                 comp = JacketPost(modeling_options=opt)
                 n = 18 + 24 + 3 + 3
@@ -221,10 +221,13 @@ class Test(unittest.TestCase):
                 for k, size in (("Fz", 3e6), ("Vx", 1e5), ("Vy", 1e5), ("Mxx", 5e5), ("Myy", 5e5), ("Mzz", 1e5)):
                     x["jacket_" + k] = load * size * rng.uniform(-1.0, 1.0, (n, 2))
                 run_component(comp, x)
-                check, (Fz, M, hoop, shear) = comp._checks(comp._inputs)[1:]
-                by_util = comp._critical_stress(check, check.axial_stresses(Fz[:, 0], M[:, 0])[1], hoop[:, 0], shear[:, 0])[3]
-                self.assertEqual(by_util is not None, free)
                 check_partials(comp)
+                alone = comp._outputs["constr_global_buckling"].copy()
+                self.assertEqual(np.all(alone < 1.0), load == 1.0)
+                # the other tubes do not matter
+                x["jacket_elem_L"][10:] *= 2.0
+                run_component(comp := JacketPost(modeling_options=opt), x)
+                npt.assert_allclose(comp._outputs["constr_global_buckling"][:10], alone[:10], rtol=1e-12)
 
     def testStress(self):
         """Tension and compression add to the bending stress, and the torsional stress is that at the outer radius."""

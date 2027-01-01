@@ -734,7 +734,9 @@ class JacketPost(ExplicitComponent):
         )
 
         # Use DNV-GL CP202 Method
-        check = util_dnvgl.CylinderBuckling(h, d, t, E=E, G=G, sigma_y=sigy, gamma=opt["gamma_f"] * opt["gamma_b"])
+        # A leg or brace buckles between its joints, as if it were hinged there
+        gamma_f = opt["gamma_f"]
+        check = util_dnvgl.CylinderBuckling(h, d, t, E=E, G=G, sigma_y=sigy, gamma=gamma_f * opt["gamma_b"], gamma_f=gamma_f, length=h, k=1.0)
         return stress, check, (Fz, M, hoop_stress, shear_stress)
 
     def compute(self, inputs, outputs):
@@ -750,94 +752,27 @@ class JacketPost(ExplicitComponent):
         opt = self.options["modeling_options"]["WISDEM"]
         n_dlc, n_legs = opt["n_dlc"], opt["FixedBottomSE"]["n_legs"]
         n_elem = self._var_rel2meta["jacket_elem_L"]["shape"][0]
-        # Stress and shell buckling of an element depend on this element only.  Global buckling also depends on the length and
-        # critical stress of all elements, but only in the same load case
+        # The checks of an element depend on this element only
         own, case = np.arange((n_elem - n_legs) * n_dlc), np.arange(n_dlc)
-        elem = np.arange(n_elem)[:, np.newaxis]
-        rows, cols = np.broadcast_arrays(n_dlc * elem[: n_elem - n_legs, :, np.newaxis] + case, n_dlc * elem + case)
         prefix = lambda names: ["jacket_elem_" + k for k in names]
         stress, shell = prefix(["D", "t", "A", "Asx", "Iyy", "J0", "sigma_y"]), prefix(["L", "D", "t", "Asx", "J0", "E", "G", "sigma_y"])
-        self._pairs = {"constr_stress": stress + self.LOADS, "constr_shell_buckling": shell + self.LOADS}
+        self._pairs = {"constr_stress": stress + self.LOADS, "constr_shell_buckling": shell + self.LOADS, "constr_global_buckling": shell + self.LOADS}
         for of, wrt in self._pairs.items():
             self.declare_partials(of, [k for k in wrt if k in self.SECTION], rows=own, cols=own // n_dlc)
             self.declare_partials(of, self.LOADS, rows=own, cols=own)
-        self.declare_partials("constr_global_buckling", shell)
-        self.declare_partials("constr_global_buckling", self.LOADS, rows=rows.ravel(), cols=cols.ravel())
-
-    def _critical_stress(self, check, sigma_m, hoop, shear):
-        """The critical stress for the check of global buckling, and how it depends on the elements.
-
-        It is the mean of the limits of all elements.  Each limit solves utilization_shell(limit, *means) = 1 with the properties of
-        the element, and with the means of the bending, hoop and shear stresses over all elements.
-
-        Returns
-        -------
-        fak : float
-        means, limits : the three means, and the array of limits
-        by_util, by_mean : derivatives of fak with respect to the shell utilizations at the limits, and to the means.  None if fak
-            is at its lower bound, which only depends on the yield stress.
-        """
-        means = np.array([np.mean(v) for v in (sigma_m, hoop, shear)])
-        limits = check.axial_limit(*means)
-        fak = check.mean_limit(limits)
-        if np.mean(np.abs(limits)) <= 0.01 * np.mean(check.sigma_y):
-            return fak, means, limits, None, None
-        util = lambda u, m: check.utilization_shell(u, *m)
-        solved = (limits != 0.0) & (np.abs(util(limits, means) - 1.0) < 1e-6)
-        slope = np.where(solved, np.imag(util(limits + 1j * STEP, means)) / STEP, 1.0)
-        by_util = np.where(solved, -np.sign(limits) / slope, 0.0) / limits.size
-        by_mean = [np.sum(by_util * np.imag(util(limits, means + 1j * STEP * e))) / STEP for e in np.eye(3)]
-        return fak, means, limits, by_util, by_mean
 
     def compute_partials(self, inputs, partials):
-        n_legs = self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]["n_legs"]
+        # A small change of an input at all elements together gives the derivatives of each element with respect to its own values
         x = {k: np.array(inputs[k]) for k in self.SECTION + self.LOADS}
-        _, check, loads = self._checks(x)
-        n_elem, n_dlc = loads[0].shape
-        n_out = n_elem - n_legs
-        slope = lambda y: np.imag(y) / STEP
-        length = check.length
-
-        def stresses(check, loads, k):  # axial, bending, hoop and shear
-            Fz, M, hoop, shear = (v[:, k] for v in loads)
-            return *check.axial_stresses(Fz, M), hoop, shear
-
-        cases = []
-        for k in range(n_dlc):
-            sigma = stresses(check, loads, k)
-            critical = fak, *_ = self._critical_stress(check, *sigma[1:])
-            by_fak = slope(check.utilization_global(*sigma[:2], fak + 1j * STEP))
-            check.length = length + 1j * STEP
-            by_length = slope(check.utilization_global(*sigma[:2], fak))
-            check.length = length
-            cases.append((critical, by_fak, by_length))
-
-        # A small change of an input at all elements together gives the derivatives of each element with respect to its own
-        # values, if the critical stress and the length of all elements stay the same.  The effect of these two comes on top
+        n_out = len(x["jacket_elem_L"]) - self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]["n_legs"]
         for wrt in self.SECTION + self.LOADS:
-            stress, moved, loads = self._checks({**x, wrt: x[wrt] + 1j * STEP})
-            moved.length = length
-            shell, dglobal = np.zeros((n_out, n_dlc)), np.zeros((n_out, n_elem, n_dlc))
-            for k, ((fak, means, limits, by_util, by_mean), by_fak, by_length) in enumerate(cases):
-                sigma = stresses(moved, loads, k)
-                shell[:, k] = slope(moved.utilization_shell(*sigma))[:n_out]
-                if by_util is None:
-                    dfak = 0.01 * slope(moved.sigma_y) / n_elem
-                else:
-                    dfak = by_util * slope(moved.utilization_shell(limits, *means))
-                    dfak = dfak + sum(d * slope(v) for d, v in zip(by_mean, sigma[1:])) / n_elem
-                dglobal[:, :, k] = np.outer(by_fak[:n_out], dfak)
-                if wrt == "jacket_elem_L":
-                    dglobal[:, :, k] += by_length[:n_out, np.newaxis]
-                dglobal[np.arange(n_out), np.arange(n_out), k] += slope(moved.utilization_global(*sigma[:2], fak))[:n_out]
-            if wrt in self._pairs["constr_stress"]:
-                partials["constr_stress", wrt] = slope(stress)[:n_out].ravel()
-            if wrt in self._pairs["constr_shell_buckling"]:
-                partials["constr_shell_buckling", wrt] = shell.ravel()
-                sparse = wrt in self.LOADS
-                partials["constr_global_buckling", wrt] = (
-                    dglobal.ravel() if sparse else dglobal.transpose(0, 2, 1).reshape(-1, n_elem)
-                )
+            with np.complex_step():
+                stress, check, loads = self._checks({**x, wrt: x[wrt] + 1j * STEP})
+                checks = [check.run_buckling_checks(*(v[:, k] for v in loads)) for k in range(stress.shape[1])]
+            y = {"constr_stress": stress, "constr_shell_buckling": np.stack([c["Shell"] for c in checks], 1), "constr_global_buckling": np.stack([c["Global"] for c in checks], 1)}
+            for of, v in y.items():
+                if wrt in self._pairs[of]:
+                    partials[of, wrt] = np.imag(v[:n_out]).ravel() / STEP
 
 
 class JacketCost(ExplicitComponent):

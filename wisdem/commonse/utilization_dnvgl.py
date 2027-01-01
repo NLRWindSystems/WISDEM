@@ -11,8 +11,9 @@ class CylinderBuckling:
     - Longitudinal stiffened
     - Orthogonally stiffened
 
-    Currently supports calculations for:
-    - Shell buckling
+    Calculates:
+    - Shell buckling (3.1 to 3.6)
+    - Column buckling (3.8)
     """
 
     def __init__(
@@ -27,6 +28,9 @@ class CylinderBuckling:
         sigma_y=345e6,
         gamma=0.0,
         mod_length=0.0,
+        length=None,
+        k=2.0,
+        gamma_f=1.0,
         **kwargs,
     ):
         """
@@ -41,7 +45,7 @@ class CylinderBuckling:
         t : np.array | list
             Thicknesses at cylinder points defined in L (m2).
         ring_stiffeners : bool
-            Toggle ring stiffeners at section changes.
+            If there are ring stiffeners: the general method for the local strength in column buckling.
             Default: False
         num_longitudinal : int
             Number of longitudinal stiffeners.
@@ -56,7 +60,16 @@ class CylinderBuckling:
             Yield Stress (Pa).
             Default: 345e6
         gamma : int | float
-            Material partial safety factor.
+            Safety factor for all stresses together: that of the material, times that of the loads if the loads are without it.  If zero, the material factor of
+            DNV, which depends on the slenderness.
+        mod_length : float
+            Difference of the sum of l and the length of the member (m).
+        length : float | np.array
+            Length for column buckling (m), for all sections or for each of them.  If not given, the sum of l, without mod_length.
+        k : float
+            Effective length factor: 2 if one end is free and the other one fixed.
+        gamma_f : float
+            The part of gamma for the loads, for the growth of the bending by the axial force.
         """
 
         self._l = np.array(l)
@@ -67,7 +80,8 @@ class CylinderBuckling:
         self.sigma_y = sigma_y
         self.gamma = gamma
         self.mod_length = mod_length
-        self.length = self._l.sum() - mod_length  # of the whole member, for column buckling
+        self.length = self._l.sum() - mod_length if length is None else length  # for column buckling
+        self.k, self.gamma_f = k, gamma_f
 
         self.A = kwargs.get("A", np.zeros(len(self.t)))
         self.I = kwargs.get("I", np.zeros(len(self.t)))
@@ -344,8 +358,25 @@ class CylinderBuckling:
         return shell_util
 
     def get_fak(self, axial, bending, hoop, shear):
+        """Local buckling strength for the check of column buckling, see 3.8.2.  In general it is the axial stress at which the shell buckles together with the
+        other stresses.  The standard has a simpler method without the bending stress for shells without stiffeners."""
+        if not (self._ring or self._long):
+            return self.unstiffened_limit(hoop)
         # Using mean here instead of min for more stable performance in an optimization
         return self.mean_limit(self.axial_limit(np.mean(bending), np.mean(hoop), np.mean(shear)))
+
+    def unstiffened_limit(self, hoop):
+        """Local buckling strength of each section without stiffeners, equations (3.8.8) to (3.8.11), with the hoop stress positive in tension."""
+        fy, fa, fh = self.sigma_y, self.fea, self.feh
+        a = 1.0 + (fy / fa) ** 2
+        b = (2.0 * fy**2 / (fa * fh) - 1.0) * hoop
+        c = hoop**2 + (fy * hoop / fh) ** 2 - fy**2
+        # Without a solution the hoop stress alone is too large
+        none = np.real(c) >= 0.0
+        c = np.where(none, -(fy**2), c)
+        fak = (b + np.sqrt(b**2 - 4.0 * a * c)) / (2.0 * a)
+        least = 0.01 * fy
+        return np.where(none | (np.real(fak) < np.real(least)), least, fak)
 
     def mean_limit(self, fak):
         # Using mean instead of min here for more stable performance in optimization
@@ -373,34 +404,24 @@ class CylinderBuckling:
         return util - 1
 
     def utilization_global(self, _sigma_a, sigma_m, fak):
-        """"""
-        # This is column buckling strength in DNVGL
-        # Stresses
+        """Column buckling, equations (3.8.2) to (3.8.7), with the local buckling strength fak"""
         sigma_a = np.abs(np.minimum(_sigma_a, 0.0))
-        # sigma_h = np.abs(np.minimum(_sigma_h, 0.0))
 
         # Euler buckling strength
-        k = 2.0  # Fixed-free
-        L = self.length
+        kL = self.k * self.length
+        fE = (np.pi**2 * self.E * self.Ic) / (kL**2 * self.Ac)
+        lambda_s = np.sqrt(fak / fE)
 
-        fE = (np.pi**2 * self.E * self.Ic) / ((k * L) ** 2 * self.Ac)
+        # Material factor of DNV for the slenderness of the shell, unless specified by the user
+        gamma = self.gamma
+        if not gamma > 0.0:
+            slender = np.sqrt(self.sigma_y / self.fea)
+            gamma = 0.85 + 0.6 * slender
+            gamma = np.where(np.real(slender) < 0.5, 1.15, np.where(np.real(slender) > 1.0, 1.45, gamma))
 
-        # ls
-        lambda_s = k * L / (np.pi * np.sqrt(self.Ic / self.Ac)) * np.sqrt(fak / self.E)
+        fkc = np.where(np.real(lambda_s) > 1.34, 0.9 / lambda_s**2, 1.0 - 0.28 * lambda_s**2) * fak
 
-        # Use DNV gamma unless specified by user
-        gamma_m = 0.85 + 0.6 * lambda_s
-        gamma_m[lambda_s < 0.5] = 1.15
-        gamma_m[lambda_s >= 1.0] = 1.45
-        gamma = self.gamma if self.gamma > 0.0 else gamma_m
-
-        # fak
-        fakd = fak / gamma
-
-        fkc = (1 - 0.28 * lambda_s**2)
-        fkc[lambda_s > 1.34] = 0.9 / (lambda_s[lambda_s > 1.34] ** 2)
-        fkc = fkc * fak
-        fkcd = np.array(fkc / gamma_m)
-
-        util = sigma_a / fkcd + 1 / fakd * (sigma_m / (1 - sigma_a / fE))
-        return util
+        # The bending grows without limit at the Euler load, and has no meaning beyond it
+        left = 1.0 - self.gamma_f * sigma_a / fE
+        left = np.where(np.real(left) > 0.01, left, 0.01)
+        return gamma * (sigma_a / fkc + sigma_m / left / fak)

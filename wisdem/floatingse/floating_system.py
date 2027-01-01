@@ -191,6 +191,7 @@ class PlatformFrame(NumberedComponent):
         self.add_output("platform_elem_sigma_y", NULL * np.ones(self.n_elem), units="Pa")
         self.add_output("platform_elem_L_bay", NULL * np.ones(self.n_elem), units="m")  # between ring stiffeners
         self.add_discrete_output("platform_elem_memid", [-1] * self.n_elem)
+        self.add_discrete_output("platform_elem_k_buckling", [2.0] * self.n_elem)
         self.add_output("platform_displacement", 0.0, units="m**3")
         self.add_output("platform_center_of_buoyancy", np.zeros(3), units="m")
         self.add_output("platform_hull_center_of_mass", np.zeros(3), units="m")
@@ -483,7 +484,14 @@ class PlatformFrame(NumberedComponent):
         outputs["platform_elem_TorsC"][:nelem] = elem_TorsC
         outputs["platform_elem_sigma_y"][:nelem] = elem_sigy
         outputs["platform_elem_L_bay"][:nelem] = elem_L_bay
-        opt['floating']['members']['platform_elem_memid'] = elem_memid  # converted from discrete_output to modeling option
+        opt['floating']['members']['platform_elem_memid'] = elem_memid  # also as modeling option
+        discrete_outputs["platform_elem_memid"] = [int(k) for k in elem_memid] + [-1] * (self.n_elem - nelem)
+
+        # Length for global buckling over the length of the member: 1 if other members hold both ends, and 2 if one end is free
+        ends = [(self.node_mem2glob[(k, 0)], self.node_mem2glob[(k, max(i for m, i in self.node_mem2glob if m == k))]) for k in range(n_member)]
+        others = [{v for (m, _), v in self.node_mem2glob.items() if m != k} for k in range(n_member)]
+        held = [set(ends[k]) <= others[k] for k in range(n_member)]
+        discrete_outputs["platform_elem_k_buckling"] = [1.0 if held[k] else 2.0 for k in elem_memid] + [2.0] * (self.n_elem - nelem)
 
         outputs["platform_ballast_mass"] = m_ball
         outputs["platform_hull_mass"] = mass - m_ball
