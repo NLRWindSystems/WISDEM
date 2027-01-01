@@ -557,7 +557,8 @@ class TestRS(unittest.TestCase):
         for pbeam in (False, True):
             comp = rs.RunFrame3DD(modeling_options=options, pbeam=pbeam)
             inputs = {k: nrel5mw[k] for k in nrel5mw.files if k not in ("x_ec", "y_ec")}
-            assert_partials(comp, inputs, tol=2e-6)
+            # EA changes the shear force by 2e-7 of its value only, which has rounding errors of 1e-12: hence the larger floor
+            assert_partials(comp, inputs, tol=2e-6, floor=1e-5)
 
 
 def suite():
