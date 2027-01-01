@@ -381,7 +381,7 @@ properties:
                             minimum: 1.0
                             maximum: 50.0
                         unit: m/s
-                        description: Wind speeds at hub height of the load cases for fatigue, in increasing order. Each counts with the time that the wind speed is closer to it than to the others, between cut-in and cut-out. The largest loads are those of all load cases. The run time is proportional to the number of load cases. Avoid speeds up to about 1 m/s above rated, where the linear model overestimates loads because the pitch angle is often at its limit. A warning tells if this is so.
+                        description: Wind speeds at hub height of the load cases for fatigue, in increasing order. Each counts with the time that the wind speed is closer to it than to the others, between cut-in and cut-out. The largest loads are those of all load cases. The run time is proportional to the number of load cases. Those within about 2 m/s of rated wind speed count twice, since they are a mix of two states of the controller.
                     turbulence:
                         type: string
                         enum: ["", A+, A, B, C]

@@ -413,9 +413,10 @@ class Coupled:
         results as sums of the rows of `Linear` after the first `model.rows`: complex matrix (result, row) as `Var`, and the number of times the speed of the rotor
         that is added to the frequency.  See `fixed_loads` and `turning_loads`
     x, pitch : design and pitch angle (rad) as `Var`
+    factor : on the spectrum of the wind at the first frequencies of the response, see `fixed.Fixed._split_case`
     """
 
-    def __init__(self, model, response, hub_loads, sigma, combine, x, pitch, multiples=3, derivatives=False):
+    def __init__(self, model, response, hub_loads, sigma, combine, x, pitch, multiples=3, derivatives=False, factor=None):
         turbine, op = model.rotor.turbine, hub_loads.operation
         r, m, k = turbine.rotor, model.m, model.rows
         self.model, self.op = model, op
@@ -496,6 +497,8 @@ class Coupled:
         self.h_free = einsum("woi,wil->wol", self.by_motion, self.motion_free)[:n] if free.shape[2] else None
         gains = einsum("or,jrq->joq", C, lin.gains[:, k:])
         self.spectrum = self._turbulence(lin.gains[:, :k], gains, sigma, multiples) if sigma > 0 else Var(np.zeros((n, C.shape[0])))
+        if factor is not None:
+            self.spectrum = einsum("wo,w->wo", self.spectrum, factor[:n])
         if self.h_free is not None:
             S_free = self._free[2]
             v = einsum("wab,wob->wao", S_free, tape.conj(self.h_free))

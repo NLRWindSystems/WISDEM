@@ -177,21 +177,22 @@ class RotorFatigue:
         for d in self.details:
             if d.kind == "blade" and d.factors.shape[1:] != (len(m.sections), 3):
                 raise ValueError("{}: the factors must have the shape (place, section, 3)".format(d.name))
-        self.cases = [q for q, op in enumerate(analysis.operations) if op.Omega > 0]  # those with a turning rotor
+        self.states = [q for q, op in enumerate(analysis.operations) if op.Omega > 0]  # those with a turning rotor
+        self.cases = list(dict.fromkeys(analysis.mixture[q][0] for q in self.states))  # their load cases
         if not self.cases:
             raise ValueError("there is no load case with a turning rotor")
         self.probability = np.array([analysis.turbine.cases[q].probability for q in self.cases])
         if len(self.probability) > 1 and np.all(self.probability == 1):
             self.probability = np.full(len(self.probability), 1 / len(self.probability))  # not given
         self.x = {k: v.copy() for k, v in m.design.items()}
-        self.x["pitch"] = np.array([analysis.operations[q].pitch for q in self.cases])  # deg
+        self.x["pitch"] = np.array([analysis.operations[q].pitch for q in self.states])  # deg
         self.x |= {d.name: d.factors.copy() for d in self.details}
         self._result = None
 
     @property
     def design(self):
         """Inputs by name: chord (m) and twist (deg) at the sections of the blade; mass (kg/m), flap_stiffness, edge_stiffness (N m^2) and structural_twist (deg)
-        at the grid of its structure; pitch (deg) in the load cases with a turning rotor; and the factors of each detail by its name."""
+        at the grid of its structure; pitch (deg) in the load cases with a turning rotor, twice for those with two states, see `fixed.Fixed`; and the factors of each detail by its name."""
         return {k: v.copy() for k, v in self.x.items()}
 
     def set(self, **values):
@@ -234,23 +235,36 @@ class RotorFatigue:
         return combine, at
 
     def _case(self, i, derivatives):
-        """Results of a load case as `Var`, by name, and the inputs."""
-        a, q = self.analysis, self.cases[i]
+        """Results of a load case as `Var`, by name, and the inputs.  The last input is the pitch angle in each of its states."""
+        a = self.analysis
         x = {k: Var(v) for k, v in self.x.items() if k != "pitch"}
-        pitch = Var(np.radians(self.x["pitch"][i]))
+        places = [k for k, q in enumerate(self.states) if a.mixture[q][0] == self.cases[i]]
+        pitch = Var(np.radians(self.x["pitch"][places]))
         combine, at = self._requests(x)
-        c = blades.Coupled(self.model, a.responses[q], a.hub_loads[q], a.sigma[q], combine, x, pitch, a.multiples, derivatives)
-        random, regular, mean = c.moments()
+        parts = []
+        for k, place in enumerate(places):
+            q = self.states[place]
+            c = self._last = blades.Coupled(self.model, a.responses[q], a.hub_loads[q], a.sigma[q], combine, x, pitch[k], a.multiples, derivatives, a.remaining[q])
+            parts.append((a.mixture[q][1], a.operations[q].Omega / 60 * self.lifetime * self.probability[i], c, c.moments()))
+
+        def average(make):
+            """Of results in each state, over the time."""
+            total = make(*parts[0][1:]) * parts[0][0]
+            for p in parts[1:]:
+                total = total + make(*p[1:]) * p[0]
+            return total
+
         out = {}
         for d in self.details:
             place = at[d.name]
             sums = lambda y: sum((y[:, p] for p in place[1:]), y[:, place[0]])
-            m, r, middle = sums(random), sums(regular), mean[place[0]]
-            if d.offset is not None:
-                offset = np.asarray(d.offset, float)
-                if d.kind == "shaft":
-                    r, offset = self._shaft_offset(c, place, r, offset), offset[0]
-                middle = middle + offset
+            offset = np.zeros((3, d.count) if d.kind == "shaft" else d.count) if d.offset is None else np.asarray(d.offset, float)
+            repeats = (lambda turns, c, y: self._shaft_offset(c, place, sums(y[1]), offset)) if d.kind == "shaft" and d.offset is not None else (lambda turns, c, y: sums(y[1]))
+            m, r = average(lambda turns, c, y: sums(y[0])), average(repeats)
+            middle = average(lambda turns, c, y: y[2][place[0]]) + (offset[0] if d.kind == "shaft" else offset)
+            if len(parts) == 2:  # the swings between the states
+                change = parts[0][3][2][place[0]] - parts[1][3][2][place[0]]
+                m = m + einsum("i,i,k->ki", change, change, parts[0][0] * parts[1][0] * a.swings[self.cases[i]])
             D, by_m, by_r = statistics.damage_equivalent_mixed(m.value, r.value, d.slope, derivatives=True)
             D = Var(D, ((m, lambda g, J=by_m: g[:, None] * J), (r, lambda g, J=by_r: g[:, None] * J)))
             out[d.name, "mean"], out[d.name, "del"] = middle, D
@@ -264,19 +278,20 @@ class RotorFatigue:
                 else:
                     capacity = Var(np.full(d.count, float(d.resistance)))
                 out[d.name, "damage"] = _power(einsum("i,i->i", D, tape.inverse(capacity)), d.slope) * (self.lifetime * self.probability[i])
-        turns = a.operations[q].Omega / 60 * self.lifetime * self.probability[i]
-        variance = random[0] + regular[0]
         for b in self.bearings:
-            p = at[b.name][0]
-            mean_power = self._bearing(b, mean[p][:3] + np.asarray(b.offset, float), variance[p])
-            out[b.name, "load"] = _power(mean_power, 1 / b.exponent)
-            out[b.name, "damage"] = mean_power * (turns / 1e6 / b.rating**b.exponent)  # L10 in million turns
+            p, offset = at[b.name][0], np.asarray(b.offset, float)
+            power = lambda turns, c, y: self._bearing(b, y[2][p][:3] + offset, (y[0][0] + y[1][0])[p])
+            out[b.name, "load"] = _power(average(power), 1 / b.exponent)
+            out[b.name, "damage"] = average(lambda turns, c, y: power(turns, c, y) * (turns / 1e6 / b.rating**b.exponent))  # L10 in million turns
         if self.gearbox:
             p, g = at[self.gearbox.name][0], self.gearbox
-            y, w = _NORMAL
-            T = _size(einsum("i,g->ig", mean[p], np.ones(len(y))) + einsum("i,g->ig", _power(variance[p], 0.5), y))
-            out[g.name, "load"] = _power(einsum("ig,g->i", _power(T, g.exponent), w), 1 / g.exponent)
-        self._last = c
+            e, w = _NORMAL
+
+            def torque(turns, c, y):
+                T = _size(einsum("i,g->ig", y[2][p], np.ones(len(e))) + einsum("i,g->ig", _power((y[0][0] + y[1][0])[p], 0.5), e))
+                return einsum("ig,g->i", _power(T, g.exponent), w)
+
+            out[g.name, "load"] = _power(average(torque), 1 / g.exponent)
         return out, x, pitch
 
     @staticmethod
@@ -329,7 +344,11 @@ class RotorFatigue:
         return self._result
 
     def _turns(self):
-        t = np.array([self.analysis.operations[q].Omega for q in self.cases]) * self.probability
+        a = self.analysis
+        speed = np.zeros(len(a.turbine.cases))
+        for q in self.states:
+            speed[a.mixture[q][0]] += a.mixture[q][1] * a.operations[q].Omega
+        t = speed[self.cases] * self.probability
         return t / t.sum()
 
     def _total(self, cases):
@@ -372,7 +391,7 @@ class RotorFatigue:
                         d = d * (self._turns()[i] * (res[o[0], "load"][i] / res[o]) ** (p - 1))[(...,) + (None,) * (d.ndim - 1)]
                     target = J[o, k] if o[1] in ("damage", "life", "equivalent") else J[o, k][i]
                     if k == "pitch":
-                        target[..., i] += np.radians(d)
+                        target[..., [k for k, q in enumerate(self.states) if self.analysis.mixture[q][0] == self.cases[i]]] += np.radians(d)
                     else:
                         target += d
         return J

@@ -80,7 +80,7 @@ class RotorModel:
             rho=s.rho_air, mu=s.mu_air, sound=s.sound, n_sector=max(4, 2 * r.n_blades), skewed_wake=skewed_wake)
         self.model = self.bent(b.r, b.twist, b.Rtip, precurve=b.precurve, precurve_tip=b.precurve_tip, presweep=b.presweep, presweep_tip=b.presweep_tip)
         self._geometry()
-        self._best = None
+        self._best = self._rated = None
         self._power = {}  # at the points of the table of operation
 
     # ---- geometry, as in CCBlade ----
@@ -148,6 +148,19 @@ class RotorModel:
                 raise ValueError("no pitch angle gives rated power at {:.1f} m/s".format(U))
             pitch, power = brentq(lambda x: P(Omega, x) - rated, grid[i[-1]], grid[i[-1] + 1], xtol=1e-10), rated
         return Operation(U, float(Omega), float(pitch), bool(full), power)
+
+    def rated_wind(self):
+        """Wind speed (m/s) at which the pitch control starts, or infinity if that is not below 30 m/s."""
+        if self._rated is None:
+            full = lambda U: self.operation(U).full_load
+            low, high = 3.0, 30.0
+            if not full(high):
+                low = high = np.inf
+            while high - low > 1e-10:  # smooth enough for small differences
+                U = 0.5 * (low + high)
+                low, high = (low, U) if full(U) else (U, high)
+            self._rated = high
+        return self._rated
 
     def _pitch(self, U, P):
         """Pitch at a wind speed from the table of the turbine.

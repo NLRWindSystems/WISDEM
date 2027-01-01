@@ -58,7 +58,7 @@ The constraints for global and shell buckling use the method of TowerSE or Fixed
 Limits of the method
 --------------------
 
-- **Close above rated wind speed** the linear model overestimates loads, because the real pitch angle stays at its limit for part of the time. For the IEA 15 MW turbine, with a rated wind speed of 10.7 m/s, the load ranges at 11 m/s are about 1.5 to 2 times those at the wind speeds around it. A warning names such load cases: choose others.
+- **Close to rated wind speed** the turbine changes between torque control and pitch control. Such a load case is a mix of two linear models, each with its share of the time. For the IEA 15 MW turbine with rigid blades, the load ranges at the sea floor at 10 to 12 m/s are then 8 to 9% lower than in OpenFAST, as at other wind speeds.
 - The waves of the default options are an example. Give ``wave_heights`` and ``wave_periods`` of the site.
 - The load cases are those of normal turbulence. Extreme turbulence and a storm with the turbine parked can be added as ``extreme_cases``, but these have not been compared with OpenFAST.
 - Start, stop and faults, pressure of wind and water on the walls, torsion of the tower, and waves that break are left out.

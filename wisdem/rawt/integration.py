@@ -4,8 +4,6 @@ The other files of this folder are a copy of https://github.com/gbarter/RAWT, wh
 This file belongs to WISDEM.  It makes the turbine for RAWT from the variables of WISDEM, and compares its results with limits.
 """
 
-import warnings
-
 import numpy as np
 import openmdao.api as om
 from scipy.special import gamma as gamma_function
@@ -199,7 +197,6 @@ class TurbineLoads(MatrixFreeComponent):
         out("frequencies", np.zeros(4), units="Hz")
         self.elements = own["n_elements"]  # the layout of the first model, after it
         self._state = self._exact = None
-        self._warned = False
 
     def setup_partials(self):
         self.declare_partials("*", "*")
@@ -327,22 +324,9 @@ class TurbineLoads(MatrixFreeComponent):
             a = self.analysis(inputs, discrete_inputs)
             if not isinstance(self.elements, list):
                 self.elements = a.tower.layout
-            self._check_pitch(a)
             self._state = point, a, self._results(a, inputs["z"], inputs["rated_Omega"][0], a.run(keep=False))
         for k, v in self._state[2].items():
             outputs[k] = v
-
-    def _check_pitch(self, a):
-        """Warn once about wind speeds just above rated.  There the pitch angle of the linear model would go far below its smallest value, and loads are too large."""
-        std, control = np.degrees(a.run(keep=False)["motion_std"][:, 5]), a.turbine.control
-        if control is None or self._warned:
-            return
-        bad = [o.U for o, x in zip(a.operations, std) if o.full_load and x > o.pitch - control.fine_pitch]
-        if bad:
-            self._warned = True
-            warnings.warn(
-                "RAWT: the wind speeds {} m/s are so close above rated that the pitch angle would often be at its limit.  The linear model overestimates the loads "
-                "there, by a factor of 2 or more: choose other wind_speeds".format(", ".join("{:.1f}".format(x) for x in bad)))  # fmt: skip
 
     # ---- derivatives ----
     def _rawt_jacobian(self):

@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 import numpy as np
+from scipy.stats import norm
 
 from . import statistics, wind
 from .aero import RotorModel
@@ -40,11 +41,16 @@ class Fixed:
         loads of the rotor and their changes are averages over the distribution of the wind, see `aero.RotorModel.with_gusts`, not those at the mean wind
     blade_shapes : int
         number of shapes in which each blade can bend, see `blades.BladeModel`.  0: the blades are rigid
+
+    Close to rated wind the turbine changes between torque control and pitch control.  One linear model for both of them would let the pitch angle go far below
+    its limit, with loads that are up to 1.6 times too large.  Such a load case is therefore a mix of two states, see `_split_case`.  `mixture` has the number
+    of the load case and the share of the time for each state, in the order of `operations`, `sigma`, `hub_loads` and `responses`.
     """
 
     supports = ("onshore", "monopile")
     n_frequencies = 4
     copies = 1  # of each load case in the tower model, for other mean loads
+    splits = True  # load cases close to rated wind into two states
 
     def __init__(self, turbine, damping=0.01, slope=4.0, duration=600.0, n_elements=20, frequencies=None, n_azimuth=36, tower_shadow=True, multiples=3,
                  periodic=True, speed_changes=True, blade_shapes=0, average_wind=True, skewed_wake=True):
@@ -61,13 +67,20 @@ class Fixed:
         self.f = np.asarray(turbine.frequencies if frequencies is None and turbine.frequencies is not None else frequency_grid() if frequencies is None else frequencies, float)
         self.multiples, self.periodic, self.speed_changes = multiples, periodic, speed_changes
         self.rotor = RotorModel(turbine, n_azimuth, tower_shadow, skewed_wake)
-        self.operations = [self.rotor.operation(c.wind_speed, c.status) for c in turbine.cases]
-        self.sigma = [wind.deviation(c.wind_speed, c.turbulence) for c in turbine.cases]
-        self.hub_loads = [self.rotor.hub_loads(op) for op in self.operations]
+        self.mixture, self.operations, self.sigma, self.hub_loads, self.remaining, self.swings = [], [], [], [], [], {}
+        for q, c in enumerate(turbine.cases):
+            sigma = wind.deviation(c.wind_speed, c.turbulence)
+            states, self.swings[q] = self._split_case(self.rotor.hub_loads(self.rotor.operation(c.wind_speed, c.status)), sigma)
+            for share, h, remaining in states:
+                self.mixture.append((q, share))
+                self.operations.append(h.operation)
+                self.sigma.append(sigma)
+                self.hub_loads.append(h)
+                self.remaining.append(remaining)
         if average_wind:
             for q, (op, s) in enumerate(zip(self.operations, self.sigma)):
                 if op.Omega > 0 and s > 0:
-                    self.operations[q] = op = self.rotor.with_gusts(op, s, self._follow(self.hub_loads[q], s))
+                    self.operations[q] = op = self.rotor.with_gusts(op, s, self._follow(self.hub_loads[q], s)[0])
                     self.hub_loads[q] = self.rotor.hub_loads(op)
         self.blades, self._bending = None, [None] * len(self.operations)
         if blade_shapes:
@@ -78,23 +91,54 @@ class Fixed:
                     k = self.blades.rows
                     self._bending[q] = Bending(linear, k)
                     self.hub_loads[q] = replace(h, gains=3 / turbine.rotor.n_blades * linear.gains.value[:, :k], harmonics=linear.lines.value[:k, 1:].T)
-        self.tower = TowerModel(turbine, [h.mean for h in self.hub_loads] * self.copies, [c.wind_speed for c in turbine.cases] * self.copies, n_elements)
+        self.tower = TowerModel(turbine, [h.mean for h in self.hub_loads] * self.copies, [op.U for op in self.operations] * self.copies, n_elements)
         self._spectra = {}
         self._result = None
         self._attach()
 
+    def _split_case(self, h, sigma):
+        """The states of a load case: [(share of the time, `HubLoads`, factor on the spectrum of the wind or None)], and the spectral moments of the swings between them.
+
+        The mean wind at the rotor is normally distributed, and the pitch control is active while it is above rated.  Each state has the mean wind during its part of
+        the time.  The wind varies less around that than around the mean of both: on one side of a limit z standard deviations away, only a part k of the
+        variance remains.  What is lost are the slow changes, and the quick ones stay as they are: the factor on the spectrum is H^(1/k - 1), with the part H of the
+        variance at lower frequencies, and leaves exactly k of the variance.  The swings between the states have the spectrum of what is lost.
+        """
+        op = h.operation
+        if not (self.splits and op.Omega > 0 and sigma > 0 and self.turbine.rotor.inertia and self.turbine.control):
+            return [(1.0, h, None)], None
+        _, spectrum = self._follow(h, sigma)
+        weight = trapezoid(self.f)
+        spread, rated = np.sqrt(weight @ spectrum), self.rotor.rated_wind()
+        z = (op.U - rated) / spread
+        above = float(norm.cdf(z))
+        if not 0.01 < above < 0.99:
+            return [(1.0, h, None)], None
+        step = spectrum * weight
+        below = (np.cumsum(step) - 0.5 * step) / step.sum()
+        states, swings = [], 0.0
+        for share, side in ((1 - above, -1), (above, 1)):
+            shift = side * norm.pdf(z) / share  # of the mean wind, in standard deviations
+            remains = 1 - z * shift - shift**2
+            factor = below ** (1 / remains - 1)
+            lost = step * (1 - factor)
+            swings = swings + share * np.array([lost @ self.f**n for n in statistics.ORDERS]) / lost.sum()
+            states.append((share, self.rotor.hub_loads(self.rotor.operation(float(op.U + shift * spread))), factor))
+        return states, swings
+
     def _follow(self, h, sigma):
-        """How far speed and pitch follow the wind at the blades, between 0 and 1: their covariance with it, over that in steady operation."""
+        """How far speed and pitch follow the wind at the blades, between 0 and 1: their covariance with it, over that in steady operation.  And the spectrum
+        of the mean wind at the rotor."""
         op = h.operation
         if not self.turbine.rotor.inertia:
-            return 0.0
+            return 0.0, np.zeros(len(self.f))
         d, weight = RotorDynamics(self.turbine, h, np.eye(6), 2 * np.pi * self.f), trapezoid(self.f)
         by_wind = d.speed_load @ h.wind[:, 0]  # rad/s per m/s everywhere at the rotor
         S = np.einsum("wi,wij,wj->w", d.speed_load, self.rotor.wind_spectrum(self.f, h, sigma, 1), d.speed_load.conj()).real / np.abs(by_wind) ** 2  # of that wind
         near = [self.rotor.operation(op.U + e) for e in (-0.05, 0.05)]
         change = np.radians(near[1].pitch - near[0].pitch) if op.full_load else (near[1].Omega - near[0].Omega) * np.pi / 30
         follow = by_wind * d.pitch if op.full_load else by_wind
-        return float(np.clip(weight @ (S * follow.real) / sigma**2 / (change / 0.1), 0, 1)) if change > 0 else 0.0
+        return float(np.clip(weight @ (S * follow.real) / sigma**2 / (change / 0.1), 0, 1)) if change > 0 else 0.0, S
 
     def _attach(self):
         """For what comes on top of tower and pile in classes that build on this one."""
@@ -113,13 +157,13 @@ class Fixed:
         S, lines = self._spectra[q]
         number = q + copy * len(self.operations)
         return self._response(number, self.tower, number, lambda w: RotorDynamics(self.turbine, h, self.tower.hub, w, blades=self._bending[q]), self.f, S,
-                        (lines, turns), self.sigma[q], self.damping, self.turbine.cases[q].waves if self.turbine.site.depth else ())
+                        (lines, turns), self.sigma[q], self.damping, self.turbine.cases[self.mixture[q][0]].waves if self.turbine.site.depth else ())
 
     def _wind_loads(self, q, sigma, lines, turns):
         """Spectrum of the loads at the hub at the frequencies `f`, and what remains of the periodic loads."""
         h = self.hub_loads[q]
         if not (self.speed_changes and h.operation.Omega > 0 and self.turbine.rotor.inertia):
-            return self.rotor.wind_spectrum(self.f, h, sigma, self.multiples), lines
+            return self._reduced(q, self.rotor.wind_spectrum(self.f, h, sigma, self.multiples)), lines
 
         def speed(f):
             g = RotorDynamics(self.turbine, h, self.tower.hub, 2 * np.pi * f, blades=self._bending[q]).speed_load
@@ -131,7 +175,7 @@ class Fixed:
             made.append(wind.SpeedChanges(speed, top, h.operation.Omega * np.pi / 30))
             return made[0]
 
-        S = self.rotor.wind_spectrum(self.f, h, sigma, self.multiples, changes)
+        S = self._reduced(q, self.rotor.wind_spectrum(self.f, h, sigma, self.multiples, changes))
         lines = lines.copy()
         power = 1 if h.operation.full_load else 2  # the mean wind changes with the speed below rated power
         for k, at in enumerate(turns):
@@ -139,6 +183,11 @@ class Fixed:
             S += 0.5 * made[0].at(self.f - at, density)[:, None, None] * np.outer(lines[k], lines[k].conj())
             lines[k] *= np.sqrt(rest)
         return S, lines
+
+    def _reduced(self, q, S):
+        """Spectra (f, ...) of the loads of the wind in a state, without the changes of the wind that lead to the other state."""
+        factor = self.remaining[q]
+        return S if factor is None else S * factor.reshape((-1,) + (1,) * (S.ndim - 1))
 
     def _response(self, q, *arguments):
         return Response(*arguments)
@@ -186,35 +235,61 @@ class Fixed:
         - motion_std (case, 7): see `Response.MOTIONS`, and acceleration_max (case, 2) at the top (m/s^2)
         - speed_max (case,): expected largest speed of the rotor during `duration` (rad/s)
         - frequency (case, 4): of the tower (Hz)
-        - mean: U, Omega, pitch, thrust, torque, power
+        - operation: steady state of the rotor at the mean wind
         """
         if self._result is not None:
             return self._result
-        out = {k: [] for k in ("moment_mean", "moment_std", "moment_del", "moment_max", "moment_spectral", "motion_std", "acceleration_max", "speed_max", "axial_mean", "frequency")}
+        out = {k: [] for k in self._RESULTS}
         self._parts = []
-        for q in range(len(self.operations)):
+        for q, op in enumerate(self.operations):
             part = self._solve(q)
             r, m, mm = part[0], part[1][3], part[2][3]
             self._parts.append(part if keep else None)
             mean = self.tower.mean_moments(q)
             std = np.sqrt(np.maximum(m[0], 0)).reshape(-1, 2)
             out["moment_mean"].append(mean)
-            out["moment_std"].append(std)
-            out["moment_del"].append(statistics.damage_equivalent(m, self.slope).reshape(-1, 2))
-            out["moment_max"].append(np.abs(mean) + std * statistics.peak_factor(m, self.duration).reshape(-1, 2))
             out["moment_spectral"].append(m.T.reshape(-1, 2, 4))
-            out["motion_std"].append(np.sqrt(np.maximum(mm[0], 0)))
+            out["moment_max"].append(np.abs(mean) + std * statistics.peak_factor(m, self.duration).reshape(-1, 2))
+            out["motion_mean"].append([0, 0, 0, 0, op.Omega * np.pi / 30, np.radians(op.pitch), 0])
+            out["motion_spectral"].append(mm.T)
             largest = np.sqrt(np.maximum(mm[0], 0)) * statistics.peak_factor(mm, self.duration)
             out["acceleration_max"].append(largest[2:4])
-            out["speed_max"].append(self.operations[q].Omega * np.pi / 30 + largest[4])
+            out["speed_max"].append(op.Omega * np.pi / 30 + largest[4])
             out["axial_mean"].append(self.tower.mean_axial(q))
             out["frequency"].append(r.frequencies[: self.n_frequencies])
             del r, part  # before the next case
-        res = {k: np.array(x) for k, x in out.items()}
-        res["operation"] = self.operations
+        self.state_results = {k: np.array(x) for k, x in out.items()}
+        res = {k: self._mix(k, x) for k, x in self.state_results.items()}
+        for k in ("moment", "motion"):
+            self._add_swings(res[k + "_spectral"], self.state_results[k + "_mean"])
+            res[k + "_std"] = np.sqrt(np.maximum(res[k + "_spectral"][..., 0], 0))
+        res["moment_del"] = statistics.damage_equivalent(np.moveaxis(res["moment_spectral"], -1, 0), self.slope)
+        del res["motion_mean"], res["motion_spectral"]
+        res["operation"] = [self.rotor.operation(c.wind_speed, c.status) for c in self.turbine.cases]
         self.responses = [p[0] for p in self._parts] if keep else []
         self._result = res
         return res
+
+    _RESULTS = ("moment_mean", "moment_max", "moment_spectral", "motion_mean", "motion_spectral", "acceleration_max", "speed_max", "axial_mean", "frequency")
+
+    def _mix(self, name, x):
+        """Results of the load cases from those of their states: the average over the time, or the largest."""
+        out = np.zeros((len(self.turbine.cases),) + x.shape[1:])
+        for (c, p), y in zip(self.mixture, x):
+            out[c] = np.maximum(out[c], y) if name.endswith("_max") else out[c] + p * y
+        return out
+
+    def _add_swings(self, spectral, mean):
+        """Add the swings between the means (state, ...) of two states to the moments of the spectra (case, ..., order)."""
+        for c, shape in self.swings.items():
+            if shape is not None:
+                spectral[c] += self._swing(c, mean)[0][..., None] * shape
+
+    def _swing(self, case, mean):
+        """Variance by the swings between the states of a load case, and its derivative by the difference of their means (state, ...)."""
+        (q, p), (o, r) = [(q, p) for q, (c, p) in enumerate(self.mixture) if c == case]
+        d = mean[q] - mean[o]
+        return p * r * d**2, 2 * p * r * d
 
     def derivatives(self, of=("moment_del", "moment_max", "motion_std"), cases=None, places=None):
         """Derivatives {(of, input): array (case, ..., input)} of results of `run`, with the inputs of `design`.
@@ -223,14 +298,16 @@ class Fixed:
         """
         res = self.run()
         J = {o: np.zeros(res[o].shape + (self._size() + self._later(),)) for o in of}
-        for q in range(len(self.operations)) if cases is None else cases:
-            self._add_derivatives(J, q, of, res, places)
+        for q, (c, _) in enumerate(self.mixture):
+            if cases is None or c in cases:
+                self._add_derivatives(J, q, of, res, places)
         J = self._finish(J)
         return {(o, i): x for o in of for i, x in self._split(J[o]).items()}
 
     def _add_derivatives(self, J, q, of, res, places=None):
-        """Set the rows of a load case in the derivatives of results."""
+        """Add the part of a state to the rows of its load case in the derivatives of results."""
         T = self.tower
+        c, share = self.mixture[q]
         part = self._parts[q] or self._solve(q)
         r, (h, y, v, m), (hm, ym, vm, mm) = part
         for o in of:
@@ -239,24 +316,28 @@ class Fixed:
                 w = np.zeros((2 * T.n, T.n, 6))
                 e = np.arange(T.n)
                 w[2 * e, e, 4], w[2 * e + 1, e, 5] = 1.0, -1.0
-                J[o][q] = self._rows(q, [({"case{}.section_forces".format(q): x}, {}, None) for x in w], response=r).reshape(J[o][q].shape)
+                J[o][c] += share * self._rows(q, [({"case{}.section_forces".format(q): x}, {}, None) for x in w], response=r).reshape(J[o][c].shape)
             elif o == "axial_mean":
                 w = np.zeros((T.n, T.n, 6))
                 w[np.arange(T.n), np.arange(T.n), 0] = 1.0
-                J[o][q] = self._rows(q, [({"case{}.section_forces".format(q): x}, {}, None) for x in w], response=r)
+                J[o][c] += share * self._rows(q, [({"case{}.section_forces".format(q): x}, {}, None) for x in w], response=r)
             elif o == "frequency":
                 items = []
-                for i, f in enumerate(res["frequency"][q]):
+                for i, f in enumerate(r.frequencies[: self.n_frequencies]):
                     W = np.outer(r.Phi[:, i], r.Phi[:, i]) / (8 * np.pi**2 * f)
                     items.append(({"case{}.stiffness".format(q): W, "case{}.mass_matrix".format(q): -W * (2 * np.pi * f) ** 2}, {}, None))
-                J[o][q] = self._rows(q, items, response=r)
+                J[o][c] += share * self._rows(q, items, response=r)
             elif o == "moment_spectral":
                 for i in range(len(m)):
                     seeds = np.zeros_like(m)
                     seeds.reshape(4, -1, 2)[i, slice(None) if places is None else places] = 1.0
-                    rows = self._rows(q, r.adjoint(h, y, v, seeds, True), response=r)
-                    J[o][q][:, :, i] = rows.reshape(J[o][q][:, :, i].shape)
-            elif self._more_derivatives(o, q, J[o]):
+                    seeds = share * seeds
+                    items = r.adjoint(h, y, v, seeds, True)
+                    if self.swings[c] is not None:
+                        items = self._with_mean(items, q, self._by_swing(q, seeds))
+                    rows = self._rows(q, items, response=r)
+                    J[o][c][:, :, i] += rows.reshape(J[o][c][:, :, i].shape)
+            elif self._more_derivatives(o, q, J[o]):  # only in classes without states
                 pass
             else:
                 moment = o.startswith("moment")
@@ -266,9 +347,11 @@ class Fixed:
                     dstd = np.where(std > 0, 0.5 / std, 0.0)
                 seeds = np.zeros_like(M)
                 if kind == "std":
-                    seeds[0] = dstd
+                    whole = res[o][c].ravel()
+                    seeds[0] = share * np.where(whole > 0, 0.5 / np.where(whole > 0, whole, 1.0), 0.0)
                 elif kind == "del":
-                    seeds = statistics.damage_equivalent(M, self.slope, derivatives=True)[1]
+                    whole = res["moment_spectral"][c].reshape(-1, 4).T
+                    seeds = share * statistics.damage_equivalent(whole, self.slope, derivatives=True)[1]
                 else:
                     g, dg = statistics.peak_factor(M, self.duration, derivatives=True)
                     seeds = std * dg
@@ -278,12 +361,21 @@ class Fixed:
                     keep = np.zeros(7, bool)
                     keep[at] = True
                     seeds = seeds * keep
-                mean = np.sign(res["moment_mean"][q]).ravel()
+                mean = np.sign(self.state_results["moment_mean"][q]).ravel()
+                if kind == "max":  # only the state with the larger value
+                    size = self.state_results[o][q].ravel()
+                    wins = size >= res[o][c].ravel()
+                    if at:
+                        seeds[:, at] *= wins
+                    else:
+                        seeds, mean = seeds * wins, mean * wins
                 items = r.adjoint(*parts, seeds, moment)
                 if o == "moment_max":
                     items = self._with_mean(items, q, mean)
+                elif moment and self.swings[c] is not None:
+                    items = self._with_mean(items, q, self._by_swing(q, seeds))
                 x = self._rows(q, items, response=r)
-                J[o][q] = (x[at] if at else x).reshape(J[o][q].shape)
+                J[o][c] += (x[at] if at else x).reshape(J[o][c].shape)
 
     def _size(self):
         """Number of values of the design."""
@@ -313,8 +405,14 @@ class Fixed:
             x = x + water @ r._by_design
         return x
 
+    def _by_swing(self, q, seeds):
+        """Derivatives of results by the mean moments in a state, from those by the spectral moments (order, moment) of the state, by the swings between the states."""
+        c, share = self.mixture[q]
+        first = self.mixture[q - 1][0] != c or q == 0
+        return (1 if first else -1) * self._swing(c, self.state_results["moment_mean"])[1].ravel() * (self.swings[c] @ seeds) / share
+
     def _with_mean(self, items, q, sign):
-        """Add the size of the mean moments to the results of `Response.adjoint`."""
+        """Add the mean moments times `sign` to the results of `Response.adjoint`."""
         for k, (weights, other, water) in enumerate(items):
             w = np.zeros((self.tower.n, 6))
             w[k // 2, 4 + k % 2] = sign[k] * (1.0 if k % 2 == 0 else -1.0)
