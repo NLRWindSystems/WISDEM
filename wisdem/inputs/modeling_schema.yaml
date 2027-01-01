@@ -151,6 +151,10 @@ properties:
                         type: boolean
                         default: True
                         description: Use drag coefficient in computing induction factors in CCBlade calls
+                    precomp_corrections:
+                        type: boolean
+                        default: True
+                        description: If True, the section properties of the blade are those of PreComp with four corrections. Plies and webs have their own length instead of that between the outer surfaces, the bending stiffnesses are about the tension center of the whole section, the torsional stiffness and the shear center come from the shear flow in the skins and webs, and so does the shear stiffness in the 6x6 matrices. If False, the section properties are those of the original PreComp. The documentation of PreComp explains and compares both.
                     aeroelastic_deflection:
                         type: boolean
                         default: False

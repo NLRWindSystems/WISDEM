@@ -43,7 +43,7 @@ class TestGetters(unittest.TestCase):
         npt.assert_almost_equal(getter.get_monopile_cost(prob), 3108099.1, 1)
         npt.assert_almost_equal(getter.get_structural_mass(prob), getter.get_tower_mass(prob)+getter.get_monopile_mass(prob))
         npt.assert_almost_equal(getter.get_structural_cost(prob), getter.get_tower_cost(prob)+getter.get_monopile_cost(prob))
-        npt.assert_almost_equal(getter.get_tower_freqs(prob), [0.154281044, 0.155888262, 0.751878772, 0.816651194, 0.883081665, 1.868421442], decimal=3)
+        npt.assert_almost_equal(getter.get_tower_freqs(prob), [0.154463743, 0.156047393, 0.758381613, 0.820795879, 0.886041514, 1.874571041], decimal=3)
         npt.assert_equal(prob["tcons.tower_freq"], getter.get_tower_freqs(prob)[:1])
         npt.assert_almost_equal(getter.get_tower_cm(prob), 52.18670343496422, 2)
         npt.assert_almost_equal(getter.get_tower_cg(prob), 52.18670343496422, 2)

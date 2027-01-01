@@ -6,20 +6,34 @@ from openmdao.api import Group
 from wisdem.commonse.cnumpy import PchipInterpolator
 
 from wisdem.precomp import PreComp, Profile, CompositeSection, Orthotropic2DMaterial
-from wisdem.precomp.section_derivatives import OUTPUTS, arc_jacobian, profile_jacobian, section_jacobian, section_shear
+from wisdem.precomp.corrections import NEW_OUTPUTS
+from wisdem.precomp.section_derivatives import OUTPUTS, arc_jacobian, profile_jacobian, section_jacobian, section_shear, section_values
 from wisdem.precomp.shear_flow import SHEAR_OUTPUTS
 from wisdem.rotorse.deflected_blade import blade_deflects
 from wisdem.rotorse.parametrize_rotor import pchip_jacobian
 from wisdem.commonse.utilities import arc_length, trapz_deriv
-from wisdem.precomp.precomp_to_beamdyn import pc2bd_K, pc2bd_I, TransformCrossSectionMatrix
+from wisdem.precomp.precomp_to_beamdyn import corrected_K, pc2bd_K, pc2bd_I, TransformCrossSectionMatrix
 from wisdem.commonse.component import ExplicitComponent
 import logging
 logger = logging.getLogger("wisdem/weis")
 
 
+def corrects_precomp(rotorse_options):
+    """Whether the section properties contain the corrections of precomp/corrections.py"""
+    return rotorse_options.get("precomp_corrections", True)
+
+
+def shear_names(rotorse_options):
+    """Names of the results of the shear flow in the walls that are not among those of PreComp.  With the corrections, its torsional
+    stiffness and shear center are GJ, x_sc and y_sc."""
+    if corrects_precomp(rotorse_options):
+        return list(NEW_OUTPUTS)
+    return list(SHEAR_OUTPUTS) if blade_deflects(rotorse_options) else []
+
+
 class RunPreComp(ExplicitComponent):
     # Openmdao component to run precomp and generate the elastic properties of a wind turbine blade
-    twists, shear_outputs = False, []  # see setup
+    corrected, twists, shear_outputs = False, False, []  # see setup
 
     def initialize(self):
         self.options.declare("modeling_options")
@@ -40,9 +54,10 @@ class RunPreComp(ExplicitComponent):
         self.spar_cap_ss_var = rotorse_options["spar_cap_ss"]
         self.spar_cap_ps_var = rotorse_options["spar_cap_ps"]
 
-        # The loads on the bent blade need the shear center and torsional stiffness from the shear flow in the walls
-        self.twists = blade_deflects(rotorse_options)
-        self.shear_outputs = list(SHEAR_OUTPUTS) if self.twists else []
+        # Without the corrections, the loads on the bent blade still need the shear center and torsional stiffness from the shear flow
+        self.corrected = corrects_precomp(rotorse_options)
+        self.twists = blade_deflects(rotorse_options) and not self.corrected
+        self.shear_outputs = shear_names(rotorse_options)
 
         # Outer geometry
         self.add_input(
@@ -303,6 +318,13 @@ class RunPreComp(ExplicitComponent):
             val=np.zeros((n_span, n_mat)),
             desc="trailing edge reinforcement, pressure side, boolean of materials in each composite layer spanwise, passed as floats for differentiablity, used for Fatigue Analysis",
         )
+        if self.corrected:
+            for name, desc in zip(NEW_OUTPUTS, (
+                "Shear stiffness for forces at the shear center toward the suction side",
+                "Shear stiffness for forces at the shear center toward the trailing edge",
+                "Coupling of both shear stiffnesses",
+            )):  # fmt: skip
+                self.add_output(name, val=np.zeros(n_span), units="N", desc=desc)
         if self.twists:
             self.add_output(
                 "GJ_cells",
@@ -549,6 +571,20 @@ class RunPreComp(ExplicitComponent):
             y_cg,
         ) = beam.sectionProperties()
 
+        if self.corrected:
+            better = self.corrections(inputs, sections)
+            EIxx, EIyy, GJ, EA, EIxy, EA_EIxx, EA_EIyy, EIxx_GJ, EIyy_GJ, EA_GJ, rhoA = (
+                better[k]
+                for k in ("EIxx", "EIyy", "GJ", "EA", "EIxy", "EA_EIxx", "EA_EIyy", "EIxx_GJ", "EIyy_GJ", "EA_GJ", "rhoA")
+            )
+            Tw_iner, flap_iner, edge_iner, x_tc, y_tc, x_sc, y_sc, x_cg, y_cg = (
+                better[k] for k in ("Tw_iner", "flap_iner", "edge_iner", "x_tc", "y_tc", "x_sc", "y_sc", "x_cg", "y_cg")
+            )
+            rhoJ = flap_iner + edge_iner
+            beam.x_ec_nose, beam.y_ec_nose = y_tc + beam.leLoc * beam.chord, x_tc  # for the distances of the strains
+            for k in self.shear_outputs:
+                outputs[k] = better[k]
+
         # outputs['eps_crit_spar'] = beam.panelBucklingStrain(sector_idx_spar_cap_ss)
         # outputs['eps_crit_te'] = beam.panelBucklingStrain(sector_idx_te_ss)
 
@@ -620,6 +656,14 @@ class RunPreComp(ExplicitComponent):
         properties = self.prepare(inputs, sections)
         return section_shear(sections, inputs["layer_thickness"], inputs["fiber_orientation"], self.layer_material, properties)
 
+    def corrections(self, inputs, sections):
+        """Section properties with the corrections of precomp/corrections.py"""
+        properties = self.prepare(inputs, sections)
+        straight = np.zeros(self.n_span)  # the twist rate only matters for the torsional stiffness of PreComp
+        return section_values(
+            sections, straight, inputs["layer_thickness"], inputs["fiber_orientation"], self.layer_material, properties
+        )
+
     def prepare(self, inputs, sections):
         """Complete the sections for the functions of section_derivatives, and return the properties of the materials"""
         for i, sec in enumerate(sections):
@@ -650,7 +694,7 @@ class RunPreComp(ExplicitComponent):
                 self.declare_partials(of, wrt, rows=np.tile(station, size), cols=np.arange(size * n))
 
         self.declare_partials(every, "chord", rows=station, cols=station)
-        self.declare_partials(["y_sc", "y_tc", "y_cg"] + self.shear_outputs[2:], "section_offset_y", rows=station, cols=station)
+        self.declare_partials(self.moves_with_offset(), "section_offset_y", rows=station, cols=station)
         self.declare_partials(every, "coord_xy_interp", rows=np.repeat(station, 2 * self.n_xy), cols=np.arange(2 * self.n_xy * n))
         by_station(every, "layer_thickness", n_layers)
         by_station(every, "layer_start_nd", n_layers)
@@ -674,6 +718,9 @@ class RunPreComp(ExplicitComponent):
         self.declare_partials("rhoA", "r", rows=near[0], cols=near[1])
         self.declare_partials("rhoA", "joint_mass", rows=station, cols=0 * station)
 
+    def moves_with_offset(self):
+        return ["y_sc", "y_tc", "y_cg"] + (["y_shear"] if self.twists else [])
+
     def twist_rate_partials(self, r, theta):
         """Twist rate (deg/m) and its derivatives with respect to r and theta"""
         n = len(r)
@@ -693,7 +740,8 @@ class RunPreComp(ExplicitComponent):
 
         properties = self.prepare(inputs, sections)
         jacobians = section_jacobian(
-            sections, th_prime, thickness, inputs["fiber_orientation"], self.layer_material, properties, shear=self.twists
+            sections, th_prime, thickness, inputs["fiber_orientation"], self.layer_material, properties, shear=self.twists,
+            corrected=self.corrected,
         )
 
         by_section = list(OUTPUTS) + self.shear_outputs
@@ -800,7 +848,7 @@ class RunPreComp(ExplicitComponent):
         every = self.ELASTIC + self.shear_outputs + self.INERTIA + list(self.STRAINS) + ["A"]
         stiff = self.ELASTIC + self.shear_outputs + list(self.STRAINS)
         declared = {
-            "section_offset_y": ["y_sc", "y_tc", "y_cg"] + self.shear_outputs[2:], "fiber_orientation": stiff, "E": stiff, "G": stiff, "nu": stiff,
+            "section_offset_y": self.moves_with_offset(), "fiber_orientation": stiff, "E": stiff, "G": stiff, "nu": stiff,
             "rho": self.INERTIA, "web_start_nd": every[:-1], "web_end_nd": every[:-1],
         }  # fmt: skip
         across = ("layer_thickness", "layer_start_nd", "layer_end_nd", "web_start_nd", "web_end_nd", "fiber_orientation")
@@ -914,13 +962,27 @@ class generate_KI(ExplicitComponent):
         rotorse_options  = modopt['WISDEM']['RotorSE']
         self.n_span = n_span = rotorse_options['n_span']
 
-        self.shear_inputs = list(SHEAR_OUTPUTS) if blade_deflects(rotorse_options) else []
-        for name, units, desc in zip(self.shear_inputs, ("N*m**2", "m", "m"), (
-            "Torsional stiffness about the shear center from the shear flow in all cells of the section",
+        self.corrected = corrects_precomp(rotorse_options)
+        center = (
             "Distance of the shear center from the reference axis toward the suction side",
             "Distance of the shear center from the reference axis toward the trailing edge",
-        )):  # fmt: skip
-            self.add_input(name, val=np.zeros(n_span), units=units, desc=desc)
+        )
+        if self.corrected:
+            self.shear_inputs = ["x_sc", "y_sc"] + shear_names(rotorse_options)
+            self.stiffness = [k for k in self.STIFFNESS if k not in ("rhoJ", "edge_iner", "flap_iner")] + self.shear_inputs
+            units = "m", "m", "N", "N", "N"
+            descriptions = center + (
+                "Shear stiffness for forces at the shear center toward the suction side",
+                "Shear stiffness for forces at the shear center toward the trailing edge",
+                "Coupling of both shear stiffnesses",
+            )
+        else:
+            self.shear_inputs = shear_names(rotorse_options)
+            self.stiffness = self.STIFFNESS + self.shear_inputs
+            units = "N*m**2", "m", "m"
+            descriptions = ("Torsional stiffness about the shear center from the shear flow in all cells of the section",) + center
+        for name, unit, desc in zip(self.shear_inputs, units, descriptions):
+            self.add_input(name, val=np.zeros(n_span), units=unit, desc=desc)
         self.add_input(
             "EA", 
             val=np.zeros(n_span), 
@@ -1056,8 +1118,8 @@ class generate_KI(ExplicitComponent):
     def compute(self, inputs, outputs):
 
         # Build stiffness and inertia matrices at the reference axis for all stations
-        shear = {k: inputs[k] for k in self.shear_inputs}
-        outputs["K"] = pc2bd_K(*[inputs[k] for k in self.STIFFNESS], **shear)
+        matrix = corrected_K if self.corrected else pc2bd_K
+        outputs["K"] = matrix(**{k: inputs[k] for k in self.stiffness})
         outputs["I"] = pc2bd_I(*[np.deg2rad(inputs[k]) if k in ("Tw_iner", "theta") else inputs[k] for k in self.INERTIA])
 
     # Inputs of pc2bd_K and pc2bd_I, in their order
@@ -1067,14 +1129,14 @@ class generate_KI(ExplicitComponent):
 
     def setup_partials(self):
         rows, cols = np.arange(36 * self.n_span), np.repeat(np.arange(self.n_span), 36)
-        self.declare_partials("K", self.STIFFNESS + self.shear_inputs, rows=rows, cols=cols)
+        self.declare_partials("K", self.stiffness, rows=rows, cols=cols)
         self.declare_partials("I", self.INERTIA, rows=rows, cols=cols)
 
     def compute_partials(self, inputs, partials):
         # A station only depends on its own inputs, so that all of them can be moved at once
         for wrt in inputs:
             d = self.directional_derivative(inputs, {wrt: np.ones(self.n_span)})
-            for of, names in (("K", self.STIFFNESS + self.shear_inputs), ("I", self.INERTIA)):
+            for of, names in (("K", self.stiffness), ("I", self.INERTIA)):
                 if wrt in names:
                     partials[of, wrt] = d[of].ravel()
 
@@ -1553,8 +1615,8 @@ class RotorElasticity(Group):
             "flap_iner",
         ]
 
-        if blade_deflects(modeling_options["WISDEM"]["RotorSE"]):
-            promote_list += SHEAR_OUTPUTS
+        rotorse_options = modeling_options["WISDEM"]["RotorSE"]
+        promote_list += shear_names(rotorse_options)
 
         if modeling_options["user_elastic"]["blade"]:
             self.add_subsystem("generate_KI", assemble_KI(modeling_options=modeling_options), promotes=['*'])
@@ -1567,6 +1629,8 @@ class RotorElasticity(Group):
                 RunPreComp(modeling_options=modeling_options, opt_options=opt_options),
                 promotes=promote_list
                 + [
+                    "x_sc",
+                    "y_sc",
                     "r",
                     "chord",
                     "theta",
@@ -1591,7 +1655,12 @@ class RotorElasticity(Group):
                 ],
             )
 
-            self.add_subsystem("generate_KI", generate_KI(modeling_options=modeling_options), promotes=promote_list + ["theta", "K", "I"])
+            center = ["x_sc", "y_sc"] if corrects_precomp(rotorse_options) else []
+            self.add_subsystem(
+                "generate_KI",
+                generate_KI(modeling_options=modeling_options),
+                promotes=promote_list + center + ["theta", "K", "I"],
+            )
 
         # Compute total blade properties
         self.add_subsystem("total_blade_properties",

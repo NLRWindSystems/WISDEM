@@ -10,6 +10,7 @@ from wisdem.commonse.cross_sections import Tube
 from wisdem.rotorse.rotor_elasticity import generate_KI, KI_to_Elastic
 import wisdem.precomp.properties as prop
 import wisdem.precomp.precomp_to_beamdyn as pc2bd
+from wisdem.precomp.corrections import NEW_OUTPUTS
 from wisdem.precomp.shear_flow import SHEAR_OUTPUTS
 from wisdem.test.test_rotorse.test_rotor_structure import assert_partials
 
@@ -414,13 +415,13 @@ class TestRE(unittest.TestCase):
         y = [middle + sign * (thickness * shape + 0.5 * te_gap * x) for sign in (1, -1)]
         return np.c_[np.r_[x, x[-2::-1]], np.r_[y[0], y[1][-2::-1]]]
 
-    def precomp(self, te_gap):
+    def precomp(self, te_gap, corrections=False):
         """RunPreComp for a small blade with skin, spar caps, cores, reinforcement and two webs, and its inputs"""
         n, n_xy = 5, 61
         names = ["skin", "cap_ss", "cap_ps", "te_ss", "te_ps", "core_ss", "core_ps", "web1", "web2"]
         mats = ["triax", "uni", "uni", "uni", "uni", "foam", "foam", "biax", "biax"]
         rotorse = dict(n_span=n, n_webs=2, n_layers=len(names), n_xy=n_xy, te_ss="te_ss", te_ps="te_ps", spar_cap_ss="cap_ss",
-                       spar_cap_ps="cap_ps", layer_name=names, layer_mat=mats)  # fmt: skip
+                       spar_cap_ps="cap_ps", layer_name=names, layer_mat=mats, precomp_corrections=corrections)  # fmt: skip
         options = {"WISDEM": {"RotorSE": rotorse}, "materials": {"n_mat": 4}, "General": {"verbosity": False}}
         s = np.linspace(0, 1, n)
         rows = lambda *values: np.array([v * np.ones(n) for v in values])
@@ -485,7 +486,7 @@ class TestRE(unittest.TestCase):
                 for k in ("GJ", "EA", "y_tc", "rhoA"):
                     npt.assert_array_equal(other["c." + k], values[k])
 
-                options = {"WISDEM": {"RotorSE": {"n_span": 5, "aeroelastic_deflection": True}}}
+                options = {"WISDEM": {"RotorSE": {"n_span": 5, "aeroelastic_deflection": True, "precomp_corrections": False}}}
                 prob = assert_partials(generate_KI(modeling_options=options), values)
                 S = np.linalg.inv(prob["c.K"])
                 npt.assert_allclose(1.0 / S[:, 5, 5], values["GJ_cells"], rtol=2e-3)  # but for couplings with bending
@@ -493,9 +494,77 @@ class TestRE(unittest.TestCase):
                 y = S[:, 5, 0] / S[:, 5, 5]
                 npt.assert_allclose(y, values["y_shear"], atol=1e-3)
 
+    def test_corrections(self):
+        """Derivatives with the corrections of PreComp, and the same centers and stiffnesses in the 6x6 matrices"""
+        options = {"WISDEM": {"RotorSE": {"n_span": 5}}}  # the corrections are the default
+        for te_gap in (0.0, 0.01):
+            with self.subTest(te_gap=te_gap):
+                comp, inputs, discrete = self.precomp(te_gap, corrections=True)
+                prob = assert_partials(comp, inputs, discrete, tol=1e-5, floor=1e-4)
+                matrix = generate_KI(modeling_options=options)
+                names = [k for k in rel.generate_KI.STIFFNESS + rel.generate_KI.INERTIA if k != "theta"] + ["x_sc", "y_sc"]
+                v = {k: prob["c." + k].copy() for k in names + list(NEW_OUTPUTS)}
+                other = om.Problem(reports=False)
+                other.model.add_subsystem("c", self.precomp(te_gap)[0])
+                other.setup()
+                for k, value in {**inputs, **discrete}.items():
+                    other["c." + k] = value
+                other.run_model()
+                for k in ("EA", "EIxx", "EIyy", "rhoA"):  # counting material twice made all of them too large
+                    self.assertTrue(np.all(v[k] < other["c." + k]))
+                    npt.assert_allclose(v[k], other["c." + k], rtol=0.15)
+                npt.assert_allclose(v["EA_EIxx"], 0.0, atol=1e-9 * v["EA"].max())  # about the tension center
+
+                used = {k: v[k] for k in v if k not in ("rhoJ", "edge_iner", "flap_iner")}
+                K = assert_partials(matrix, {**used, "theta": inputs["theta"]})["c.K"]
+                S = np.linalg.inv(K)
+                stretch = np.linalg.inv(S[:, 2:5, 2:5])  # without shear forces and torsional moment
+                npt.assert_allclose(stretch[:, 0, 0], v["EA"], rtol=1e-3)
+                npt.assert_allclose(stretch[:, 0, 1] / stretch[:, 0, 0], v["y_tc"], atol=1e-3)
+                npt.assert_allclose(-stretch[:, 0, 2] / stretch[:, 0, 0], v["x_tc"], atol=1e-3)
+                npt.assert_allclose(1.0 / S[:, 5, 5], v["GJ"], rtol=2e-3)
+                npt.assert_allclose(S[:, 5, 0] / S[:, 5, 5], v["y_sc"], atol=2e-3)
+
+    def test_corrected_tube(self):
+        """A thick tube, whose properties are known.  Those of PreComp contain too much material."""
+        D, t, E, G, rho = 2.0, 0.08, 1e10, 1e8, 1e3
+        n_xy = 201
+        angle = np.linspace(0, 2 * np.pi, n_xy)
+        xy = np.c_[0.5 * np.cos(angle) + 0.5, 0.5 * np.sin(angle)]
+        xy[[0, -1], 1] = 0.0
+        tube = Tube(D, t)
+        r = 0.5 * (D - t)
+        for corrections in (True, False):
+            rotorse = dict(n_span=3, n_webs=0, n_layers=1, n_xy=n_xy, te_ss="none", te_ps="none", spar_cap_ss="none", spar_cap_ps="none",
+                           layer_name=["skin"], layer_mat=["m"], precomp_corrections=corrections)  # fmt: skip
+            options = {"WISDEM": {"RotorSE": rotorse}, "materials": {"n_mat": 1}, "General": {"verbosity": False}}
+            prob = om.Problem(reports=False)
+            prob.model.add_subsystem("c", rel.RunPreComp(modeling_options=options, opt_options={}), promotes=["*"])
+            prob.setup()
+            for k, v in dict(
+                r=[0.0, 5.0, 10.0], chord=D, section_offset_y=0.5 * D, coord_xy_interp=np.array([xy] * 3), layer_thickness=t,
+                layer_start_nd=0.0, layer_end_nd=1.0, E=E, G=G, nu=0.0, rho=rho, build_layer=np.zeros(1), mat_name=["m"],
+            ).items():  # fmt: skip
+                prob[k] = v
+            prob.run_model()
+            exact = dict(rhoA=rho * tube.Area, EA=E * tube.Area, EIxx=E * tube.Ixx, EIyy=E * tube.Iyy, flap_iner=rho * tube.Iyy)
+            exact["GJ"] = G * 2 * np.pi * r**3 * t  # of a thin wall
+            if corrections:
+                for k, v in exact.items():
+                    npt.assert_allclose(prob[k], v, rtol=7e-3 if k == "GJ" else 2e-3, err_msg=k)
+                # a force is carried by half of the area of a thin tube
+                for k in ("GA_flap", "GA_edge"):
+                    npt.assert_allclose(prob[k], 0.5 * G * tube.Area, rtol=5e-3, err_msg=k)
+                npt.assert_allclose(prob["GA_flap_edge"], 0.0, atol=1e-6 * G)
+                for k in ("x_sc", "y_sc", "x_tc", "y_tc"):
+                    npt.assert_allclose(prob[k], 0.0, atol=1e-4)
+            else:
+                for k in ("rhoA", "EA", "EIxx"):
+                    self.assertGreater(prob[k][1], 1.03 * exact[k])
+
     def test_partials_matrices(self):
         n = 5
-        options = {"WISDEM": {"RotorSE": {"n_span": n}}}
+        options = {"WISDEM": {"RotorSE": {"n_span": n, "precomp_corrections": False}}}
         comp, inputs, discrete = self.precomp(0.01)
         prob = assert_partials(comp, inputs, discrete)
         values = {k: prob["c." + k] for k in rel.generate_KI.STIFFNESS + rel.generate_KI.INERTIA}
