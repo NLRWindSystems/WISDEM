@@ -16,10 +16,10 @@ from wisdem.commonse.cylinder_member import CylinderPostFrame, get_nfull
 
 from .fixed import Fixed
 from .inputs.windio import _control
+from . import welds
 from .turbine import Blade, BladeStructure, Case, Member, NacelleAssembly, Rotor, Site, Turbine, Waves
 
 RPM = np.pi / 30
-CYCLES = 2e6  # at which the detail category is given
 
 # Sea states for a wind speed (m/s) if the options have none: significant height (m) and peak period (s), like those at a site in the North Sea
 SEA = np.array([[4.0, 1.1, 8.0], [8.0, 1.3, 7.5], [14.0, 2.3, 8.1], [20.0, 3.6, 9.3], [25.0, 4.9, 10.5]])
@@ -99,8 +99,8 @@ class TurbineLoads(MatrixFreeComponent):
 
     Returns
     -------
-    moment_del : numpy array[n_full-1, n_case, 2], [N*m]
-        damage equivalent range of the bending moment fore-aft and side-side at the lower end of each section, for one cycle per second
+    moment_spectral : numpy array[n_full-1, n_case, 2, 4], [(N*m)**2 * Hz**n]
+        moments of the orders n = 0, 1, 2 and 4 of the spectrum of the bending moment fore-aft and side-side at the lower end of each section
     cylinder_Fz, cylinder_Vx, cylinder_Vy, cylinder_Mxx, cylinder_Myy, cylinder_Mzz : numpy array[n_full-1, n_case]
         largest loads in 10 minutes at the lower end of each section.  The shear force is the slope of the bending moment, and torsion is left out
     acceleration : numpy array[n_case, 2], [m/s**2]
@@ -115,7 +115,7 @@ class TurbineLoads(MatrixFreeComponent):
     fd_step = 1e-6  # small, because loads of stalled sections can jump by a little
     few = 0  # a step along the whole direction, not for each input
     EXACT = ("outer_diameter", "thickness", "rna_mass", "rna_cm", "rna_I")
-    RESULTS = ("moment_del", "moment_max", "axial_mean", "acceleration_max", "speed_max", "frequency")
+    RESULTS = ("moment_spectral", "moment_max", "axial_mean", "acceleration_max", "speed_max", "frequency")
 
     def initialize(self):
         self.options.declare("modeling_options")
@@ -187,7 +187,7 @@ class TurbineLoads(MatrixFreeComponent):
         self.add_discrete_input("upwind", True)
 
         out = self.add_output
-        out("moment_del", np.zeros((n - 1, n_case, 2)), units="N*m")
+        out("moment_spectral", np.zeros((n - 1, n_case, 2, 4)))
         out("cylinder_Fz", np.zeros((n - 1, n_case)), units="N")
         out("cylinder_Vx", np.zeros((n - 1, n_case)), units="N")
         out("cylinder_Vy", np.zeros((n - 1, n_case)), units="N")
@@ -280,7 +280,7 @@ class TurbineLoads(MatrixFreeComponent):
         damping = o["damping"]
         damping = [tuple(x) for x in damping] if np.ndim(damping) == 2 else float(np.ravel(damping)[0])
         return Fixed(
-            self.turbine(inputs, discrete_inputs), damping=damping, slope=o["sn_slope"], n_elements=self.elements,
+            self.turbine(inputs, discrete_inputs), damping=damping, n_elements=self.elements,
             blade_shapes=o["blade_shapes"], multiples=o["multiples"])  # fmt: skip
 
     # ---- results ----
@@ -308,7 +308,7 @@ class TurbineLoads(MatrixFreeComponent):
         V = sign * np.einsum("sh,hcd->scd", slope, M)
         M = np.einsum("sh,hcd->scd", at, M)
         return {
-            "moment_del": np.einsum("sh,chd->scd", at, res["moment_del"]),
+            "moment_spectral": np.einsum("sh,chdn->scdn", at, res["moment_spectral"]),
             "cylinder_Fz": at @ res["axial_mean"].T,
             "cylinder_Vx": V[:, :, 0],
             "cylinder_Vy": V[:, :, 1],
@@ -348,7 +348,8 @@ class TurbineLoads(MatrixFreeComponent):
     def _rawt_jacobian(self):
         if self._exact is None:
             a = self._state[1]
-            J = a.derivatives(self.RESULTS)
+            at = self._maps(self._inputs["z"], a.heights)[0][np.minimum(self.layout.nodes, self.layout.n_full - 2)]
+            J = a.derivatives(self.RESULTS, places=np.flatnonzero(np.any(np.abs(at) > 1e-9, axis=0)))  # of the welds
             design = [k for k in a.design]
             self._exact = design, {o: np.concatenate([J[o, k] for k in design], axis=-1) for o in self.RESULTS}
         return self._exact
@@ -396,17 +397,17 @@ class TurbineLoads(MatrixFreeComponent):
 
 
 class TubeFatigue(ExplicitComponent):
-    """Fatigue of the circumferential welds of pile and tower, from damage equivalent moments.
+    """Fatigue of the circumferential welds of pile and tower with DNVGL-RP-C203, see `welds`.
 
-    The S-N curve has one slope m and goes through the detail category at 2 million cycles.  For walls of more than 25 mm its stress is smaller by
-    (25 mm / t)^0.2, as in EN 1993-1-9.  Both sides of a weld are checked, each with its own wall.
+    The welds are where the wall changes.  Both sides of a weld are checked, each with its own wall.  The stress is larger by steps of the wall and by kinks of the
+    surface, but not at the joint of pile and tower, which is a flange.
 
     Inputs
     ------
-    outer_diameter : numpy array[n_full], [m]
+    z, outer_diameter : numpy array[n_full], [m]
     thickness : numpy array[n_full-1], [m]
-    moment_del : numpy array[n_full-1, n_case, 2], [N*m]
-        damage equivalent range of the moment for one cycle per second
+    moment_spectral : numpy array[n_full-1, n_case, 2, 4], [(N*m)**2 * Hz**n]
+        moments of the spectrum of the bending moments
     V_mean, weibull_k, V_in, V_out
         distribution of the wind speed at hub height, and the range of operation
     lifetime : float, [yr]
@@ -415,23 +416,23 @@ class TubeFatigue(ExplicitComponent):
     -------
     probability : numpy array[n_fatigue]
         fraction of the time in each load case for fatigue
-    stress_range : numpy array[2*n_sec, 2], [Pa]
-        range of constant amplitude with the damage of all load cases, for one cycle per second in the lifetime, fore-aft and side-side: first at the lower
-        end of each section, and then at its upper end.  The value at the top of the tower is that at the lower end of the last section
+    stress_factor : numpy array[2*n_sec], [1/m**3]
+        stress in the S-N curve for the moment 1: first at the lower end of each section, and then at its upper end.  The value at the top of the tower is that at
+        the lower end of the last section
     constr_fatigue : numpy array[2*n_sec, 2]
-        this range with the safety factor, over the one that causes failure at the end of the lifetime: must be below 1
+        stress over the one that causes failure at the end of the lifetime, fore-aft and side-side: must be below 1
     damage : numpy array[2*n_sec, 2]
-        constr_fatigue^m, after Miner
+        in the lifetime, after Miner: 1 if constr_fatigue is 1
     """
 
     def initialize(self):
         self.options.declare("layout")
         self.options.declare("speeds")
         self.options.declare("n_case")
-        self.options.declare("slope", default=4.0)
-        self.options.declare("category", default=80e6)
+        self.options.declare("weld_class", default="D")
+        self.options.declare("water", default="seawater", desc="environment below the surface of the water, or none for a turbine on land")
+        self.options.declare("misalignment", default=welds.INHERENT)
         self.options.declare("gamma", default=1.265)
-        self.options.declare("size_effect", default=True)
 
     def setup(self):
         L = self.options["layout"]
@@ -441,60 +442,95 @@ class TubeFatigue(ExplicitComponent):
         self.wall = np.concatenate((nodes[:-1], nodes[:-1]))  # section, with the same wall in all of its parts
         self.node = np.concatenate((nodes[:-1], nodes[1:]))
         self.node[-1] = nodes[-2]
+        self.joint = ~np.isin(self.node, [0, n - 1, nodes[L.foot]])  # a weld with the same kind of tube on both sides
+        self.add_input("z", np.linspace(0.0, 100.0, n), units="m")
         self.add_input("outer_diameter", np.ones(n), units="m")
         self.add_input("thickness", 0.01 * np.ones(n - 1), units="m")
-        self.add_input("moment_del", np.ones((n - 1, self.options["n_case"], 2)), units="N*m")
+        self.add_input("moment_spectral", np.ones((n - 1, self.options["n_case"], 2, 4)))
         self.add_input("V_mean", 10.0, units="m/s")
         self.add_input("weibull_k", 2.0)
         self.add_input("V_in", 3.0, units="m/s")
         self.add_input("V_out", 25.0, units="m/s")
         self.add_input("lifetime", 25.0, units="yr")
         self.add_output("probability", np.zeros(q))
-        self.add_output("stress_range", np.zeros((2 * m, 2)), units="Pa")
+        self.add_output("stress_factor", np.zeros(2 * m), units="1/m**3")
         self.add_output("constr_fatigue", np.zeros((2 * m, 2)))
         self.add_output("damage", np.zeros((2 * m, 2)))
 
-    def setup_partials(self):
-        few = ["V_mean", "weibull_k", "V_in", "V_out", "lifetime", "outer_diameter", "thickness"]
-        results = ["stress_range", "constr_fatigue", "damage"]
-        self.declare_partials("probability", few[:4], method="cs")
-        self.declare_partials(results, few, method="cs")
-        n_case, q = self.options["n_case"], len(self.options["speeds"])
-        i, c, k = (x.ravel() for x in np.mgrid[: 2 * self.n_sec, :q, :2])
-        self.declare_partials(results, "moment_del", rows=2 * i + k, cols=2 * (self.node[i] * n_case + c) + k)
+    TIME = ("V_mean", "weibull_k", "V_in", "V_out", "lifetime")
+    SHAPE = ("z", "outer_diameter", "thickness")
 
-    def _values(self, inputs):
+    def setup_partials(self):
+        self.declare_partials("probability", self.TIME[:4])
+        self.declare_partials("stress_factor", self.SHAPE)
+        self.declare_partials(["constr_fatigue", "damage"], self.TIME + self.SHAPE)
+        n_case, q = self.options["n_case"], len(self.options["speeds"])
+        i, c, k, o = (x.ravel() for x in np.mgrid[: 2 * self.n_sec, :q, :2, :4])
+        self.declare_partials(["constr_fatigue", "damage"], "moment_spectral", rows=2 * i + k, cols=4 * (2 * (self.node[i] * n_case + c) + k) + o)
+
+    def _curves(self, z):
+        """The S-N curves, and the places for each of them."""
         o = self.options
-        m = o["slope"]
-        p = bin_probabilities(o["speeds"], *(inputs[k][0] for k in ("V_in", "V_out", "V_mean", "weibull_k")))
-        D, t = inputs["outer_diameter"][self.node], inputs["thickness"][self.wall]
-        by_moment = D / 2 / (np.pi / 64 * (D**4 - (D - 2 * t) ** 4))
-        size = np.ones_like(t)
-        if o["size_effect"]:
-            size = np.where(np.real(t) > 0.025, (0.025 / t) ** 0.2, 1.0)
-        cycles = inputs["lifetime"][0] * 365.25 * 86400
-        limit = o["category"] * (CYCLES / cycles) ** (1 / m) * size / o["gamma"]
-        M = inputs["moment_del"][self.node][:, : len(p)]
-        sum_ = np.sum(p[None, :, None] * M**m, axis=1)
-        return p, by_moment, limit, M, sum_
+        wet = np.real(z[self.node]) < 0.0 if o["water"] else np.zeros(len(self.node), bool)
+        return [(welds.Curve.dnv(o["weld_class"], e), np.flatnonzero(at)) for e, at in (("air", ~wet), (o["water"], wet)) if np.any(at)]
+
+    def _factor(self, z, D, t):
+        """Stress for the moment 1, with the safety factor, the size effect and the stress concentration."""
+        slope = 0.5 * np.diff(D) / np.diff(z)
+        before, after = np.maximum(self.node - 1, 0), np.minimum(self.node, len(t) - 1)
+        wall, d = t[self.wall], D[self.node]
+        other = np.where(self.wall == self.node, t[before], t[after])
+        other = np.where(self.joint, other, wall)
+        kink = np.where(self.joint, slope[after] - slope[before], 0.0)
+        peak = welds.wall_factor(d, wall, other, self.options["misalignment"]) + welds.cone_factor(d, wall, other, kink) - 1.0
+        size = np.ones_like(wall)
+        for curve, at in self._curves(z):
+            size[at] = curve.size_factor(wall[at])
+        return self.options["gamma"] * size * peak * d / 2 / (np.pi / 64 * (d**4 - (d - 2 * wall) ** 4))
+
+    def _seconds(self, V_mean, weibull_k, V_in, V_out, lifetime):
+        p = bin_probabilities(self.options["speeds"], V_in, V_out, V_mean, weibull_k)
+        return p, p * lifetime * 365.25 * 86400
+
+    def _moments(self, inputs, factor):
+        M = inputs["moment_spectral"][self.node][:, : len(self.options["speeds"])]
+        return np.moveaxis(M, (3, 1), (0, 1)) * factor[:, None] ** 2  # (order, case, place, direction)
 
     def compute(self, inputs, outputs):
-        m = self.options["slope"]
-        p, by_moment, limit, _, total = self._values(inputs)
-        outputs["probability"] = p
-        outputs["stress_range"] = s = np.where(np.real(total) > 0, np.where(np.real(total) > 0, total, 1.0) ** (1 / m), 0.0) * by_moment[:, None]
-        outputs["constr_fatigue"] = u = s / limit[:, None]
-        outputs["damage"] = u**m
+        outputs["probability"], seconds = self._seconds(*(inputs[k][0] for k in self.TIME))
+        outputs["stress_factor"] = factor = self._factor(*(inputs[k] for k in self.SHAPE))
+        m = self._moments(inputs, factor)
+        for curve, at in self._curves(inputs["z"]):
+            outputs["constr_fatigue"][at] = curve.utilization(m[:, :, at], seconds)
+            outputs["damage"][at] = np.tensordot(seconds, curve.damage(m[:, :, at]), 1)
 
     def compute_partials(self, inputs, partials):
-        m = self.options["slope"]
-        p, by_moment, limit, M, total = self._values(inputs)
-        safe = np.where(total > 0, total, 1.0)
-        d = (np.where(total > 0, safe ** (1 / m - 1), 0.0)[:, None, :] * p[None, :, None] * M ** (m - 1)) * by_moment[:, None, None]
-        u = np.where(total > 0, safe ** (1 / m), 0.0) * (by_moment / limit)[:, None]
-        partials["stress_range", "moment_del"] = d.ravel()
-        partials["constr_fatigue", "moment_del"] = (d / limit[:, None, None]).ravel()
-        partials["damage", "moment_del"] = (m * u[:, None, :] ** (m - 1) * d / limit[:, None, None]).ravel()
+        time, shape = [inputs[k][0] for k in self.TIME], [inputs[k] for k in self.SHAPE]
+        factor, (_, seconds) = self._factor(*shape), self._seconds(*time)
+        m = self._moments(inputs, factor)
+        by_m = {k: np.zeros(m.shape) for k in ("constr_fatigue", "damage")}
+        by_s = {k: np.zeros(m.shape[1:]) for k in by_m}
+        for curve, at in self._curves(inputs["z"]):
+            _, by_m["constr_fatigue"][:, :, at], by_s["constr_fatigue"][:, at] = curve.utilization(m[:, :, at], seconds, derivatives=True)
+            by_s["damage"][:, at], J = curve.damage_derivatives(m[:, :, at])
+            by_m["damage"][:, :, at] = seconds[:, None, None] * J
+        for of in by_m:
+            by_factor = 2 * np.sum(by_m[of] * m, axis=(0, 1)) / factor[:, None]
+            partials[of, "moment_spectral"] = np.moveaxis(by_m[of] * factor[:, None] ** 2, (0, 1), (3, 1)).ravel()
+            for k, name in enumerate(self.SHAPE):
+                d = np.empty((len(factor), len(shape[k])))
+                for j in range(d.shape[1]):
+                    x = [v.astype(complex) for v in shape]
+                    x[k][j] += 1j * STEP
+                    d[:, j] = np.imag(self._factor(*x)) / STEP
+                partials["stress_factor", name] = d
+                partials[of, name] = (by_factor[:, :, None] * d[:, None, :]).reshape(-1, d.shape[1])
+            for k, name in enumerate(self.TIME):
+                x = [v + 1j * STEP * (i == k) for i, v in enumerate(time)]
+                dp, ds = (np.imag(v) / STEP for v in self._seconds(*x))
+                if name != "lifetime":
+                    partials["probability", name] = dp
+                partials[of, name] = np.tensordot(ds, by_s[of], 1).ravel()
 
 
 class RAWT(om.Group):
@@ -516,12 +552,12 @@ class RAWT(om.Group):
         self.add_subsystem(
             "fatigue",
             TubeFatigue(
-                layout=L, speeds=[c.wind_speed for c in cases[:n_fatigue]], n_case=len(cases), slope=own["sn_slope"],
-                category=own["detail_category"] * 1e6, gamma=module["gamma_fatigue"], size_effect=own["size_effect"],
+                layout=L, speeds=[c.wind_speed for c in cases[:n_fatigue]], n_case=len(cases), weld_class=own["weld_class"],
+                water=own["water_environment"] if L.monopile else None, misalignment=own["misalignment"], gamma=module["gamma_fatigue"],
             ),
-            promotes=["outer_diameter", "thickness", "V_mean", "weibull_k", "V_in", "V_out", "lifetime", "constr_fatigue", "damage"],
+            promotes=["z", "outer_diameter", "thickness", "V_mean", "weibull_k", "V_in", "V_out", "lifetime", "constr_fatigue", "damage"],
         )  # fmt: skip
-        self.connect("loads.moment_del", "fatigue.moment_del")
+        self.connect("loads.moment_spectral", "fatigue.moment_spectral")
         self.add_subsystem(
             "post",
             CylinderPostFrame(modeling_options=module, n_dlc=len(cases), n_full=L.n_full),

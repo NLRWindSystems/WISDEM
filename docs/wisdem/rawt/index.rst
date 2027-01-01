@@ -31,14 +31,29 @@ The folder ``examples/20_tower_fatigue`` has an optimization of a tower with the
 Fatigue
 -------
 
-Each wind speed counts with its share of the time, from the Weibull distribution at the site. The damage equivalent moments of all load cases are added with Miner's rule. The S-N curve has one slope :math:`m`, and goes through the detail category :math:`\Delta\sigma_C` at 2 million cycles:
+The circumferential welds of tower and monopile are checked with the recommended practice DNVGL-RP-C203 (2016). Its S-N curves have two slopes, 3 for large and 5 for small stress ranges:
 
 .. math::
 
-    \frac{\gamma\,\Delta\sigma}{\Delta\sigma_C\,k_s} \left(\frac{N}{2\cdot 10^6}\right)^{1/m} \le 1,
-    \qquad k_s = \min\left(1, \left(\frac{25\,\mathrm{mm}}{t}\right)^{0.2}\right)
+    \log N = \log \bar a - m \log\left(\Delta\sigma \left(\frac{t}{25\,\mathrm{mm}}\right)^k\right)
 
-:math:`N` is the number of seconds in the lifetime, since :math:`\Delta\sigma` is the range for one cycle per second. :math:`\gamma` is ``gamma_fatigue`` of TowerSE, or of FixedBottomSE for a monopile and its tower. It acts on the stress: a factor of 1.265 is one of 2.6 on the life for :math:`m = 4`. The left side is ``constr_fatigue``, and its power :math:`m` is ``damage``. Fore-aft and side-side are separate. The S-N data of the turbine file are not used, because they are not those of welds.
+with :math:`t` not below 25 mm. The option ``weld_class`` is the class of the weld: ``D`` (the default) for a butt weld from both sides that is made in a workshop, or ``E`` if it is made on site. They allow 90 and 80 MPa for 2 million cycles. Welds of a monopile below the surface of the water use the curves for sea water, where ``water_environment`` tells if there is cathodic protection (``seawater``, the default) or not (``corrosion``). The S-N data of the turbine file are not used, because they are not those of welds.
+
+The stress range is that of bending times these factors:
+
+- ``gamma_fatigue`` of TowerSE, or of FixedBottomSE for a monopile and its tower. DNV has a factor on the life instead. A factor of 1.265 on the stress is one of 2.0 on the life for the slope 3, and of 3.2 for the slope 5.
+- the size effect of the curve
+- a stress concentration where the thickness of the wall changes, for walls that are flush on the outside, equation (3.3.5) of DNVGL-RP-C203. A step of 10% in the thickness makes the stress in the thinner wall about 14% larger.
+- a stress concentration where the slope of the wall changes, equations (3.3.12) and (3.3.13). A kink of half a degree makes it about 10% larger.
+
+The last two do not apply to the flange between monopile and tower. Misalignment by the fabrication is part of the S-N curves up to 5% of the thickness, and ``misalignment`` can be set to a larger value.
+
+Each wind speed counts with its share of the time, from the Weibull distribution at the site. The damage of a random stress follows from Dirlik's distribution of the stress ranges, and is added for all load cases with Miner's rule. ``rawt.damage`` is the damage in the lifetime. ``rawt.constr_fatigue`` is the stress divided by the one that causes failure at the end of the lifetime, which changes more evenly with the design. Both have the limit 1. Fore-aft and side-side are separate.
+
+Static checks for buckling
+--------------------------
+
+The constraints for global and shell buckling use the method of TowerSE or FixedBottomSE, see ``buckling_method`` there. With ``dnvgl`` it is DNVGL-RP-C202: the local strength in column buckling has the hoop stress alone for shells without stiffeners, equations (3.8.8) to (3.8.11), and the length is that above the sea floor, as a cantilever.
 
 Limits of the method
 --------------------

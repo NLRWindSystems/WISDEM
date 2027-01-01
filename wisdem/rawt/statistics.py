@@ -10,24 +10,33 @@ ORDERS = (0, 1, 2, 4)
 EULER = 0.5772156649015329
 
 
+def _shape(m):
+    """Peaks per second, and D1, Q, D2, R, D3 of Dirlik's distribution of ranges.
+
+    With the range over 2 sqrt(m0), D1 is the share of an exponential distribution with the mean Q, and D2 and D3 are those of Rayleigh distributions with the
+    sizes R and 1.  If all energy is at one frequency, only the last one is left.  Works for complex moments.
+    """
+    m0, m1, m2, m4 = m
+    g = m2 / np.sqrt(m0 * m4)
+    narrow = np.real(g) > 1 - 1e-6
+    with np.errstate(all="ignore"):
+        x = m1 / m0 * np.sqrt(m2 / m4)
+        D1 = 2 * (x - g**2) / (1 + g**2)
+        R = (g - x - D1**2) / (1 - g - D1 + D1**2)
+        D2 = (1 - g - D1 + D1**2) / (1 - R)
+        D3 = 1 - D1 - D2
+        Q = 1.25 * (g - D3 - D2 * R) / D1
+        size = np.where(np.real(R) < 0, -R, R)
+        peaks = np.where(narrow, np.sqrt(m2 / m0), np.sqrt(m4 / m2))
+    at = lambda v, other: np.where(narrow, other, v)
+    return peaks, at(D1, 0.0), at(Q, 1.0), at(D2, 0.0), at(size, 1.0), at(D3, 1.0)
+
+
 def _dirlik(m, k):
     """log of the mean of (range^k) per second from Dirlik's formula.  Works for complex moments."""
-    m0, m1, m2, m4 = m
-    peaks = np.sqrt(m4 / m2)
-    x = m1 / m0 * np.sqrt(m2 / m4)
-    g = m2 / np.sqrt(m0 * m4)
-    D1 = 2 * (x - g**2) / (1 + g**2)
-    R = (g - x - D1**2) / (1 - g - D1 + D1**2)
-    D2 = (1 - g - D1 + D1**2) / (1 - R)
-    D3 = 1 - D1 - D2
-    Q = 1.25 * (g - D3 - D2 * R) / D1
-    terms = D1 * Q**k * gamma(1 + k) + 2 ** (k / 2) * gamma(1 + k / 2) * (D2 * (R**2) ** (k / 2) + D3)
-    return np.log(peaks * terms) + 0.5 * k * np.log(4 * m0)
-
-
-def _narrow(m, k):
-    """The same for a response with a narrow band."""
-    return 0.5 * np.log(m[2] / m[0]) + 0.5 * k * np.log(8 * m[0]) + np.log(gamma(1 + k / 2))
+    peaks, D1, Q, D2, R, D3 = _shape(m)
+    terms = D1 * Q**k * gamma(1 + k) + 2 ** (k / 2) * gamma(1 + k / 2) * (D2 * R**k + D3)
+    return np.log(peaks * terms) + 0.5 * k * np.log(4 * m[0])
 
 
 def damage_equivalent(m, k, frequency=1.0, derivatives=False):
@@ -49,13 +58,9 @@ def damage_equivalent(m, k, frequency=1.0, derivatives=False):
     m = m.reshape(4, -1)
     still = m[0] <= 0
     safe = np.where(still, np.array([1.0, 1.0, 1.1, 2.0])[:, None], m)
-    # Dirlik's formula has no value if all energy is at one frequency
-    narrow = safe[2] / np.sqrt(safe[0] * safe[3]) > 1 - 1e-6
 
     def value(y):
-        with np.errstate(all="ignore"):
-            a = np.where(narrow, _narrow(y, k), _dirlik(y, k))
-        return np.exp((a - np.log(frequency)) / k)
+        return np.exp((_dirlik(y, k) - np.log(frequency)) / k)
 
     d = np.where(still, 0.0, value(safe)).reshape(shape[1:])
     if not derivatives:

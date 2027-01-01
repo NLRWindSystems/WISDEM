@@ -15,8 +15,7 @@ WISDEM:
     RAWT:                     # response to turbulent wind in the frequency domain
         flag: True
         wind_speeds: [5., 8., 12., 15., 19., 23.]  # not up to 1 m/s above rated
-        detail_category: 80.  # MPa for 2 million cycles, of the circumferential welds
-        sn_slope: 4.
+        weld_class: D         # of the circumferential welds, in DNVGL-RP-C203
         damping: 0.01         # of the structure
     BOS:
         flag: True

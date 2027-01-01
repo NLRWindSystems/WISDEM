@@ -451,24 +451,23 @@ properties:
                                     maximum: 30.0
                                     unit: s
                                     description: Peak period of the waves
-                    detail_category:
+                    weld_class:
+                        type: string
+                        enum: [B1, B2, C, C1, C2, D, E, F, F1, F3, G, W1, W2, W3]
+                        default: D
+                        description: Class of the circumferential welds of tower and monopile in DNVGL-RP-C203, which gives an S-N curve with two slopes. D is a butt weld from both sides that is made lying flat in a workshop, E one that is made on site, F3 one from one side, and C1 one that is ground flush. The S-N data of the turbine file are not used, because they are not those of welds
+                    water_environment:
+                        type: string
+                        enum: [seawater, corrosion, air]
+                        default: seawater
+                        description: S-N curves for the welds of a monopile below the surface of the water. In sea water with cathodic protection, in sea water without it (free corrosion), or those in air, which are also used above the water
+                    misalignment:
                         type: number
-                        default: 80.0
-                        minimum: 20.0
-                        maximum: 200.0
-                        unit: MPa
-                        description: Fatigue strength of the circumferential welds of tower and monopile, the stress range for 2 million cycles, such as the detail categories of EN 1993-1-9. The S-N data of the turbine file are not used, because they are not those of welds
-                    sn_slope:
-                        type: number
-                        default: 4.0
-                        minimum: 2.0
-                        maximum: 6.0
+                        default: 0.05
+                        minimum: 0.0
+                        maximum: 0.5
                         unit: none
-                        description: Slope of the S-N curve, for all stress ranges. The value 4 is between the slopes 3 and 5 of EN 1993-1-9
-                    size_effect:
-                        type: boolean
-                        default: True
-                        description: Lower fatigue strength of walls that are thicker than 25 mm, by (25 mm / thickness)^0.2
+                        description: Offset of the middle of two walls at a weld by the fabrication, as a fraction of the thickness. The S-N curves already have 0.05 of it. Steps of the wall thickness and kinks of the surface count in any case
                     damping:
                         type: [number, array]
                         default: 0.01

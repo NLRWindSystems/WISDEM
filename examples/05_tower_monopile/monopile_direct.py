@@ -53,7 +53,7 @@ modeling_options["WISDEM"]["FixedBottomSE"]["gamma_f"] = 1.3
 modeling_options["WISDEM"]["FixedBottomSE"]["gamma_m"] = 1.2
 modeling_options["WISDEM"]["FixedBottomSE"]["gamma_n"] = 1.0
 modeling_options["WISDEM"]["FixedBottomSE"]["gamma_b"] = 1.1
-modeling_options["WISDEM"]["FixedBottomSE"]["gamma_fatigue"] = 1.35 * 1.3 * 1.0
+modeling_options["WISDEM"]["FixedBottomSE"]["gamma_fatigue"] = 1.265
 
 # Frame3DD options
 modeling_options["WISDEM"]["FixedBottomSE"]["frame3dd"] = {}

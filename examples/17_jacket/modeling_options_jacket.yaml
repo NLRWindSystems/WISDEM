@@ -14,7 +14,7 @@ WISDEM:
         gamma_m: 1.3     # Safety factor for material properties
         gamma_n: 1.0     # Safety factor for ...
         gamma_b: 1.1     # Safety factor for ...
-        gamma_fatigue: 1.755  # Safety factor for fatigue loads
+        gamma_fatigue: 1.265  # Safety factor on the stress range for fatigue
         buckling_method: dnvgl # Buckling code type [eurocode or dnvgl]
         buckling_length: 15    # Buckling parameter
         frame3dd:
@@ -28,7 +28,7 @@ WISDEM:
         gamma_m: 1.3     # Safety factor for material properties
         gamma_n: 1.0     # Safety factor for ...
         gamma_b: 1.1     # Safety factor for ...
-        gamma_fatigue: 1.755  # Safety factor for fatigue loads
+        gamma_fatigue: 1.265  # Safety factor on the stress range for fatigue
         buckling_method: dnvgl # Buckling code type [eurocode or dnvgl]
         buckling_length: 15    # Buckling parameter
         save_truss_figures: False

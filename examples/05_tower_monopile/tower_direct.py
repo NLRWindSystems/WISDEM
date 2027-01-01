@@ -43,7 +43,7 @@ modeling_options["WISDEM"]["TowerSE"]["gamma_f"] = 1.35
 modeling_options["WISDEM"]["TowerSE"]["gamma_m"] = 1.3
 modeling_options["WISDEM"]["TowerSE"]["gamma_n"] = 1.0
 modeling_options["WISDEM"]["TowerSE"]["gamma_b"] = 1.1
-modeling_options["WISDEM"]["TowerSE"]["gamma_fatigue"] = 1.35 * 1.3 * 1.0
+modeling_options["WISDEM"]["TowerSE"]["gamma_fatigue"] = 1.265
 
 # Frame3DD options
 modeling_options["WISDEM"]["TowerSE"]["frame3dd"] = {}

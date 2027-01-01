@@ -1185,7 +1185,7 @@ properties:
                     fatigue: &rawtfat
                         type: object
                         default: {}
-                        description: Enforce the fatigue life of the circumferential welds in all load cases together, with the detail category of the RAWT options and the safety factor gamma_fatigue. Needs the module RAWT
+                        description: Enforce the fatigue life of the circumferential welds in all load cases together, with the S-N curves of DNVGL-RP-C203, the class of the RAWT options and the safety factor gamma_fatigue. The constraint is the stress over the one that causes failure at the end of the lifetime. Needs the module RAWT
                         properties:
                             flag: *flag
                     dynamic_stress: &rawtstress

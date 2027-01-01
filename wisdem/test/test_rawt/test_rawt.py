@@ -11,6 +11,7 @@ import openmdao.api as om
 import yaml
 from openmdao.utils.assert_utils import assert_check_partials
 
+from wisdem.rawt import welds
 from wisdem.glue_code.runWISDEM import run_wisdem
 from wisdem.rawt.integration import TubeFatigue, bin_probabilities, load_cases
 
@@ -31,7 +32,8 @@ def fatigue(**options):
     p.setup(force_alloc_complex=True)
     p["outer_diameter"] = np.linspace(8.0, 5.0, 7)
     p["thickness"] = np.repeat([0.06, 0.03, 0.02], 2)
-    p["moment_del"] = 1e7 * (2 + np.cos(np.arange(6 * 4 * 2))).reshape(6, 4, 2)
+    p["z"] = [-30.0, -15.0, 5.0, 25.0, 45.0, 65.0, 80.0]
+    p["moment_spectral"] = (1e7 * (2 + np.cos(np.arange(6 * 4 * 2))).reshape(6, 4, 2, 1)) ** 2 * [1.0, 0.3, 0.15, 0.12]
     p["V_mean"] = 8.5
     p.run_model()
     return p
@@ -59,28 +61,40 @@ class TestParts(unittest.TestCase):
             load_cases({**OPTIONS, "wave_heights": [1.0]}, "B", True)
 
     def test_fatigue_by_hand(self):
-        p = fatigue(slope=4.0, category=80e6, gamma=1.265)
+        p = fatigue(gamma=1.1)
         share = bin_probabilities([6.0, 11.0, 18.0], 3.0, 25.0, 8.5, 2.0)
-        D, t, cycles = p["outer_diameter"], p["thickness"], p["lifetime"][0] * 365.25 * 86400
-        # the lower end of the first section, and the upper end of the second one
-        for row, node, wall in ((0, 0, 0), (4, 4, 2)):
+        z, D, t, seconds = p["z"], p["outer_diameter"], p["thickness"], share * p["lifetime"][0] * 365.25 * 86400
+        kink = lambda i: 0.5 * ((D[i + 1] - D[i]) / (z[i + 1] - z[i]) - (D[i] - D[i - 1]) / (z[i] - z[i - 1]))
+        # Lower end of the pile, upper end of it with the flange of the tower, and both sides of the weld in the tower: 60, 30 and 20 mm
+        for row, node, wall, other, where in ((0, 0, 0, 0, "seawater"), (3, 2, 0, 0, "air"), (4, 4, 2, 4, "air"), (2, 4, 4, 2, "air")):
+            curve = welds.Curve.dnv("D", where)
             I = np.pi / 64 * (D[node] ** 4 - (D[node] - 2 * t[wall]) ** 4)
-            stress = p["moment_del"][node, :3, 1] * D[node] / 2 / I
-            allowed = 80e6 * (0.025 / t[wall]) ** 0.2
-            damage = np.sum(share * cycles / 2e6 * (1.265 * stress / allowed) ** 4)
-            np.testing.assert_allclose(p["damage"][row, 1], damage, rtol=1e-10)
-            np.testing.assert_allclose(p["constr_fatigue"][row, 1], damage**0.25, rtol=1e-10)
-        # no size effect below 25 mm
-        thin = fatigue(size_effect=False, gamma=1.265)
-        ratio = p["constr_fatigue"] / thin["constr_fatigue"]
-        np.testing.assert_allclose(ratio[2], 1.0)
-        np.testing.assert_allclose(ratio[0], (0.06 / 0.025) ** 0.2)
+            peak = welds.wall_factor(D[node], t[wall], t[other]) + welds.cone_factor(D[node], t[wall], t[other], kink(4) if node == 4 else 0.0) - 1.0
+            factor = 1.1 * max(t[wall] / 0.025, 1.0) ** 0.2 * peak * D[node] / 2 / I
+            np.testing.assert_allclose(p["stress_factor"][row], factor)
+            damage = lambda u: np.sum(seconds * curve.damage(p["moment_spectral"][node, :3, 1].T * (factor / u) ** 2))
+            np.testing.assert_allclose(p["damage"][row, 1], damage(1.0), rtol=1e-10)
+            np.testing.assert_allclose(damage(p["constr_fatigue"][row, 1]), 1.0, rtol=1e-9)
+        self.assertGreater(p["stress_factor"][2] * 1.5, p["stress_factor"][4])
+        # steel without protection fails earlier, and land has no water
+        self.assertGreater(fatigue(water="corrosion")["damage"][0, 0], fatigue()["damage"][0, 0])
+        self.assertLess(fatigue(water=None)["damage"][0, 0], fatigue()["damage"][0, 0])
 
     def test_fatigue_partials(self):
-        p = fatigue()
-        p["moment_del"][2] = 0.0  # no load, as below the sea floor
+        """Against central differences, since incomplete gamma functions take no complex numbers.  Pairs that are not declared must be zero."""
+        for options in ({}, dict(weld_class="C1", water="corrosion", misalignment=0.1)):
+            p = fatigue(**options)
+            p["outer_diameter"] = [8.0, 8.0, 7.9, 7.0, 6.2, 5.8, 5.0]
+            p.run_model()
+            data = p.check_partials(method="fd", form="central", step=1e-5, step_calc="rel_avg", compact_print=True, out_stream=None)
+            for (of, wrt), x in data["c"].items():
+                size = np.abs(x["J_fd"]).max()
+                np.testing.assert_allclose(x.get("J_fwd", 0.0) + 0.0 * x["J_fd"], x["J_fd"], atol=1e-5 * size + 1e-30, err_msg=of + " " + wrt)
+        p["moment_spectral"][2] = 0.0  # no load, as below the sea floor
         p.run_model()
-        assert_check_partials(p.check_partials(method="cs", compact_print=True, out_stream=None), atol=1e-4, rtol=1e-6)
+        J = p.compute_totals(["constr_fatigue", "damage"], ["moment_spectral", "thickness"])
+        self.assertTrue(np.all(p["constr_fatigue"][[1, 3]] == 0.0))
+        self.assertTrue(all(np.all(np.isfinite(x)) for x in J.values()))
 
     def test_same_as_rawt(self):
         """The method is a copy of the repository RAWT, which stays its source.  Skipped if that is not next to WISDEM."""

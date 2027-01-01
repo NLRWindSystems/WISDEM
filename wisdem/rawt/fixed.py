@@ -181,6 +181,7 @@ class Fixed:
 
         - moment_mean, moment_std, moment_del, moment_max (Nm): bending moments at `heights`, (case, height, 2), about y (fore-aft) and x
           (side-side).  moment_max is the expected largest size during `duration`.
+        - moment_spectral ((Nm)^2 Hz^n): moments of the spectrum of these for the orders n = 0, 1, 2 and 4, (case, height, 2, order)
         - axial_mean (N): static axial force at `heights`, (case, height), positive for tension
         - motion_std (case, 7): see `Response.MOTIONS`, and acceleration_max (case, 2) at the top (m/s^2)
         - speed_max (case,): expected largest speed of the rotor during `duration` (rad/s)
@@ -189,7 +190,7 @@ class Fixed:
         """
         if self._result is not None:
             return self._result
-        out = {k: [] for k in ("moment_mean", "moment_std", "moment_del", "moment_max", "motion_std", "acceleration_max", "speed_max", "axial_mean", "frequency")}
+        out = {k: [] for k in ("moment_mean", "moment_std", "moment_del", "moment_max", "moment_spectral", "motion_std", "acceleration_max", "speed_max", "axial_mean", "frequency")}
         self._parts = []
         for q in range(len(self.operations)):
             part = self._solve(q)
@@ -201,6 +202,7 @@ class Fixed:
             out["moment_std"].append(std)
             out["moment_del"].append(statistics.damage_equivalent(m, self.slope).reshape(-1, 2))
             out["moment_max"].append(np.abs(mean) + std * statistics.peak_factor(m, self.duration).reshape(-1, 2))
+            out["moment_spectral"].append(m.T.reshape(-1, 2, 4))
             out["motion_std"].append(np.sqrt(np.maximum(mm[0], 0)))
             largest = np.sqrt(np.maximum(mm[0], 0)) * statistics.peak_factor(mm, self.duration)
             out["acceleration_max"].append(largest[2:4])
@@ -214,16 +216,19 @@ class Fixed:
         self._result = res
         return res
 
-    def derivatives(self, of=("moment_del", "moment_max", "motion_std"), cases=None):
-        """Derivatives {(of, input): array (case, ..., input)} of results of `run`, with the inputs of `design`."""
+    def derivatives(self, of=("moment_del", "moment_max", "motion_std"), cases=None, places=None):
+        """Derivatives {(of, input): array (case, ..., input)} of results of `run`, with the inputs of `design`.
+
+        places : numbers of the `heights` where those of moment_spectral are needed, which take a large part of the time.  Zero at the other ones
+        """
         res = self.run()
         J = {o: np.zeros(res[o].shape + (self._size() + self._later(),)) for o in of}
         for q in range(len(self.operations)) if cases is None else cases:
-            self._add_derivatives(J, q, of, res)
+            self._add_derivatives(J, q, of, res, places)
         J = self._finish(J)
         return {(o, i): x for o in of for i, x in self._split(J[o]).items()}
 
-    def _add_derivatives(self, J, q, of, res):
+    def _add_derivatives(self, J, q, of, res, places=None):
         """Set the rows of a load case in the derivatives of results."""
         T = self.tower
         part = self._parts[q] or self._solve(q)
@@ -245,6 +250,12 @@ class Fixed:
                     W = np.outer(r.Phi[:, i], r.Phi[:, i]) / (8 * np.pi**2 * f)
                     items.append(({"case{}.stiffness".format(q): W, "case{}.mass_matrix".format(q): -W * (2 * np.pi * f) ** 2}, {}, None))
                 J[o][q] = self._rows(q, items, response=r)
+            elif o == "moment_spectral":
+                for i in range(len(m)):
+                    seeds = np.zeros_like(m)
+                    seeds.reshape(4, -1, 2)[i, slice(None) if places is None else places] = 1.0
+                    rows = self._rows(q, r.adjoint(h, y, v, seeds, True), response=r)
+                    J[o][q][:, :, i] = rows.reshape(J[o][q][:, :, i].shape)
             elif self._more_derivatives(o, q, J[o]):
                 pass
             else:
