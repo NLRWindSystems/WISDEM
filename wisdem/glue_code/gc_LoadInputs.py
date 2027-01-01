@@ -130,8 +130,8 @@ class WindTurbineOntologyPython(object):
         # Response of the whole turbine
         flags["rawt"] = bool(self.modeling_options["WISDEM"]["RAWT"]["flag"])
         if flags["rawt"]:
-            if flags["floating"] or flags["jacket"]:
-                raise NotImplementedError("RAWT is only connected for turbines on land and on monopiles")
+            if flags["jacket"]:
+                raise NotImplementedError("RAWT has no jackets")
             missing = [j for i, j in (("blade", "RotorSE"), ("drivetrain", "DriveSE"), ("tower", "TowerSE"), ("control", "control in the turbine file")) if not flags[i]]
             if missing:
                 raise ValueError("RAWT needs " + ", ".join(missing))

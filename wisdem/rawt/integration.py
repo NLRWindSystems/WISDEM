@@ -1,7 +1,7 @@
 """Response of the whole turbine to turbulent wind and waves in WISDEM, with RAWT.
 
 The other files of this folder are a copy of https://github.com/gbarter/RAWT, which stays the source of the method: change them there.
-This file belongs to WISDEM.  It makes the turbine for RAWT from the variables of WISDEM, and compares its results with limits.
+This file and platform_inputs.py belong to WISDEM.  It makes the turbine for RAWT from the variables of WISDEM, and compares its results with limits.
 """
 
 import numpy as np
@@ -15,13 +15,17 @@ from wisdem.commonse.turbine_constraints import TipDeflectionConstraint
 from wisdem.drivetrainse.load_factors import PLACES
 
 from .fixed import Fixed
+from .aero import RotorModel
+from .floating import Floating
 from .inputs.windio import _control
 from . import welds
 from .fatigue import Detail, RotorFatigue
+from .platform_inputs import PlatformInputs, PlatformLimits
 from .turbine import Blade, BladeStructure, Case, Member, NacelleAssembly, Rotor, Site, Turbine, Waves
 from .wisdem import strain_factors
 
 RPM = np.pi / 30
+HIGH_PASS = 0.01042  # rad/s, corner of the filter of ROSCO for the slow motion of the nacelle
 LAMINATES = 4  # spar caps on the suction and pressure side, and the reinforcements of the trailing edge there
 
 # Sea states for a wind speed (m/s) if the options have none: significant height (m) and peak period (s), like those at a site in the North Sea
@@ -67,7 +71,8 @@ class Layout:
     def __init__(self, modeling_options):
         opt = modeling_options["WISDEM"]
         t = opt["TowerSE"]
-        self.monopile = bool(modeling_options["flags"]["monopile"])
+        self.monopile, self.floating = (bool(modeling_options["flags"][k]) for k in ("monopile", "floating"))
+        self.offshore = self.monopile or self.floating
         n_tower = get_nfull(t["n_height"], nref=t["n_refine"])
         nodes = np.arange(t["n_height"]) * t["n_refine"]
         self.n_pile = 0
@@ -82,10 +87,11 @@ class Layout:
 
 
 class TurbineLoads(MatrixFreeComponent):
-    """Loads and motions of a turbine on land or on a monopile in turbulent wind and waves, from RAWT.
+    """Loads and motions of a turbine on land, on a monopile or on a floating platform in turbulent wind and waves, from RAWT.
 
     The derivatives with respect to diameters, walls, and the mass of the rotor and nacelle are exact.  For all other inputs they are finite differences along
-    the direction of the design variable, with one more analysis for each design variable.  This needs the forward mode of OpenMDAO.
+    the direction of the design variable, with one more analysis for each design variable.  This needs the forward mode of OpenMDAO.  For a floating turbine this holds
+    for all inputs, since exact derivatives take longer than that.
 
     With the options blade_fatigue and drivetrain_fatigue there are also loads of blades and drivetrain.  Their changes with the tower, the pile, and the mass
     of the rotor and nacelle are small and left out.
@@ -113,13 +119,19 @@ class TurbineLoads(MatrixFreeComponent):
         largest acceleration of the top of the tower fore-aft and side-side
     overspeed : numpy array[n_case]
         largest speed of the rotor relative to rated speed
-    frequencies : numpy array[4], [Hz]
+    frequencies : numpy array[4], or [8] for a floating turbine, [Hz]
         of the tower with its support and the rotor, in the first load case
     blade_del, blade_mean : numpy array[n_case, 4, n_place]
         strain of both spar caps and both reinforcements of the trailing edge at the places along the blade: range that has the damage of all cycles if it comes once
         per second, and mean
     shaft_del, bedplate_del : numpy array[n_case, 2, n_place], [Pa]
         the same for stress, with both slopes of the S-N curve
+    platform_max : numpy array[n_case, 6]
+        largest surge, sway, heave (m), roll, pitch and yaw (rad) of a floating platform in 10 minutes, with the mean, at the still water line
+    tension_mean, tension_max : numpy array[n_case, n_lines], [N]
+        mean and largest tension of the mooring lines at the platform
+    fill : float
+        filled fraction of the spaces for variable ballast, or 0 if there are none
     tip_deflection : float, [m]
         largest one towards the tower in 10 minutes, in all load cases
     """
@@ -144,7 +156,7 @@ class TurbineLoads(MatrixFreeComponent):
         self.opt = own = opt["WISDEM"]["RAWT"]
         rotor = opt["WISDEM"]["RotorSE"]
         n, n_span, n_aoa, n_Re = self.layout.n_full, rotor["n_span"], rotor["n_aoa"], rotor["n_Re"]
-        self.cases, self.n_fatigue = load_cases(own, self.given["turbulence_class"], self.layout.monopile)
+        self.cases, self.n_fatigue = load_cases(own, self.given["turbulence_class"], self.layout.offshore)
         n_case = len(self.cases)
 
         add = self.add_input
@@ -192,10 +204,16 @@ class TurbineLoads(MatrixFreeComponent):
         add("rho_air", 1.225, units="kg/m**3")
         add("mu_air", 1.81e-5, units="kg/(m*s)")
         add("shear_exp", 0.2)
-        if self.layout.monopile:
+        if self.layout.offshore:
             add("rho_water", 1025.0, units="kg/m**3")
             add("water_depth", 0.0, units="m")
             add("transition_piece_mass", 0.0, units="kg")
+        self.platform, self.exact = None, self.EXACT
+        if self.layout.floating:
+            self.platform, self.exact = PlatformInputs(opt), ()
+            self.platform.add_inputs(self)
+            add("platform_pitch_period", 30.0, units="s")
+        if self.layout.monopile:
             add("gravity_foundation_mass", 0.0, units="kg")
             self.soil = opt["WISDEM"]["FixedBottomSE"]["soil_springs"]
             if self.soil:
@@ -214,7 +232,13 @@ class TurbineLoads(MatrixFreeComponent):
         out("cylinder_Mzz", np.zeros((n - 1, n_case)), units="N*m")
         out("acceleration", np.zeros((n_case, 2)), units="m/s**2")
         out("overspeed", np.zeros(n_case))
-        out("frequencies", np.zeros(4), units="Hz")
+        out("frequencies", np.zeros(8 if self.layout.floating else 4), units="Hz")
+        if self.platform:
+            n_lines = len(self.platform.mooring["line_ends"])
+            out("platform_max", np.zeros((n_case, 6)))
+            out("tension_mean", np.zeros((n_case, n_lines)), units="N")
+            out("tension_max", np.zeros((n_case, n_lines)), units="N")
+            out("fill", 0.0)
         if own["blade_fatigue"]:
             if not own["blade_shapes"]:
                 raise ValueError("RAWT: blade_fatigue needs blade_shapes of 1 or more")
@@ -288,17 +312,25 @@ class TurbineLoads(MatrixFreeComponent):
         if control is not None:
             control.fine_pitch = x["fine_pitch"][0]
 
+        if L.floating and control is not None and self.opt["nacelle_feedback"]:
+            control.float_kp = self.opt["nacelle_feedback_gain"]  # 0: see below
+            control.float_filter, control.float_damping, control.float_high_pass = 2 * np.pi / x["platform_pitch_period"][0], 1.0, HIGH_PASS
         nodes, foot, z = L.nodes, L.foot, x["z"]
         cd = np.where(x["tower_cd"] >= 0, x["tower_cd"], self.opt["tower_cd"])
         members = [self._tube(x, "tower", nodes[foot:], np.repeat(cd, 2)[1:-1], 1.0)]
         masses = [(m, np.array([0.0, 0.0, z[k]])) for m, k in zip(x["lumped_mass"], nodes[foot:]) if m != 0]
         site = Site(rho_air=x["rho_air"][0], mu_air=x["mu_air"][0], shear=x["shear_exp"][0], gravity=gravity)
-        transition = 0.0
+        transition, moorings = 0.0, None
+        if L.offshore:
+            site.depth, site.rho_water, transition = x["water_depth"][0], x["rho_water"][0], x["transition_piece_mass"][0]
+        if L.floating:
+            members += [self.platform.member(k, x) for k in range(len(self.platform.names))]
+            moorings = self.platform.moorings(x)
+            masses += self.platform.masses(x)
         if L.monopile:
             pile = nodes[: foot + 1]
             o = self.opt
             members.insert(0, self._tube(x, "monopile", pile, np.full(2 * foot, o["monopile_cd"]), o["monopile_ca"]))
-            site.depth, site.rho_water, transition = x["water_depth"][0], x["rho_water"][0], x["transition_piece_mass"][0]
             if self.soil:
                 fixed = self.options["modeling_options"]["WISDEM"]["FixedBottomSE"]
                 site.soil_shear_modulus, site.soil_poisson, site.soil_damping = x["G_soil"][0], x["nu_soil"][0], o["soil_damping"]
@@ -306,17 +338,23 @@ class TurbineLoads(MatrixFreeComponent):
             if x["gravity_foundation_mass"][0] > 0:
                 masses.append((x["gravity_foundation_mass"][0], np.array([0.0, 0.0, z[0]])))
         nacelle = self.nacelle(x["rna_mass"], x["rna_cm"], x["rna_I"])
-        return Turbine(
-            "WISDEM", "monopile" if L.monopile else "onshore", members, site, self.cases, rotor=rotor, control=control,
-            nacelle=NacelleAssembly(nacelle[0], nacelle[1:4], nacelle[4:]), transition_mass=transition, point_masses=masses, source="WISDEM")  # fmt: skip
+        out = Turbine(
+            "WISDEM", "floating" if L.floating else "monopile" if L.monopile else "onshore", members, site, self.cases, rotor=rotor, control=control,
+            nacelle=NacelleAssembly(nacelle[0], nacelle[1:4], nacelle[4:]), transition_mass=transition, point_masses=masses, mooring=moorings, source="WISDEM")  # fmt: skip
+        if L.floating and self.opt["platform_yaw_stiffness"]:
+            out.platform_stiffness = np.diag([0.0, 0.0, 0.0, 0.0, 0.0, self.opt["platform_yaw_stiffness"]])
+        if L.floating and control is not None and self.opt["nacelle_feedback"] and control.float_kp == 0:
+            control.float_kp = RotorModel(out, n_azimuth=12, tower_shadow=False).floating_gain(x["hub_height"][0])
+        return out
 
     def analysis(self, inputs, discrete_inputs):
         o = self.opt
         damping = o["damping"]
         damping = [tuple(x) for x in damping] if np.ndim(damping) == 2 else float(np.ravel(damping)[0])
-        return Fixed(
+        more = dict(panels=o["panel_method"], spacing=o["strip_length"]) if self.layout.floating else {}
+        return (Floating if self.layout.floating else Fixed)(
             self.turbine(inputs, discrete_inputs), damping=damping, n_elements=self.elements,
-            blade_shapes=o["blade_shapes"], multiples=o["multiples"])  # fmt: skip
+            blade_shapes=o["blade_shapes"], multiples=o["multiples"], **more)  # fmt: skip
 
     # ---- results ----
     def _maps(self, z, heights):
@@ -342,7 +380,10 @@ class TurbineLoads(MatrixFreeComponent):
         sign = np.sign(np.einsum("sh,hcd->scd", slope, np.moveaxis(now["moment_max"], 0, 1)))
         V = sign * np.einsum("sh,hcd->scd", slope, M)
         M = np.einsum("sh,hcd->scd", at, M)
-        return {
+        more = {}
+        if self.platform:
+            more = {k: res[k] for k in ("platform_max", "tension_mean", "tension_max")} | {"fill": res["fill"][:1] if "fill" in res else np.zeros(1)}
+        return more | {
             "moment_spectral": np.einsum("sh,chdn->scdn", at, res["moment_spectral"]),
             "cylinder_Fz": at @ res["axial_mean"].T,
             "cylinder_Vx": V[:, :, 0],
@@ -429,10 +470,10 @@ class TurbineLoads(MatrixFreeComponent):
         if self._state is None or self._state[0] != self._point(inputs):
             raise RuntimeError("{}: run the model before its derivatives".format(self.msginfo))
         a, now = self._state[1:]
-        exact = {k: v for k, v in direction.items() if k in self.EXACT}
+        exact = {k: v for k, v in direction.items() if k in self.exact}
         # without rounding errors of other components, such as in the average stiffness of a wall, since each step takes a whole analysis
         size = {k: np.max(np.abs(v)) / (np.max(np.abs(inputs[k])) or 1.0) for k, v in direction.items()}
-        other = {k: v for k, v in direction.items() if k not in self.EXACT and size[k] > 1e-12 * max(size.values())}
+        other = {k: v for k, v in direction.items() if k not in self.exact and size[k] > 1e-12 * max(size.values())}
         dy = {k: np.zeros_like(v) for k, v in now.items()}
         if exact:
             names, J = self._rawt_jacobian()
@@ -739,7 +780,7 @@ class RAWT(om.Group):
     def setup(self):
         opt = self.options["modeling_options"]
         own, L = opt["WISDEM"]["RAWT"], Layout(opt)
-        cases, n_fatigue = load_cases(own, opt["rawt"]["turbulence_class"], L.monopile)
+        cases, n_fatigue = load_cases(own, opt["rawt"]["turbulence_class"], L.offshore)
         module = opt["WISDEM"]["FixedBottomSE" if L.monopile else "TowerSE"]
         places = {}
         if own["drivetrain_fatigue"]:
@@ -769,6 +810,14 @@ class RAWT(om.Group):
             )  # fmt: skip
             for k in ["blade_del", "blade_mean"] * own["blade_fatigue"] + [k + "_del" for k in places]:
                 self.connect("loads." + k, "parts." + k)
+        if L.floating:
+            self.add_subsystem(
+                "platform",
+                PlatformLimits(n_lines=len(opt["mooring"]["line_ends"]), parked=[c.status == "parked" for c in cases], gamma=opt["WISDEM"]["FloatingSE"]["gamma_f"]),
+                promotes=["line_breaking_load", "water_depth", "max_surge_fraction", "operational_heel", "survival_heel", "platform_offset", "platform_heel", "constr_*"],
+            )  # fmt: skip
+            self.connect("loads.platform_max", "platform.platform_max")
+            self.connect("loads.tension_max", "platform.tension_max")
         if own["blade_fatigue"]:
             self.add_subsystem("clearance", TipDeflectionConstraint(modeling_options=opt), promotes_inputs=["tip_deflection"], promotes_outputs=["tip_deflection_ratio"])
         self.add_subsystem(

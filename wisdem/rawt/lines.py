@@ -134,6 +134,15 @@ class LineDynamics:
         self.b = b
         return self._full(sum(p["fairlead"].T @ Z @ p["fairlead"] for p, (Z, _) in zip(self.parts, self.solution)))
 
+    def tension(self, motion):
+        """Change of the tension at the fairlead of each line (w, line, source), for the motion (w, 6, source) of the platform at its origin, with the factors of the
+        last `stiffness`."""
+        out = []
+        for i, (p, (Z, _)) in enumerate(zip(self.parts, self.solution)):
+            still, along = self.lines.at_fairlead(i, self.X)
+            out.append(np.einsum("wb,bm,wms->ws", along @ still + np.einsum("a,wab->wb", along, self._full(Z)), p["fairlead"], motion, optimize=True))
+        return np.stack(out, axis=1)
+
     def derivatives(self):
         """Derivatives of the last `stiffness` at the coarse frequencies: by the factors b, (point * 4, w, 6, 6), and by the position X and the lines, (6 + 10 count, w, 6, 6)."""
         by_b = np.zeros((self.count, N_POINTS, 4, len(self.w), 6, 6), complex)

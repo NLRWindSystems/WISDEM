@@ -5,12 +5,12 @@ RAWT
 
 RAWT (Response Amplitude for Wind Turbines) gives the loads of a whole turbine in turbulent wind and waves in the frequency domain: fatigue, largest loads, and accelerations. TowerSE and FixedBottomSE check the tower and monopile with static loads in gusts. RAWT adds the checks that need the dynamic response, in a few seconds and with derivatives for optimizations.
 
-The module is a copy of the repository `RAWT <https://github.com/gbarter/RAWT>`_, where its theory and comparisons with OpenFAST are documented. Changes of the method belong there. Only ``wisdem/rawt/integration.py`` belongs to WISDEM.
+The module is a copy of the repository `RAWT <https://github.com/gbarter/RAWT>`_, where its theory and comparisons with OpenFAST are documented. Changes of the method belong there. Only ``integration.py`` and ``platform_inputs.py`` in ``wisdem/rawt`` belong to WISDEM.
 
 Use
 ---
 
-Set ``flag: True`` in the block ``RAWT`` of the modeling options. It needs RotorSE, DriveSE and TowerSE, and a turbine file with the gains of the controller. It works for upwind turbines on land and on monopiles. Jackets, floating turbines and downwind rotors are not connected yet.
+Set ``flag: True`` in the block ``RAWT`` of the modeling options. It needs RotorSE, DriveSE and TowerSE, and a turbine file with the gains of the controller. It works for upwind turbines on land, on monopiles and on floating platforms, which also need FloatingSE. Jackets and downwind rotors are not connected.
 
 These constraints in the analysis options use the results:
 
@@ -27,10 +27,13 @@ drivetrain   ``rotor_overspeed``           largest speed of the rotor relative t
 drivetrain   ``lss_fatigue``               life of the main shaft, with ``drivetrain_fatigue: True``
 drivetrain   ``bedplate_fatigue``          life of the bedplate, with ``drivetrain_fatigue: True``
 blade        ``fatigue``                   life of spar caps and trailing edge, with ``blade_fatigue: True``
+floating     ``dynamic_offset``            largest horizontal offset of the platform, relative to the depth of the water
+floating     ``dynamic_heel``              largest angle of the platform
+floating     ``dynamic_mooring_tension``   largest tension of each line with a safety factor, relative to its breaking load
 blade        ``dynamic_tip_deflection``    clearance to the tower in turbulent wind, with ``blade_fatigue: True``
 ===========  ============================  ==================================================================================
 
-The folder ``examples/20_tower_fatigue`` has an optimization of a tower with them. The results are in ``rawt.constr_fatigue``, ``rawt.damage``, ``rawt.constr_stress``, ``rawt.constr_global_buckling``, ``rawt.constr_shell_buckling``, ``rawt.acceleration``, ``rawt.overspeed``, ``rawt.constr_blade_fatigue``, ``rawt.constr_shaft_fatigue``, ``rawt.constr_bedplate_fatigue`` and ``rawt.tip_deflection_ratio``, with a column for each load case or direction.
+The folder ``examples/20_tower_fatigue`` has an optimization of a tower with them. The results are in ``rawt.constr_fatigue``, ``rawt.damage``, ``rawt.constr_stress``, ``rawt.constr_global_buckling``, ``rawt.constr_shell_buckling``, ``rawt.acceleration``, ``rawt.overspeed``, ``rawt.constr_blade_fatigue``, ``rawt.constr_shaft_fatigue``, ``rawt.constr_bedplate_fatigue``, ``rawt.constr_platform_offset``, ``rawt.constr_platform_heel``, ``rawt.constr_mooring_tension`` and ``rawt.tip_deflection_ratio``, with a column for each load case or direction.
 
 Fatigue
 -------
@@ -71,6 +74,20 @@ with the range :math:`R` and the mean :math:`M` of the strain. :math:`T` and :ma
 
 **Drivetrain.** The stress in main shaft and bedplate for each load at the hub is from DriveSE's own models (``drivese.lss_load2stress`` and ``drivese.bedplate_load2stress``). The S-N curves are those of DNVGL-RP-C203 in air for ``shaft_class`` (``C``) and ``bedplate_class`` (``D``), with ``gamma_fatigue`` of the block ``RAWT`` on the stress. Stress concentrations at shoulders and bearing seats are not in DriveSE's models, so choose a lower class for them. Bearings and gears are not checked, and starts, stops and faults are left out although they matter for drivetrains.
 
+Floating platforms
+------------------
+
+The platform is a rigid body with the members, ballast and moorings of FloatingSE, and the tower bends on top of it. For the VolturnUS-S with the IEA 15 MW turbine, the masses and the displacement are those of FloatingSE, and the periods agree within 2%. Parts of members inside of other members do not count twice. Variable ballast without a given volume is filled until the platform floats at its draft.
+
+- **Waves.** Strip theory with diffraction is the default. It misses a part of the loads in waves on large pontoons and columns. ``panel_method: True`` uses pyHAMS 2 instead, which has to be installed. ``member_end_cd`` and ``member_end_ca`` are the coefficients for the ends of members. Slow drift by forces of second order is left out, so offsets and tensions in storms are too small.
+- **Moorings.** ``rawt.loads.tension_max`` is the largest tension at the fairleads in 10 minutes, with the inertia and the drag of the lines. In OpenFAST with MoorDyn the mean tensions of the VolturnUS-S were within 2% of it and the largest within 4%. Each line goes straight from an anchor to the platform. Lines that go slack or snap are not covered.
+- **Controller.** The pitch control of a turbine on land can excite the pitch motion of a platform. ROSCO avoids this with a feedback of the motion of the nacelle (``Fl_Mode``), but turbine files have no values for it. With ``nacelle_feedback: True`` (the default) RAWT sets it by the tuning rule of ROSCO. For the VolturnUS-S the gain is -9.4 s, and -9.2 s in its OpenFAST model. ``nacelle_feedback_gain`` sets another one.
+- **Unstable platforms.** RAWT warns if the platform is unstable with its controller, and gives the negative damping ratio. The results of this load case then have no meaning. The gains for the speed of the rotor in the turbine file have to be those for the floating turbine: the examples with the NREL 5 MW turbine have the gains for land, and are unstable at some wind speeds above rated.
+- **Yaw.** Lines that branch into a bridle (crowfoot) add yaw stiffness, which turbine files cannot describe. Set it with ``platform_yaw_stiffness``. Without it, yaw and roll of the OC3 spar have the same period, and the spar is unstable at most wind speeds.
+- **Close to rated wind speed** the load cases of floating turbines are not split between torque and pitch control, unlike those of other turbines. The loads are then on the high side.
+
+Members with a mass given by hand (``mass_user``) give an error message. The inertia of rigid bodies about their own center is left out. All derivatives need one more analysis for each design variable, of 5 to 30 seconds with four wind speeds.
+
 Static checks for buckling
 --------------------------
 
@@ -88,4 +105,4 @@ Limits of the method
 Derivatives
 -----------
 
-Derivatives for walls and diameters, and the mass of the rotor and nacelle, are exact. They leave out how the diameter of the tower changes its shadow on the rotor, up to 3% of the derivative of fatigue on land. Every other design variable, such as the chord or twist of the blade or the height of the tower, needs one more analysis for its derivatives. The derivatives of blade and drivetrain results with respect to tower, pile and mass of the nacelle are left out: a tower wall that is 10% thicker changes these results by less than 0.3%. Loads of stalled blade sections can jump by some 0.05%, so finite differences of the whole model are not reliable with small steps.
+Derivatives for walls and diameters, and the mass of the rotor and nacelle, are exact for turbines on land and on monopiles. They leave out how the diameter of the tower changes its shadow on the rotor, up to 3% of the derivative of fatigue on land. Every other design variable, such as the chord or twist of the blade or the height of the tower, needs one more analysis for its derivatives. The derivatives of blade and drivetrain results with respect to tower, pile and mass of the nacelle are left out: a tower wall that is 10% thicker changes these results by less than 0.3%. Loads of stalled blade sections can jump by some 0.05%, so finite differences of the whole model are not reliable with small steps.

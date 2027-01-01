@@ -102,6 +102,7 @@ class FloatingResponse(Response):
         S_fast = S[:, :first, :first].copy()  # the velocity of the slow motions is small, and is left out
         S_fast[:, first - self.n_slow:, first - self.n_slow:] = 0
         self.S_fast = S_fast
+        last = np.inf
         for step in range(200):
             Bo = np.einsum("n,nai,nab,nbj->ij", force, G, Bs, G)
             if moving:
@@ -119,8 +120,11 @@ class FloatingResponse(Response):
                 C += np.einsum("w,wna,wnb->nab", weight * S[:, first + j, first + j].real, v, v.conj(), optimize=True).real
             new = np.concatenate((sea.drag_damping(np.stack((C[:, 0, 0], C[:, 1, 1], C[:, 0, 1]), axis=1)), np.sqrt(8 / np.pi * np.maximum(C[:, 2, 2:], 0))), axis=1)
             change = np.abs(new - b).max()
-            if change <= 1e-10 * np.abs(new).max():
+            size = np.abs(new).max()
+            # as far as rounding errors allow, for small differences between designs
+            if change <= 1e-13 * size or (change <= 1e-10 * size and change > 0.3 * last):
                 break
+            last = change
             b = 0.5 * (b + new) if step > 30 else new  # slow or no convergence: smaller steps
             Bs[:, 0, 0], Bs[:, 1, 1], Bs[:, 2, 2] = half[:, 0] * b[:, 0], half[:, 1] * b[:, 1], half[:, 2] * b[:, 3]
             Bs[:, 0, 1] = Bs[:, 1, 0] = cross * b[:, 2]
@@ -130,6 +134,12 @@ class FloatingResponse(Response):
         self.drag_factors, self.strip_drag = b, Bs
         A[ff] += To.T @ (iw * Bo + dynamic) @ To
         P[:, foot, first:] += To.T @ Fd
+
+    def _check(self):
+        super()._check()
+        self.damping_ratio, f = self.least_damping(6)
+        if self.damping_ratio < -1e-4:
+            warnings.warn("the platform is unstable with this controller: motion near {:.3f} Hz grows, with a damping ratio of {:.2g}; the results of this case have no meaning".format(f, self.damping_ratio))
 
     def platform(self):
         """Transfer functions and adjoint vectors of the motions of the platform at the origin (m, rad)."""
@@ -432,6 +442,7 @@ class Floating(Fixed):
 
     supports = ("floating",)
     splits = False
+    no_derivatives = ("platform_max", "tension_std", "tension_max")
     n_frequencies = 8  # six of the platform, and two of the tower
 
     def __init__(self, turbine, damping=0.01, frequencies=None, spacing=2.5, panels=False, panel_settings=None, slow_forces=None, line_drag=True, line_dynamics=True, **options):
@@ -880,7 +891,7 @@ class Floating(Fixed):
             self._need = at, height, need / slope
         return self._need
 
-    def _more_derivatives(self, name, q, J):
+    def _more_derivatives(self, name, q, J, r):
         if name == "platform_mean":
             J[q] = self._rows(q, [({}, {}, None)] * 6, np.hstack((np.eye(6), np.zeros((6, len(self.lines.x) if self.lines else 0)))))
         elif name == "tension_mean":
@@ -890,7 +901,6 @@ class Floating(Fixed):
         elif name == "fill":
             J[q, :self._size()] = -self._fill_derivatives()[2]
         elif name == "platform_std":
-            r = self.responses[q]
             h, y = r.platform()
             m, s, v = r.moments_of(h)
             seeds = np.zeros_like(m)
@@ -904,25 +914,40 @@ class Floating(Fixed):
     def _response(self, q, *arguments):
         return FloatingResponse(self.states[q], *arguments)
 
-    def run(self):
+    def _tension(self, q, r, motion):
+        """Change of the tension (w, line, source) at the fairleads, for the motion of the platform.  Without `line_dynamics` the lines pass through positions of equilibrium."""
+        if r.dynamics_of_lines:
+            return r.dynamics_of_lines.tension(motion)
+        out = []
+        for i in range(len(self.lines.names)):
+            K, along = self.lines.at_fairlead(i, self.mean[q])
+            out.append(np.einsum("m,wms->ws", along @ K @ self.lines.fairlead_motion(i, self.mean[q]), motion))
+        return np.stack(out, axis=1)
+
+    def _more_results(self, q, r):
+        out = self._platform if q else {}
+        self._platform = out
+        add = lambda k, x: out.setdefault(k, []).append(x)
+        h = r.platform()[0]
+        for name, mean, transfer in (("platform", self.mean[q], h),) + ((("tension", self.lines.tensions(self.mean[q]), self._tension(q, r, h)),) if self.lines else ()):
+            m, spectrum, _ = r.moments_of(transfer)
+            setattr(r, name + "_spectrum", spectrum)
+            std = np.sqrt(np.maximum(m[0], 0))
+            add(name + "_mean", mean)
+            add(name + "_std", std)
+            add(name + "_max", np.abs(mean) + std * statistics.peak_factor(m, self.duration))
+
+    def run(self, keep=True):
         """Results of `Fixed.run`, and those of the platform at the origin: surge, sway, heave (m), roll, pitch, yaw (rad) for each case.
 
-        - platform_mean, platform_std
-        - tension_mean: at the fairlead of each mooring line (N)
+        - platform_mean, platform_std, and platform_max: the expected largest size during `duration`
+        - tension_mean, tension_std, tension_max: at the fairlead of each mooring line (N), (case, line).  There are no derivatives of tension_std and of the largest values
         - fill: filled fraction of the space for variable ballast, the same in all cases
         """
         if self._result is not None:
             return self._result
-        res = super().run()
-        res["platform_mean"] = np.array(self.mean[:len(self.operations)])
-        std = []
-        for r in self.responses:
-            m, s, _ = r.moments_of(r.platform()[0])
-            r.platform_spectrum = s
-            std.append(np.sqrt(np.maximum(m[0], 0)))
-        res["platform_std"] = np.array(std)
-        if self.lines:
-            res["tension_mean"] = np.array([self.lines.tensions(X) for X in self.mean[:len(self.operations)]])
+        res = super().run(keep)
+        res |= {k: np.array(x) for k, x in self._platform.items()}
         if self.fill is not None:
             res["fill"] = np.full(len(self.operations), self.fill)
         return res

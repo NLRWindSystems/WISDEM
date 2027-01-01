@@ -3,6 +3,7 @@
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +17,8 @@ from wisdem.rawt.wisdem import blade_factors, strain_factors
 from wisdem.glue_code.runWISDEM import run_wisdem
 from wisdem.drivetrainse.load_factors import LoadFactors
 from wisdem.rawt.integration import RotorPartFatigue, TubeFatigue, bin_probabilities, load_cases
+from wisdem.rawt.platform import PlatformMember
+from wisdem.rawt.platform_inputs import PlatformLimits
 
 ROOT = Path(__file__).resolve().parents[3]
 TURBINES = ROOT / "examples" / "02_reference_turbines"
@@ -131,6 +134,21 @@ class TestParts(unittest.TestCase):
         for (of, wrt), x in data["c"].items():
             np.testing.assert_allclose(x.get("J_fwd", 0.0) + 0.0 * x["J_fd"], x["J_fd"], atol=1e-5 * np.abs(x["J_fd"]).max() + 1e-30, err_msg=of + " " + wrt)
 
+    def test_platform_limits(self):
+        p = om.Problem()
+        p.model.add_subsystem("c", PlatformLimits(n_lines=2, parked=[False, False, True], gamma=1.35), promotes=["*"])
+        p.setup(force_alloc_complex=True)
+        p["platform_max"] = np.array([[12.0, 5.0, 1.0, 0.03, 0.04, 0.1], [3.0, 4.0, 0.5, 0.0, 0.1, 0.1], [20.0, 0.0, 2.0, 0.06, 0.08, 0.1]])
+        p["tension_max"] = np.array([[4e6, 2e6], [3e6, 3e6], [9e6, 1e6]])
+        p["line_breaking_load"], p["water_depth"], p["max_surge_fraction"], p["operational_heel"], p["survival_heel"] = [2e7, 1e7], 200.0, 0.1, 0.1, 0.2
+        p.run_model()
+        np.testing.assert_allclose(p["platform_offset"], [13.0, 5.0, 20.0])
+        np.testing.assert_allclose(p["platform_heel"], np.degrees([0.05, 0.1, 0.1]))
+        np.testing.assert_allclose(p["constr_platform_offset"], [0.65, 0.25, 1.0])
+        np.testing.assert_allclose(p["constr_platform_heel"], [0.5, 1.0, 0.5])
+        np.testing.assert_allclose(p["constr_mooring_tension"][2], 1.35 * np.array([0.45, 0.1]))
+        assert_check_partials(p.check_partials(method="cs", compact_print=True, out_stream=None))
+
     def test_same_as_rawt(self):
         """The method is a copy of the repository RAWT, which stays its source.  Skipped if that is not next to WISDEM."""
         source = ROOT.parent / "RAWT" / "rawt"
@@ -138,7 +156,7 @@ class TestParts(unittest.TestCase):
             self.skipTest("no folder RAWT next to WISDEM")
         here = ROOT / "wisdem" / "rawt"
         names = lambda folder: {str(x.relative_to(folder)) for x in folder.rglob("*.py")}
-        self.assertEqual(names(here) - {"integration.py"}, names(source))
+        self.assertEqual(names(here) - {"integration.py", "platform_inputs.py"}, names(source))
         for name in sorted(names(source)):
             self.assertEqual((here / name).read_text(), (source / name).read_text(), name)
 
@@ -225,6 +243,38 @@ class TestTurbines(unittest.TestCase):
             self.assertEqual(sections["rawt.constr_stress"], np.sum(z[:-1] < foot - 1e-6))
             of = list(sections)
             self.derivatives(p, ["monopile.layer_thickness", "blade.opt_var.chord_opt"], of, 2e-3)
+
+    def test_floating(self):
+        """Mass, water and periods as in FloatingSE, and derivatives for tower, platform and moorings."""
+        flag = {"flag": True}
+        constraints = {"tower": {"fatigue": flag}, "floating": {k: flag for k in ("dynamic_offset", "dynamic_heel", "dynamic_mooring_tension")}}
+        columns = {"names": ["column1", "column2", "column3"], "flag": True, "diameter": {"lower_bound": 5.0, "upper_bound": 20.0, "constant": True}}
+        variables = {"tower": {k: v for k, v in design("tower", ((2.0, 10.0), (0.005, 0.1))).items() if k == "layer_thickness"}, "floating": {"members": {"groups": [columns]}},
+                     "mooring": {"line_length": {"flag": True, "lower_bound": 100.0, "upper_bound": 1000.0}}}  # fmt: skip
+        analysis = {"design_variables": variables, "constraints": constraints, "merit_figure": "structural_mass", "driver": {"optimization": flag}}
+        files = [str(Path("..") / "09_floating" / x) for x in ("IEA-15-240-RWT_VolturnUS-S.yaml", "modeling_options.yaml")]
+        with tempfile.TemporaryDirectory() as folder:
+            p = turbine(*files, folder, analysis, wind_speeds=[14.0], strip_length=5.0, multiples=1)
+            loads = p.model.wt.rawt.loads
+            a = loads._state[1]
+            for member, name in zip(a.members, loads.platform.names):
+                sea = [b for b in member.ballast if b[2] == 1025.0]  # variable, which FloatingSE adds for the whole platform
+                empty = PlatformMember(member, a.turbine.site).mass() - PlatformMember(replace(member, ballast=sea), a.turbine.site).mass() + PlatformMember(
+                    replace(member, ballast=[]), a.turbine.site).mass()  # fmt: skip
+                np.testing.assert_allclose(empty, p[f"floatingse.{name}.total_mass"][0], rtol=1e-3)
+            np.testing.assert_allclose(a.platform.volume[0], p["floatingse.platform_displacement"][0], rtol=1e-6)
+            np.testing.assert_allclose(a.platform.mass + p["floating.transition_piece_mass"][0], p["floatingse.platform_mass"][0], rtol=1e-3)
+            np.testing.assert_allclose(1 / p["rawt.frequencies"][[0, 5]], p["floatingse.rigid_body_periods"][[0, 2]], rtol=0.01)  # surge, and heave
+            np.testing.assert_allclose(1 / p["rawt.frequencies"][3], p["floatingse.pitch_period"][0], rtol=0.04)
+            # the controller is tuned as that of the model in OpenFAST
+            np.testing.assert_allclose(a.turbine.control.float_kp, -9.198, rtol=0.05)
+            self.assertTrue(np.all(p["rawt.loads.tension_max"] > p["rawt.loads.tension_mean"]) and p["rawt.loads.tension_mean"].min() > 1e6)
+            self.assertTrue(0.3 < p["rawt.constr_platform_heel"][0] < 0.8 and 0.5 < p["rawt.constr_platform_offset"][0] < 1.2)
+            self.assertTrue(0.1 < p["rawt.constr_mooring_tension"].max() < 0.4)
+            of = ["rawt.constr_fatigue", "rawt.constr_platform_offset", "rawt.constr_platform_heel", "rawt.constr_mooring_tension"]
+            names = [v["name"] for v in p.model.get_design_vars().values()]
+            self.assertEqual(len(names), 3)
+            self.derivatives(p, names, of, 5e-3)
 
     def check_load_factors(self, p):
         """Stresses for loads at the hub, against the static stresses of DriveSE without any weight."""

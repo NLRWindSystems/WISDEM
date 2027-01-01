@@ -149,6 +149,12 @@ class RotorModel:
             pitch, power = brentq(lambda x: P(Omega, x) - rated, grid[i[-1]], grid[i[-1] + 1], xtol=1e-10), rated
         return Operation(U, float(Omega), float(pitch), bool(full), power)
 
+    def floating_gain(self, height):
+        """Gain `Control.float_kp` (s) for the pitch angle from the rotation of the nacelle of a floating turbine, by the tuning rule of ROSCO: 5% above rated wind speed the
+        torque stays constant when the hub at this height (m) moves with the rotation of the platform."""
+        h = self.hub_loads(self.operation(1.05 * self.rated_wind()))
+        return float(h.axis @ h.wind[3:, 0] / (h.axis @ h.pitch[3:]) * height)
+
     def rated_wind(self):
         """Wind speed (m/s) at which the pitch control starts, or infinity if that is not below 30 m/s."""
         if self._rated is None:

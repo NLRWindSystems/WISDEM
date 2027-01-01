@@ -892,11 +892,17 @@ class PoseOptimization(object):
         blade = {"fatigue": "constr_blade_fatigue", "dynamic_tip_deflection": "tip_deflection_ratio"}
         drivetrain = {"lss_fatigue": "constr_shaft_fatigue", "bedplate_fatigue": "constr_bedplate_fatigue"}
         rotor = {(part, k): name for part, names in (("blade", blade), ("drivetrain", drivetrain)) for k, name in names.items() if constr[part][k]["flag"]}
-        if not (active or rotor or acceleration["flag"] or overspeed["flag"]):
+        platform = {"dynamic_offset": "constr_platform_offset", "dynamic_heel": "constr_platform_heel", "dynamic_mooring_tension": "constr_mooring_tension"}
+        platform = [name for k, name in platform.items() if constr["floating"][k]["flag"]]
+        if not (active or rotor or platform or acceleration["flag"] or overspeed["flag"]):
             return
         if not flags["rawt"]:
             raise ValueError("The constraints fatigue, lss_fatigue, bedplate_fatigue, dynamic_*, nacelle_acceleration and rotor_overspeed need the module RAWT: "
                              "set its flag in the modeling options")
+        if platform and not flags["floating"]:
+            raise ValueError("The constraints dynamic_offset, dynamic_heel and dynamic_mooring_tension need a floating turbine")
+        for name in platform:
+            wt_opt.model.add_constraint("rawt." + name, upper=1.0)
         for (part, k), name in rotor.items():
             option = part + "_fatigue"
             if not self.modeling["WISDEM"]["RAWT"][option]:
@@ -907,7 +913,8 @@ class PoseOptimization(object):
                 raise ValueError("Constraints with the loads of RAWT are active for the {}, which this turbine does not have".format(part))
 
         # The results are for pile and tower together, in this order.  OpenMDAO takes only one constraint for each of them
-        layout, n_case = Layout(self.modeling), len(load_cases(self.modeling["WISDEM"]["RAWT"], self.modeling["rawt"]["turbulence_class"], flags["monopile"])[0])
+        layout = Layout(self.modeling)
+        n_case = len(load_cases(self.modeling["WISDEM"]["RAWT"], self.modeling["rawt"]["turbulence_class"], layout.offshore)[0])
         for k, name in names.items():
             chosen = [(part, k) in active for part in ("monopile", "tower")]
             if not any(chosen):
@@ -1443,9 +1450,10 @@ class PoseOptimization(object):
 
         if self.modeling["flags"]["floating"]:
             float_constr = self.opt["constraints"]["floating"]
-            wt_opt["floatingse.max_surge_fraction"] = float_constr["max_surge"]["upper_bound"]
-            wt_opt.set_val("floatingse.operational_heel", float_constr["operational_heel"]["upper_bound"], units="deg")
-            wt_opt.set_val("floatingse.survival_heel", float_constr["survival_heel"]["upper_bound"], units="deg")
+            for part in ["floatingse"] + ["rawt"] * self.modeling["flags"]["rawt"]:
+                wt_opt[part + ".max_surge_fraction"] = float_constr["max_surge"]["upper_bound"]
+                wt_opt.set_val(part + ".operational_heel", float_constr["operational_heel"]["upper_bound"], units="deg")
+                wt_opt.set_val(part + ".survival_heel", float_constr["survival_heel"]["upper_bound"], units="deg")
 
         return wt_opt
 

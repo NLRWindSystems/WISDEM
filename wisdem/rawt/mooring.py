@@ -258,6 +258,20 @@ class MooringLines:
             steps.append([np.concatenate(y).imag / 1e-30 for y in zip(*(self._drag(i, x + dx.ravel(), X + dX) for i in lines))])
         return out + [np.stack(y, axis=-1) for y in zip(*steps)]
 
+    def fairlead_motion(self, i, X):
+        """Motion (3, 6) of a fairlead, along the line in its vertical plane, sideways, and up, by that of the platform."""
+        _, arm, _, _, e, _ = self._line(i, self.x, np.asarray(X, float))
+        turn = np.zeros((3, 3))
+        turn[0, :2], turn[1, 0], turn[1, 1], turn[2, 2] = e, -e[1], e[0], 1.0
+        return turn @ np.hstack((np.eye(3), -cross_matrix(arm)))
+
+    def at_fairlead(self, i, X):
+        """Stiffness (3, 3) of a line for motions of its fairlead along the line in its vertical plane, sideways, and up; and the direction of the tension there."""
+        _, _, (H, V), S, _, span = self._line(i, self.x, np.asarray(X, float))
+        K = np.zeros((3, 3))
+        K[np.ix_([0, 2], [0, 2])], K[1, 1] = S, H / span
+        return K, np.array([H, 0.0, V]) / np.hypot(H, V)
+
     def tensions(self, X, x=None):
         """Tension (N) at the fairlead of each line."""
         x = self.x if x is None else x

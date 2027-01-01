@@ -49,6 +49,7 @@ class Fixed:
 
     supports = ("onshore", "monopile")
     n_frequencies = 4
+    no_derivatives = ()
     copies = 1  # of each load case in the tower model, for other mean loads
     splits = True  # load cases close to rated wind into two states
 
@@ -257,6 +258,7 @@ class Fixed:
             out["speed_max"].append(op.Omega * np.pi / 30 + largest[4])
             out["axial_mean"].append(self.tower.mean_axial(q))
             out["frequency"].append(r.frequencies[: self.n_frequencies])
+            self._more_results(q, r)
             del r, part  # before the next case
         self.state_results = {k: np.array(x) for k, x in out.items()}
         res = {k: self._mix(k, x) for k, x in self.state_results.items()}
@@ -298,6 +300,9 @@ class Fixed:
         """
         res = self.run()
         J = {o: np.zeros(res[o].shape + (self._size() + self._later(),)) for o in of}
+        for o in of:
+            if o in self.no_derivatives:
+                raise NotImplementedError("there are no derivatives of {}".format(o))
         for q, (c, _) in enumerate(self.mixture):
             if cases is None or c in cases:
                 self._add_derivatives(J, q, of, res, places)
@@ -337,7 +342,7 @@ class Fixed:
                         items = self._with_mean(items, q, self._by_swing(q, seeds))
                     rows = self._rows(q, items, response=r)
                     J[o][c][:, :, i] += rows.reshape(J[o][c][:, :, i].shape)
-            elif self._more_derivatives(o, q, J[o]):  # only in classes without states
+            elif self._more_derivatives(o, q, J[o], r):  # only in classes without states
                 pass
             else:
                 moment = o.startswith("moment")
@@ -391,7 +396,10 @@ class Fixed:
     def _split(self, x):
         return self.tower.split(x)
 
-    def _more_derivatives(self, name, q, J):
+    def _more_results(self, q, r):
+        """Keep further results from the response in a state, for classes that build on this one."""
+
+    def _more_derivatives(self, name, q, J, r):
         """Set the derivatives of a result that only a class that builds on this one has.  Returns if that was done."""
         return False
 

@@ -1488,6 +1488,24 @@ properties:
                         description: Keep the mooring line tension below its breaking point
                         properties:
                             flag: *flag
+                    dynamic_offset:
+                        type: object
+                        default: {}
+                        description: Ensures that the platform does not move farther than the max_surge fraction of the water depth in 10 minutes of turbulent wind and waves, in all load cases of the module RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_heel:
+                        type: object
+                        default: {}
+                        description: Ensures that the platform does not heel more than operational_heel in 10 minutes of turbulent wind and waves, or survival_heel in load cases with a parked turbine, in all load cases of the module RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_mooring_tension:
+                        type: object
+                        default: {}
+                        description: Keeps the largest tension of the mooring lines in 10 minutes of turbulent wind and waves, times gamma_f of FloatingSE, below their breaking load, in all load cases of the module RAWT
+                        properties:
+                            flag: *flag
                     mooring_length:
                         type: object
                         default: {}

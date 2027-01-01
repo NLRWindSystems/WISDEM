@@ -367,7 +367,7 @@ properties:
             RAWT:
                 type: object
                 default: {}
-                description: Response of the whole turbine on land or on a monopile to turbulent wind and waves, in the frequency domain, for fatigue, largest loads and accelerations of tower and monopile, and for fatigue of blades and drivetrain. Needs RotorSE, DriveSE and TowerSE. Floating turbines and jackets are not connected yet.
+                description: Response of the whole turbine on land, on a monopile or on a floating platform to turbulent wind and waves, in the frequency domain, for fatigue, largest loads and accelerations of tower and monopile, and for fatigue of blades and drivetrain. Needs RotorSE, DriveSE and TowerSE. Floating turbines and jackets are not connected yet.
                 properties:
                     flag:
                         type: boolean
@@ -395,7 +395,7 @@ properties:
                             minimum: 0.0
                             maximum: 30.0
                         unit: m
-                        description: Significant wave height for each of the wind_speeds, for a monopile. If empty, an example of a site in the North Sea with 1.3 m at 8 m/s, 2.3 m at 14 m/s and 3.6 m at 20 m/s
+                        description: Significant wave height for each of the wind_speeds, for a turbine at sea. If empty, an example of a site in the North Sea with 1.3 m at 8 m/s, 2.3 m at 14 m/s and 3.6 m at 20 m/s
                     wave_periods:
                         type: array
                         default: []
@@ -404,7 +404,7 @@ properties:
                             minimum: 1.0
                             maximum: 30.0
                         unit: s
-                        description: Peak period of the waves for each of the wind_speeds, for a monopile. If empty, an example with 7.5 s at 8 m/s, 8.1 s at 14 m/s and 9.3 s at 20 m/s
+                        description: Peak period of the waves for each of the wind_speeds, for a turbine at sea. If empty, an example with 7.5 s at 8 m/s, 8.1 s at 14 m/s and 9.3 s at 20 m/s
                     wave_peak_factor:
                         type: number
                         default: 0.0
@@ -500,6 +500,50 @@ properties:
                         maximum: 3.0
                         unit: none
                         description: Added mass coefficient of the monopile, for waves that are long compared to the diameter. Shorter ones follow from diffraction theory
+                    nacelle_feedback:
+                        type: boolean
+                        default: True
+                        description: The controller of a floating turbine changes the pitch angle of the blades with the rotation of the nacelle (Fl_Mode 2 of ROSCO). Without it the pitch control can excite the pitch motion of the platform. The turbine file has no values for it. The filter of the rotation has the frequency of this motion, as in ROSCO
+                    nacelle_feedback_gain:
+                        type: number
+                        default: 0.0
+                        unit: s
+                        description: Gain of this feedback, Fl_Kp of ROSCO, which is negative. If 0, it follows from the tuning rule of ROSCO
+                    platform_yaw_stiffness:
+                        type: number
+                        default: 0.0
+                        minimum: 0.0
+                        unit: N*m/rad
+                        description: Yaw stiffness of a floating platform in addition to that of its moorings, for lines that branch into a bridle (crowfoot) at the platform, which the turbine file cannot describe. Spars need it, and 9.8e7 is the value of the OC3 spar
+                    panel_method:
+                        type: boolean
+                        default: False
+                        description: Loads of waves on a floating platform from the panel method, which needs pyHAMS 2, instead of strip theory. Strips are enough for spars and for the slow motions in wind, but miss loads in waves on platforms with large pontoons
+                    strip_length:
+                        type: number
+                        default: 2.5
+                        minimum: 0.1
+                        maximum: 50.0
+                        unit: m
+                        description: Largest length of the strips along the members of a floating platform
+                    member_diffraction:
+                        type: boolean
+                        default: True
+                        description: Smaller loads of short waves on circular members of a floating platform by diffraction, after MacCamy and Fuchs, in strip theory
+                    member_end_cd:
+                        type: number
+                        default: 0.6
+                        minimum: 0.0
+                        maximum: 10.0
+                        unit: none
+                        description: Drag coefficient of the ends of members of a floating platform
+                    member_end_ca:
+                        type: number
+                        default: 0.6
+                        minimum: 0.0
+                        maximum: 10.0
+                        unit: none
+                        description: Added mass coefficient of the ends of members of a floating platform, for the volume of half a sphere, in strip theory
                     generator_inertia:
                         type: number
                         default: -1.0

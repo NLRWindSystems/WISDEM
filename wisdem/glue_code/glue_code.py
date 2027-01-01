@@ -13,6 +13,7 @@ from wisdem.drivetrainse.drivetrain import DrivetrainSE
 from wisdem.drivetrainse.generator import Generator as GeneratorDesign
 from wisdem.drivetrainse.drive_components import ElasticRNA
 from wisdem.rawt.integration import RAWT, TurbineLoads
+from wisdem.rawt.platform_inputs import PlatformInputs
 from wisdem.fixed_bottomse.monopile import MonopileSE, MonopileSEPerf, MonopileSEProp
 from wisdem.glue_code.gc_WT_DataStruc import WindTurbineOntologyOpenMDAO
 from wisdem.nrelcsm.nrel_csm_cost_2015 import Turbine_CostsSE_2015
@@ -833,7 +834,7 @@ class WT_RNTA(om.Group):
                 self.connect(name, f"inverse_design.{short_name}", src_indices=indices)
 
     def _connect_rawt(self, modeling_options):
-        """Connections to RAWT, for a turbine on land or on a monopile"""
+        """Connections to RAWT"""
         monopile = modeling_options["flags"]["monopile"]
         connect = lambda source, *targets, **k: self.connect(source, ["rawt." + x for x in targets], **k)
 
@@ -858,6 +859,8 @@ class WT_RNTA(om.Group):
             connect("towerse.t_full", "thickness")
             connect("towerse.sigma_y_full", "sigma_y_full")
             connect("tower_grid.height", "bending_height")
+        if modeling_options["flags"]["floating"]:
+            self._connect_rawt_platform(modeling_options, connect)
         for k in ("E", "G", "rho"):
             connect(section(k), k)
         for k in ("A", "Asx", "Asy", "Ixx", "Iyy", "J0"):
@@ -926,6 +929,36 @@ class WT_RNTA(om.Group):
         connect("control.V_in", "V_in")
         connect("control.V_out", "V_out")
         connect("configuration.lifetime", "lifetime")
+
+
+    def _connect_rawt_platform(self, modeling_options, connect):
+        """Connections of the platform and the moorings to RAWT"""
+        connect("env.rho_water", "rho_water")
+        connect("env.water_depth", "water_depth")
+        connect("floating.transition_piece_mass", "transition_piece_mass")
+        connect("floatingse.pitch_period", "platform_pitch_period")
+        platform, members = PlatformInputs(modeling_options), modeling_options["floating"]["members"]
+        for k, name in enumerate(platform.names):
+            idx = members["name2idx"][members["name"][k]]
+            for x, _, _ in platform.member_inputs(k):
+                if x in ("joint1", "joint2", "s_ghost1", "s_ghost2"):
+                    source = f"floating.{name}:{x}"
+                elif x == "mass_user":
+                    source = f"floating.memgrp{idx}.member_mass_user"
+                elif x in ("ballast_grid", "ballast_volume", "bulkhead_grid", "bulkhead_thickness"):
+                    source = f"floating.memgrp{idx}.{x}"
+                elif x.endswith("usr_grid"):
+                    source = f"floating.memgrid{idx}.{x}"
+                else:
+                    source = f"floatingse.{name}.{x}"
+                connect(source, f"{name}_{x}")
+        connect("mooring.mooring_nodes", "mooring_nodes")
+        for x, _ in platform.LINES:
+            connect("mooring." + x, x)
+        connect("mooring.line_breaking_load", "line_breaking_load")
+        for k in range(platform.n_bodies):
+            connect(f"floating.rigid_body_{k}_node", f"rigid_body_{k}_node")
+            connect(f"floating.rigid_body_{k}_mass", f"rigid_body_{k}_mass")
 
 
 class InverseDesign(ExplicitComponent):

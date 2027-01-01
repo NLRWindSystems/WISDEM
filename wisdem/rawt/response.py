@@ -303,6 +303,29 @@ class Response:
                 warnings.warn("the frequencies are too far apart for the resonance at {:.3f} Hz".format(x))
                 return
 
+    def least_damping(self, slow, further=6):
+        """Smallest damping ratio of the slow motions of the turbine with its controller, and its frequency (Hz).  Only the `slow` slowest modes count.
+
+        A negative ratio means that the motion grows.  The response to random loads does not show this: it is finite, but has no meaning.  As in the p-k
+        method for flutter, the loads by the motion are those at a real frequency, and an eigenvalue counts where its own frequency is the same.  That is
+        exact without damping.  Of the other modes only some further ones take part.
+        """
+        end = np.sqrt(self.frequencies[slow - 1] * self.frequencies[slow])
+        n = np.argmax(np.diff(self.f) <= 0) + 1 if np.any(np.diff(self.f) <= 0) else len(self.f)  # without the harmonics
+        n = min(n, int(np.searchsorted(self.f[:n], end)))
+        m = min(slow + further, len(self.frequencies))
+        Phi, w = self.Phi_I[:, :m], self.w[:n]
+        G = Phi.T @ self.A[:n] @ Phi
+        k = np.arange(m)
+        G[:, k, k] += (2 * np.pi * self.frequencies[:m]) ** 2 * self.complex[:n, None]
+        x = np.sqrt(np.linalg.eigvals(G))  # with a positive real part
+        near = np.abs(x.real - w[:, None]) <= np.gradient(w)[:, None]
+        if n < 2 or not near.any():
+            return np.inf, 0.0
+        ratio = np.where(near, x.imag / np.abs(x), np.inf)
+        i = np.unravel_index(np.argmin(ratio), ratio.shape)
+        return ratio[i], self.f[i[0]]
+
     def _outputs(self, c_modal, direct=None):
         """Transfer functions h (w, output, load) and adjoint vectors y (w, output, mode) for results c^T Phi (w, output, mode)."""
         l = c_modal * self.D[:, None, :]
