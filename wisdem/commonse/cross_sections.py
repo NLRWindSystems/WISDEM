@@ -209,8 +209,8 @@ class Square(CrossSectionBase):
         return self.Ixx
 
     @property
-    def J0(self):  # polar moment of inertia w.r.t. z-z axis (torsional)
-        return self.t * (self.a - 2 * self.t) ** 3
+    def J0(self):  # torsion constant, see Rectangle
+        return 1.0 * self.t * (self.a - self.t) ** 3 + 4.0 * (self.a - self.t) * self.t**3 / 3
 
     @property
     def Asx(self):  # Shear Area for tubular cross-section
@@ -287,8 +287,10 @@ class Rectangle(CrossSectionBase):
         return (self.b * self.a**3 - (self.b - 2 * self.t) * (self.a - 2 * self.t)**3) / 12.0
 
     @property
-    def J0(self):  # polar moment of inertia w.r.t. z-z axis (torsional)
-        return self.Ixx + self.Iyy
+    def J0(self):  # torsion constant, which is not the polar moment Ixx + Iyy
+        # Closed thin wall (frame3DD documentation), and the wall as an open strip, which counts for solid sections
+        p = np.maximum(self.a + self.b - 2 * self.t, np.finfo(float).tiny)  # half the wall length
+        return 2.0 * self.t * (self.a - self.t) ** 2 * (self.b - self.t) ** 2 / p + 2.0 * p * self.t**3 / 3
 
     @property
     def Asx(self):  # Shear Area for rectangle cross-section
@@ -339,7 +341,7 @@ class Rectangle(CrossSectionBase):
                 else:
                     # Asx = Asy = Ax (5+5v)/(6+5v), v is poisson ratio
                     # This assumes an poisson ratio of 0.3, be careful of using this
-                    Shear_area_x[i] =  self.Area*(5+5*0.3)/(6+5*0.3)
+                    Shear_area_x[i] =  self.Area[i]*(5+5*0.3)/(6+5*0.3)
                     
             return Shear_area_x
         
@@ -382,6 +384,7 @@ class Rectangle(CrossSectionBase):
                     else:
                         Shear_area_y[i] = self.Area[i] / (
                             0.93498
+                            - 1.28084 * (self.t[i] / self.a[i])
                             + 1.36441 * (self.a[i] / self.b[i])
                             + 0.00295 * (self.b[i] / self.a[i]) ** 2
                             + 0.25797 * (self.t[i] * self.b[i] / self.a[i]**2)
