@@ -1261,6 +1261,7 @@ class WindPark(om.Group):
             self.connect("costs.turbine_number", "financese.turbine_number")
             if modeling_options["flags"]["opex"] and model_bos:
                 self.connect("wombat.annual_opex_per_kW", "financese.opex_per_kW")
+                self.connect("wombat.energy_availability", "financese.availability")
             else:
                 self.connect("costs.opex_per_kW", "financese.opex_per_kW")
             self.connect("costs.offset_tcc_per_kW", "financese.offset_tcc_per_kW")

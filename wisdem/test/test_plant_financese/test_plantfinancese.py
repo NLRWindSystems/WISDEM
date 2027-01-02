@@ -24,6 +24,7 @@ class TestPlantFinance(unittest.TestCase):
         self.inputs["turbine_aep"] = 1.6e7
         self.inputs["plant_aep_in"] = 1.6e7 * 50
         self.inputs["wake_loss_factor"] = 0.15
+        self.inputs["availability"] = 1.0
 
         self.discrete_inputs["turbine_number"] = 50
 
@@ -57,6 +58,16 @@ class TestPlantFinance(unittest.TestCase):
         plcoe = C / V * 0.071
         self.assertEqual(self.outputs["lcoe"], lcoe)
         self.assertEqual(self.outputs["plcoe"], plcoe)
+
+    def testAvailability(self):
+        """Lost energy increases the LCOE, with and without the energy of the plant as input."""
+        for plant_aep in (0.0, 1.6e7 * 50):
+            self.inputs["plant_aep_in"] = plant_aep
+            full, part = {}, {}
+            self.mypfin.compute(self.inputs, full, self.discrete_inputs, {})
+            self.mypfin.compute({**self.inputs, "availability": 0.95}, part, self.discrete_inputs, {})
+            self.assertAlmostEqual(part["plant_aep"] / full["plant_aep"], 0.95)
+            self.assertAlmostEqual(part["lcoe"] * 0.95 / full["lcoe"], 1.0)
 
     def testDerivatives(self):
         prob = Problem(reports=False)
