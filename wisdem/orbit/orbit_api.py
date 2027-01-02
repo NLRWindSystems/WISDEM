@@ -635,10 +635,10 @@ class OrbitWisdem(MatrixFreeComponent):
                 "installation_contingency": 0.5 * float(inputs["contingency"][0]),
                 "procurement_contingency": 0.5 * float(inputs["contingency"][0]),
                 "site_auction_price": float(inputs["site_auction_price"][0]),
-                "site_assessment_cost": float(inputs["site_assessment_cost"][0]),
+                # ORBIT has no input for the review by the agencies any more, and ignored it
+                "site_assessment_cost": float(inputs["site_assessment_cost"][0] + inputs["boem_review_cost"][0]),
                 "construction_plan_cost": float(inputs["construction_plan_cost"][0]),
                 "installation_plan_cost": float(inputs["installation_plan_cost"][0]),
-                "boem_review_cost": float(inputs["boem_review_cost"][0]),
                 "commissioning": float(inputs["commissioning_cost_kW"][0]),
                 "decommissioning": float(inputs["decommissioning_cost_kW"][0]),
                 "turbine_capex": float(inputs["turbine_capex"][0]),
