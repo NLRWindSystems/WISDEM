@@ -784,7 +784,7 @@ properties:
                         default: 19
                     equipment_dispatch_distance:
                         type: number
-                        description: Distance, in km, that servicing equipment must travel daily to reach the wind farm.
+                        description: Distance, in km, that the crew transfer vessels (offshore) or trucks (land-based) travel daily to reach the wind farm. Cranes on land stay at the wind farm until their work is done. Vessels that have a distance of their own in the library keep it.
                         units: km
                         minimum: 0
                         maximum: 1e3

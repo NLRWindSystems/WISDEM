@@ -156,7 +156,7 @@ class WombatWisdem(MatrixFreeComponent):
             "equipment_dispatch_distance",
             50,
             units="km",
-            desc="Distance, in km, that servicing equipment must travel daily to reach the wind farm",
+            desc="Distance, in km, that the crew transfer vessels or trucks travel daily to reach the wind farm; cranes on land stay there",
         )
         self.add_discrete_input(
             "n_ctv",
@@ -446,6 +446,9 @@ class WombatWisdem(MatrixFreeComponent):
                 [1, "cab"],
             ]
         else:
+            # Only the trucks return to the base after every shift.  The crane stays at the wind farm until its work is
+            # done; its way there is part of the mobilization.  At 1.6 km/h it would spend most of its time driving.
+            config["vessels"]["truck"]["port_distance"] = config.pop("port_distance")
             config["service_equipment"] = [
                 [discrete_inputs["n_ctv"], "truck"],
                 [discrete_inputs["n_hlv"], "crawler"],

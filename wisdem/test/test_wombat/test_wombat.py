@@ -128,6 +128,18 @@ class TestInterface(unittest.TestCase):
         self.assertGreater(p.get_val("wombat.total_tows"), 0)
         self.assertGreater(p.get_val("wombat.materials_by_subassembly")["materials_cost"]["mooring lines"], 0)
 
+    def testCrane(self):
+        """On land the trucks return to the base every day, and the crane stays at the wind farm until its work is done."""
+        opex = []
+        for distance in (5.0, 50.0):
+            p, config = self.config("lbw", equipment_dispatch_distance=distance)
+            self.assertEqual(config["vessels"]["truck"]["port_distance"], distance)
+            self.assertNotIn("port_distance", config)
+            self.assertFalse(config["vessels"]["crawler"].get("port_distance", 0))
+            opex.append(p.get_val("wombat.total_opex")[0])
+        # With a crane that commutes at 1.6 km/h the costs are a multiple at 50 km
+        npt.assert_allclose(opex[1], opex[0], rtol=0.15)
+
     def testFatigue(self):
         """Towers with a short life are replaced, and cost more."""
         before, _ = self.config("osw-fixed")

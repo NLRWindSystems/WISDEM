@@ -37,6 +37,11 @@ instead of
 
 >>> import wombat
 
+Distance to the base
+--------------------
+
+On land, ``equipment_dispatch_distance`` is the distance that the trucks travel every day. The crawler crane stays at the wind farm until its work is done, and its way there is part of the mobilization. Up to version 4.4 the crane returned to the base after every shift, at 1.6 km/h, so that distances of more than a few kilometers increased the operating costs several times. Offshore, crew transfer vessels that have a distance of their own in the library of WOMBAT (30 km in the default data) keep it.
+
 Failures by fatigue
 -------------------
 

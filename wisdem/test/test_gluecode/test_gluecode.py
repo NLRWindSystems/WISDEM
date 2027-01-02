@@ -86,7 +86,7 @@ def test_3p4MW(no_wombat_model_file, subtests):
         assert wt_opt["rotorse.blade_mass"][0] == pytest.approx(
             14302.802563282, abs=0.1
         )  # new value: corrections of PreComp
-        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(37.322251, abs=0.1)
+        assert wt_opt["financese.lcoe"][0] * 1.0e3 == pytest.approx(36.734758, abs=0.1)  # crane stays at the site
         assert wt_opt["rotorse.rs.tip_pos.tip_deflection"][0] == pytest.approx(7.755240, abs=0.1)
         assert wt_opt["towerse.z_param"][-1] == pytest.approx(107.563, abs=0.001)
 
