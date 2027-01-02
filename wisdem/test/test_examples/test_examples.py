@@ -68,6 +68,8 @@ all_scripts = [
     "18_rotor_tower_monopile/design_run",
     "19_rotor_drivetrain_tower/wisdem_driver",
     "20_tower_fatigue/tower_fatigue_driver",
+    "20_tower_fatigue/monopile_fatigue_driver",
+    "20_tower_fatigue/floating_fatigue_driver",
 ]
 
 # These need the output of another run, or other tests cover them (test_gluecode/test_gc_user_mass)

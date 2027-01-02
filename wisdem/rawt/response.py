@@ -87,6 +87,37 @@ class RotorDynamics:
         self.transfer = self.transfer - by_speed[:, :, None] * self.speed_load[:, None, :]
 
 
+    def outputs(self):
+        """Speed (rad/s), pitch (rad) and torque of the generator (Nm) by the motion of the top (w, 3, 6) and by the loads at the hub (w, 3, load)."""
+        by = np.stack((np.ones(len(self.pitch)), self.pitch, self.torque), axis=1)[:, :, None]
+        motion = by * self.speed_motion[:, None]
+        motion[:, 1] += self.pitch_motion
+        return motion, by * self.speed_load[:, None]
+
+
+class MixedDynamics:
+    """The rotor of a turbine that changes between two states faster than it moves, as floating turbines do close to rated wind speed.
+
+    The forces by the motion are the average over the time.  The states have their own loads, which are independent of each other, and the last load is the
+    change from one to the other.
+
+    parts : [(share of the time, RotorDynamics)], of two states
+    force : (6,) at the top, and controlled (speed, pitch, torque): differences between the means of the second state and the first
+    """
+
+    def __init__(self, parts, force, controlled):
+        n = len(parts[0][1].impedance)
+        join = lambda x, last: np.concatenate([np.sqrt(p) * y for (p, _), y in zip(parts, x)] + [np.broadcast_to(np.asarray(last)[:, None], (n, len(last), 1))], axis=2)
+        mean = lambda x: sum(p * y for (p, _), y in zip(parts, x))
+        self.impedance = mean([r.impedance for _, r in parts])
+        self.transfer = join([r.transfer for _, r in parts], force)
+        out = [r.outputs() for _, r in parts]
+        self._outputs = mean([x for x, _ in out]), join([x for _, x in out], controlled)
+
+    def outputs(self):
+        return self._outputs
+
+
 class Sea:
     """Waves of one condition, for a unit amplitude at frequencies w (rad/s).
 
@@ -362,9 +393,7 @@ class Response:
         c, d = np.zeros((nw, 7, 6), complex), np.zeros((nw, 7, self.S.shape[1]), complex)
         c[:, [0, 1], [0, 1]] = 1.0
         c[:, [2, 3], [0, 1]] = -self.w[:, None] ** 2
-        for i, g in ((4, np.ones(nw)), (5, r.pitch), (6, r.torque)):
-            c[:, i], d[:, i, :self.nh] = r.speed_motion * g[:, None], r.speed_load * g[:, None]
-        c[:, 5] += r.pitch_motion
+        c[:, 4:], d[:, 4:, :self.nh] = r.outputs()
         return self._outputs(c @ self.Phi_I[:6], d)
 
     def water(self):

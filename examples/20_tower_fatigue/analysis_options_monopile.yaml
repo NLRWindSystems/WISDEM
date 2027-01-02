@@ -1,0 +1,78 @@
+general:
+    folder_output: outputs
+    fname_output: iea15mw_monopile
+design_variables:
+    tower:
+        outer_diameter:
+            flag: True
+            lower_bound: 6.0
+            upper_bound: 12.0
+        layer_thickness:
+            flag: True
+            lower_bound: 0.015
+            upper_bound: 0.15
+    monopile:
+        outer_diameter:
+            flag: True
+            lower_bound: 6.0
+            upper_bound: 12.0
+        layer_thickness:
+            flag: True
+            lower_bound: 0.015
+            upper_bound: 0.15
+merit_figure: structural_mass
+constraints:
+    tower:
+        stress:               # for the gust load cases of WISDEM
+            flag: True
+        global_buckling:
+            flag: True
+        shell_buckling:
+            flag: True
+        d_to_t:
+            flag: True
+            lower_bound: 80.0
+            upper_bound: 300.0
+        slope:
+            flag: True
+        fatigue:              # from here on with the loads of RAWT
+            flag: True
+        dynamic_stress:
+            flag: True
+        dynamic_global_buckling:
+            flag: True
+        dynamic_shell_buckling:
+            flag: True
+    monopile:
+        stress:               # for the gust load cases of WISDEM
+            flag: True
+        global_buckling:
+            flag: True
+        shell_buckling:
+            flag: True
+        d_to_t:
+            flag: True
+            lower_bound: 80.0
+            upper_bound: 300.0
+        slope:
+            flag: True
+        fatigue:              # from here on with the loads of RAWT
+            flag: True
+        dynamic_stress:
+            flag: True
+        dynamic_global_buckling:
+            flag: True
+        dynamic_shell_buckling:
+            flag: True
+        tower_diameter_coupling:
+            flag: True
+        frequency_1:
+            flag: True
+            lower_bound: 0.14
+            upper_bound: 0.25
+driver:
+    optimization:
+        flag: True
+        solver: SLSQP
+        tol: 1.e-4
+        max_iter: 2           # to keep the example short: use about 30 for a finished design

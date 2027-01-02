@@ -8,7 +8,7 @@ from scipy.stats import norm
 from . import statistics, wind
 from .aero import RotorModel
 from .blades import Bending, BladeModel
-from .response import Response, RotorDynamics, frequency_grid, trapezoid
+from .response import MixedDynamics, Response, RotorDynamics, frequency_grid, trapezoid
 from .tape import Var
 from .tower import TowerModel
 
@@ -51,7 +51,7 @@ class Fixed:
     n_frequencies = 4
     no_derivatives = ()
     copies = 1  # of each load case in the tower model, for other mean loads
-    splits = True  # load cases close to rated wind into two states
+    splits = True  # load cases close to rated wind into two states, each with its own mean position.  Otherwise the turbine changes between them on the way
 
     def __init__(self, turbine, damping=0.01, slope=4.0, duration=600.0, n_elements=20, frequencies=None, n_azimuth=36, tower_shadow=True, multiples=3,
                  periodic=True, speed_changes=True, blade_shapes=0, average_wind=True, skewed_wake=True):
@@ -69,36 +69,52 @@ class Fixed:
         self.multiples, self.periodic, self.speed_changes = multiples, periodic, speed_changes
         self.rotor = RotorModel(turbine, n_azimuth, tower_shadow, skewed_wake)
         self.mixture, self.operations, self.sigma, self.hub_loads, self.remaining, self.swings = [], [], [], [], [], {}
+        together = {}
         for q, c in enumerate(turbine.cases):
             sigma = wind.deviation(c.wind_speed, c.turbulence)
-            states, self.swings[q] = self._split_case(self.rotor.hub_loads(self.rotor.operation(c.wind_speed, c.status)), sigma)
+            h = self.rotor.hub_loads(self.rotor.operation(c.wind_speed, c.status))
+            states, swing = self._split_case(h, sigma)
+            if swing is not None and not self.splits:
+                together[len(self.operations)] = states, swing
+                states, swing = [(1.0, h, None)], None
+            self.swings[q] = None if swing is None else np.array([(trapezoid(self.f) * swing) @ self.f**n for n in statistics.ORDERS])
             for share, h, remaining in states:
                 self.mixture.append((q, share))
                 self.operations.append(h.operation)
                 self.sigma.append(sigma)
                 self.hub_loads.append(h)
                 self.remaining.append(remaining)
-        if average_wind:
-            for q, (op, s) in enumerate(zip(self.operations, self.sigma)):
-                if op.Omega > 0 and s > 0:
-                    self.operations[q] = op = self.rotor.with_gusts(op, s, self._follow(self.hub_loads[q], s)[0])
-                    self.hub_loads[q] = self.rotor.hub_loads(op)
-        self.blades, self._bending = None, [None] * len(self.operations)
-        if blade_shapes:
-            self.blades = BladeModel(self.rotor, n_shapes=blade_shapes)
-            for q, (op, h) in enumerate(zip(self.operations, self.hub_loads)):
-                if op.Omega > 0:
-                    linear = self.blades.linear(op, {k: Var(v) for k, v in self.blades.design.items()}, Var(np.radians(op.pitch)))
-                    k = self.blades.rows
-                    self._bending[q] = Bending(linear, k)
-                    self.hub_loads[q] = replace(h, gains=3 / turbine.rotor.n_blades * linear.gains.value[:, :k], harmonics=linear.lines.value[:k, 1:].T)
+        self.blades, self._bending = BladeModel(self.rotor, n_shapes=blade_shapes) if blade_shapes else None, [None] * len(self.operations)
+
+        def complete(h, s):
+            if average_wind and h.operation.Omega > 0 and s > 0:
+                h = self.rotor.hub_loads(self.rotor.with_gusts(h.operation, s, self._follow(h, s)[0]))
+            return self._with_blades(h)
+
+        for q, s in enumerate(self.sigma):
+            self.hub_loads[q], self._bending[q] = complete(self.hub_loads[q], s)
+            self.operations[q] = self.hub_loads[q].operation
+        self._together = {}  # by number of the state: [(share, HubLoads, Bending, factor)], and the spectrum of the changes between them
+        for q, (states, swing) in together.items():
+            states = [(share, *complete(h, self.sigma[q]), factor) for share, h, factor in states]
+            self._together[q] = states, swing
+            self.hub_loads[q] = replace(self.hub_loads[q], mean=sum(share * h.mean for share, h, _, _ in states))
         self.tower = TowerModel(turbine, [h.mean for h in self.hub_loads] * self.copies, [op.U for op in self.operations] * self.copies, n_elements)
         self._spectra = {}
         self._result = None
         self._attach()
 
+    def _with_blades(self, h):
+        """Loads at the hub with those on the shapes of flexible blades, and their `Bending`."""
+        op = h.operation
+        if self.blades is None or not op.Omega > 0:
+            return h, None
+        linear = self.blades.linear(op, {k: Var(v) for k, v in self.blades.design.items()}, Var(np.radians(op.pitch)))
+        k = self.blades.rows
+        return replace(h, gains=3 / self.turbine.rotor.n_blades * linear.gains.value[:, :k], harmonics=linear.lines.value[:k, 1:].T), Bending(linear, k)
+
     def _split_case(self, h, sigma):
-        """The states of a load case: [(share of the time, `HubLoads`, factor on the spectrum of the wind or None)], and the spectral moments of the swings between them.
+        """The states of a load case: [(share of the time, `HubLoads`, factor on the spectrum of the wind or None)], and the spectrum of the swings between them, for a variance of 1, or None.
 
         The mean wind at the rotor is normally distributed, and the pitch control is active while it is above rated.  Each state has the mean wind during its part of
         the time.  The wind varies less around that than around the mean of both: on one side of a limit z standard deviations away, only a part k of the
@@ -106,7 +122,7 @@ class Fixed:
         variance at lower frequencies, and leaves exactly k of the variance.  The swings between the states have the spectrum of what is lost.
         """
         op = h.operation
-        if not (self.splits and op.Omega > 0 and sigma > 0 and self.turbine.rotor.inertia and self.turbine.control):
+        if not (op.Omega > 0 and sigma > 0 and self.turbine.rotor.inertia and self.turbine.control):
             return [(1.0, h, None)], None
         _, spectrum = self._follow(h, sigma)
         weight = trapezoid(self.f)
@@ -123,7 +139,7 @@ class Fixed:
             remains = 1 - z * shift - shift**2
             factor = below ** (1 / remains - 1)
             lost = step * (1 - factor)
-            swings = swings + share * np.array([lost @ self.f**n for n in statistics.ORDERS]) / lost.sum()
+            swings = swings + share * spectrum * (1 - factor) / lost.sum()
             states.append((share, self.rotor.hub_loads(self.rotor.operation(float(op.U + shift * spread))), factor))
         return states, swings
 
@@ -152,22 +168,44 @@ class Fixed:
     def _case(self, q, copy=0):
         op, h = self.operations[q], self.hub_loads[q]
         turns = op.Omega / 60 * self.turbine.rotor.n_blades * np.arange(1, len(h.harmonics) + 1)
-        lines = h.harmonics if self.periodic else np.zeros_like(h.harmonics)
+        states, swing = self._together.get(q, ([(1.0, h, self._bending[q], self.remaining[q])], None))
         if q not in self._spectra:  # they do not depend on the tower
-            self._spectra[q] = self._wind_loads(q, self.sigma[q], lines, turns) if self.sigma[q] > 0 else (None, lines)
+            self._spectra[q] = self._all_wind_loads(states, swing, self.sigma[q], turns)
         S, lines = self._spectra[q]
+        dynamics = lambda w: [(share, RotorDynamics(self.turbine, x, self.tower.hub, w, blades=bending)) for share, x, bending, _ in states]
+        if swing is None:
+            rotor = lambda w: dynamics(w)[0][1]
+        else:
+            a, b = states[0][1], states[1][1]
+            change = [(b.operation.Omega - a.operation.Omega) * np.pi / 30, np.radians(b.operation.pitch - a.operation.pitch), b.torque - a.torque]
+            rotor = lambda w: MixedDynamics(dynamics(w), self.tower.hub @ (b.mean - a.mean), change)
         number = q + copy * len(self.operations)
-        return self._response(number, self.tower, number, lambda w: RotorDynamics(self.turbine, h, self.tower.hub, w, blades=self._bending[q]), self.f, S,
+        return self._response(number, self.tower, number, rotor, self.f, S,
                         (lines, turns), self.sigma[q], self.damping, self.turbine.cases[self.mixture[q][0]].waves if self.turbine.site.depth else ())
 
-    def _wind_loads(self, q, sigma, lines, turns):
+    def _all_wind_loads(self, states, swing, sigma, turns):
+        """Spectrum of the loads at the hub in the states, one after the other, and of the change between two states.  And the periodic loads."""
+        out = []
+        for _, h, bending, factor in states:
+            lines = h.harmonics if self.periodic else np.zeros_like(h.harmonics)
+            out.append(self._wind_loads(h, bending, factor, sigma, lines, turns) if sigma > 0 else (None, lines))
+        if swing is None:
+            return out[0]
+        n = out[0][1].shape[1]
+        S, lines = np.zeros((len(self.f), 2 * n + 1, 2 * n + 1), complex), np.zeros((len(turns), 2 * n + 1), complex)
+        for k, (x, y) in enumerate(out):
+            at = slice(k * n, (k + 1) * n)
+            S[:, at, at], lines[:, at] = x, np.sqrt(states[k][0]) * y
+        S[:, -1, -1] = states[0][0] * states[1][0] * swing
+        return S, lines
+
+    def _wind_loads(self, h, bending, factor, sigma, lines, turns):
         """Spectrum of the loads at the hub at the frequencies `f`, and what remains of the periodic loads."""
-        h = self.hub_loads[q]
         if not (self.speed_changes and h.operation.Omega > 0 and self.turbine.rotor.inertia):
-            return self._reduced(q, self.rotor.wind_spectrum(self.f, h, sigma, self.multiples)), lines
+            return self._reduced(factor, self.rotor.wind_spectrum(self.f, h, sigma, self.multiples)), lines
 
         def speed(f):
-            g = RotorDynamics(self.turbine, h, self.tower.hub, 2 * np.pi * f, blades=self._bending[q]).speed_load
+            g = RotorDynamics(self.turbine, h, self.tower.hub, 2 * np.pi * f, blades=bending).speed_load
             return np.einsum("wi,wij,wj->w", g, self.rotor.wind_spectrum(f, h, sigma, 1), g.conj()).real
 
         made = []
@@ -176,7 +214,7 @@ class Fixed:
             made.append(wind.SpeedChanges(speed, top, h.operation.Omega * np.pi / 30))
             return made[0]
 
-        S = self._reduced(q, self.rotor.wind_spectrum(self.f, h, sigma, self.multiples, changes))
+        S = self._reduced(factor, self.rotor.wind_spectrum(self.f, h, sigma, self.multiples, changes))
         lines = lines.copy()
         power = 1 if h.operation.full_load else 2  # the mean wind changes with the speed below rated power
         for k, at in enumerate(turns):
@@ -185,9 +223,8 @@ class Fixed:
             lines[k] *= np.sqrt(rest)
         return S, lines
 
-    def _reduced(self, q, S):
+    def _reduced(self, factor, S):
         """Spectra (f, ...) of the loads of the wind in a state, without the changes of the wind that lead to the other state."""
-        factor = self.remaining[q]
         return S if factor is None else S * factor.reshape((-1,) + (1,) * (S.ndim - 1))
 
     def _response(self, q, *arguments):

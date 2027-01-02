@@ -414,7 +414,8 @@ class Floating(Fixed):
     The platform is rigid.  Its loads in waves come from strip theory unless `panels` is given: Morison's equation, the pressure on the ends of the members, and the correction of
     MacCamy and Fuchs for members with the option `diffraction`.  Drag is linearized with the motion in all waves and wind.  The moorings are elastic catenaries
     with drag but without inertia, linearized at the mean position.  The mean position includes large offsets on the moorings, and the drift by waves if `slow_forces`
-    is given.  Load cases close to rated wind are not split into two states, and their loads are probably too large.
+    is given.  Close to rated wind the turbine changes between torque and pitch control faster than the
+    platform moves: the loads are those of both states, and the forces by the motion their average, see `response.MixedDynamics`.
 
     Parameters are those of `Fixed`, and
 
