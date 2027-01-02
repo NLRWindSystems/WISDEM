@@ -1,8 +1,10 @@
 """Tests of the module RAWT in WISDEM: its fatigue check, and the whole turbine on land and on a monopile."""
 
 import os
+import logging
 import tempfile
 import unittest
+import contextlib
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -161,6 +163,19 @@ class TestParts(unittest.TestCase):
             self.assertEqual((here / name).read_text(), (source / name).read_text(), name)
 
 
+@contextlib.contextmanager
+def run_folder():
+    """A temporary folder for a run.  Windows deletes no open files, so that the log file of WISDEM has to be closed first."""
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            yield folder
+        finally:
+            logger = logging.getLogger("wisdem/weis")
+            for handler in list(logger.handlers):
+                handler.close()
+                logger.removeHandler(handler)
+
+
 def turbine(name, options, folder, analysis=None, **rawt):
     """Results of a reference turbine with the module RAWT."""
     with open(TURBINES / options) as f:
@@ -212,7 +227,7 @@ class TestTurbines(unittest.TestCase):
                        "drivetrain": {"rotor_overspeed": {"flag": True, "upper_bound": 1.3}}}  # fmt: skip
         analysis = {"design_variables": {"tower": design("tower", ((2.0, 10.0), (0.005, 0.1)))}, "constraints": constraints, "merit_figure": "tower_mass",
                     "driver": {"optimization": {"flag": True}}}  # fmt: skip
-        with tempfile.TemporaryDirectory() as folder:
+        with run_folder() as folder:
             p = turbine("IEA-3p4-130-RWT.yaml", "modeling_options_iea3p4.yaml", folder, analysis)
             # the same tower as in TowerSE
             a = p.model.wt.rawt.loads._state[1]
@@ -235,7 +250,7 @@ class TestTurbines(unittest.TestCase):
         blade = {"aero_shape": {"chord": {"flag": True, "n_opt": 4, "index_start": 1, "index_end": 3}}}
         analysis = {"design_variables": {"monopile": design("monopile", ((5.0, 12.0), (0.005, 0.2))), "blade": blade}, "constraints": constraints,
                     "merit_figure": "structural_mass", "driver": {"optimization": {"flag": True}}}  # fmt: skip
-        with tempfile.TemporaryDirectory() as folder:
+        with run_folder() as folder:
             p = turbine("IEA-15-240-RWT.yaml", "modeling_options_iea15.yaml", folder, analysis, wind_speeds=[11.0])
             np.testing.assert_allclose(p["rawt.frequencies"][:2], p["fixedse.structural_frequencies"][:2], rtol=0.01)
             z, foot = p["rawt.z"], p["tower.ref_axis"][0, 2]
@@ -253,7 +268,7 @@ class TestTurbines(unittest.TestCase):
                      "mooring": {"line_length": {"flag": True, "lower_bound": 100.0, "upper_bound": 1000.0}}}  # fmt: skip
         analysis = {"design_variables": variables, "constraints": constraints, "merit_figure": "structural_mass", "driver": {"optimization": flag}}
         files = [str(Path("..") / "09_floating" / x) for x in ("IEA-15-240-RWT_VolturnUS-S.yaml", "modeling_options.yaml")]
-        with tempfile.TemporaryDirectory() as folder:
+        with run_folder() as folder:
             p = turbine(*files, folder, analysis, wind_speeds=[14.0], strip_length=5.0, multiples=1)
             loads = p.model.wt.rawt.loads
             a = loads._state[1]
@@ -307,7 +322,7 @@ class TestTurbines(unittest.TestCase):
                      "drivetrain": {"lss_diameter": {"flag": True, "lower_bound": 0.5, "upper_bound": 6.0},
                                     "bedplate_flange_thickness": {"flag": True, "lower_bound": 0.01, "upper_bound": 0.2}}}  # fmt: skip
         analysis = {"design_variables": variables, "constraints": constraints, "merit_figure": "blade_mass", "driver": {"optimization": {"flag": True}}}
-        with tempfile.TemporaryDirectory() as folder:
+        with run_folder() as folder:
             p = turbine("IEA-3p4-130-RWT.yaml", "modeling_options_iea3p4.yaml", folder, analysis, wind_speeds=[10.0], blade_fatigue=True, drivetrain_fatigue=True,
                         blade_shapes=2, multiples=2, blade_sections=[0.0, 0.2, 0.5])  # fmt: skip
             loads = p.model.wt.rawt.loads
@@ -332,7 +347,7 @@ class TestTurbines(unittest.TestCase):
         """Constraints that need an option of the module, and an option that needs flexible blades."""
         base = {"merit_figure": "blade_mass", "driver": {"optimization": {"flag": True}},
                 "design_variables": {"drivetrain": {"lss_diameter": {"flag": True, "lower_bound": 0.5, "upper_bound": 6.0}}}}  # fmt: skip
-        with tempfile.TemporaryDirectory() as folder:
+        with run_folder() as folder:
             run = lambda part, k, **o: turbine("IEA-3p4-130-RWT.yaml", "modeling_options_iea3p4.yaml", folder, {**base, "constraints": {part: {k: {"flag": True}}}}, **o)
             with self.assertRaisesRegex(ValueError, "drivetrain_fatigue"):
                 run("drivetrain", "lss_fatigue")
@@ -341,7 +356,7 @@ class TestTurbines(unittest.TestCase):
 
     def test_wrong_use(self):
         """RAWT needs the forward mode, and modules for the rotor and nacelle."""
-        with tempfile.TemporaryDirectory() as folder:
+        with run_folder() as folder:
             p = turbine("IEA-3p4-130-RWT.yaml", "modeling_options_iea3p4.yaml", folder, wind_speeds=[10.0])
             loads = p.model.wt.rawt.loads
             with self.assertRaises(NotImplementedError):
@@ -351,6 +366,6 @@ class TestTurbines(unittest.TestCase):
         """Constraints with these loads need the module."""
         analysis = {"constraints": {"tower": {"fatigue": {"flag": True}}}, "driver": {"optimization": {"flag": True}}, "merit_figure": "tower_mass",
                     "design_variables": {"tower": design("tower", ((2.0, 10.0), (0.005, 0.1)))}}  # fmt: skip
-        with tempfile.TemporaryDirectory() as folder:
+        with run_folder() as folder:
             with self.assertRaisesRegex(ValueError, "RAWT"):
                 turbine("IEA-3p4-130-RWT.yaml", "modeling_options_iea3p4.yaml", folder, analysis, flag=False)
