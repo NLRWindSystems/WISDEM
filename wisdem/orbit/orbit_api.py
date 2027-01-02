@@ -13,6 +13,7 @@ from warnings import warn
 
 import openmdao.api as om
 
+from wisdem.orbit.weather import installation_weather
 from wisdem.commonse.component import MatrixFreeComponent
 from ORBIT import ProjectManager
 
@@ -36,6 +37,9 @@ class Orbit(om.Group):
         self.options.declare("jacket", default=False)
         self.options.declare("jacket_legs", default=0)
         self.options.declare("quiet", default=False)
+        self.options.declare("weather_file", default="", desc="Weather of the installation; none if empty")
+        self.options.declare("weather_series", default="typical", values=["typical", "historical"])
+        self.options.declare("start_month", default=1, lower=1, upper=12)
 
     def setup(self):
         """Define all input variables from all models."""
@@ -74,6 +78,10 @@ class Orbit(om.Group):
                 floating=self.options["floating"],
                 jacket=self.options["jacket"],
                 jacket_legs=self.options["jacket_legs"],
+                quiet=self.options["quiet"],
+                weather_file=self.options["weather_file"],
+                weather_series=self.options["weather_series"],
+                start_month=self.options["start_month"],
             ),
             promotes=["*"],
         )
@@ -91,16 +99,13 @@ class OrbitWisdem(MatrixFreeComponent):
         self.options.declare("jacket", default=False)
         self.options.declare("jacket_legs", default=0)
         self.options.declare("quiet", default=False)
+        self.options.declare("weather_file", default="", desc="Weather of the installation; none if empty")
+        self.options.declare("weather_series", default="typical", values=["typical", "historical"])
+        self.options.declare("start_month", default=1, lower=1, upper=12)
 
     def setup(self):
         """Define all the inputs."""
         # Inputs
-        # self.add_discrete_input(
-        #     'weather_file',
-        #     'block_island',
-        #     desc='Weather file to use for installation times.'
-        # )
-
         # Vessels
         self.add_discrete_input(
             "wtiv",
@@ -795,7 +800,12 @@ class OrbitWisdem(MatrixFreeComponent):
             discrete_outputs,
         )
 
-        project = ProjectManager(config)
+        weather = None
+        if self.options["weather_file"]:
+            weather = installation_weather(
+                self.options["weather_file"], self.options["weather_series"], self.options["start_month"]
+            ).copy()
+        project = ProjectManager(config, weather=weather)
         if quiet_flag:
             with HiddenPrints():
                 project.run()

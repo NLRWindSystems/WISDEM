@@ -1098,6 +1098,9 @@ class WindPark(om.Group):
                         jacket=modeling_options["flags"]["jacket"],
                         jacket_legs=modeling_options["WISDEM"]["FixedBottomSE"]["n_legs"],
                         quiet=modeling_options["WISDEM"]["BOS"]["quiet"],
+                        weather_file=modeling_options["WISDEM"]["BOS"]["weather_file"],
+                        weather_series=modeling_options["WISDEM"]["BOS"]["weather_series"],
+                        start_month=modeling_options["WISDEM"]["BOS"]["installation_start_month"],
                     ),
                 )
             else:
