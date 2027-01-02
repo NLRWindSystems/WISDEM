@@ -5,6 +5,7 @@ from wisdem.rotorse.deflected_blade import blade_deflects
 from wisdem.rotorse.rotor import RotorAngles, RotorSE, RotorSEPerf, RotorSEProp
 from wisdem.towerse.tower import TowerHeel, TowerSE, TowerSEPerf, TowerSEProp
 from wisdem.orbit.orbit_api import Orbit
+from wisdem.wombat.fatigue_failures import FatigueFailures
 from wisdem.wombat.wombat_api import Wombat
 from wisdem.floatingse.floating import FloatingSE, FloatingSEPerf, FloatingSEProp
 from wisdem.fixed_bottomse.jacket import JacketSE, JacketSEPerf, JacketSEProp
@@ -12,7 +13,7 @@ from wisdem.glue_code.gc_RunTools import Outputs_2_Screen
 from wisdem.drivetrainse.drivetrain import DrivetrainSE
 from wisdem.drivetrainse.generator import Generator as GeneratorDesign
 from wisdem.drivetrainse.drive_components import ElasticRNA
-from wisdem.rawt.integration import RAWT, TurbineLoads
+from wisdem.rawt.integration import PLACES, RAWT, Layout, TurbineLoads
 from wisdem.rawt.platform_inputs import PlatformInputs
 from wisdem.fixed_bottomse.monopile import MonopileSE, MonopileSEPerf, MonopileSEProp
 from wisdem.glue_code.gc_WT_DataStruc import WindTurbineOntologyOpenMDAO
@@ -122,7 +123,7 @@ class WT_RNTA(om.Group):
                 self.add_subsystem("towerse_heel", TowerHeel(modeling_options=modeling_options))
 
         if modeling_options["flags"]["rawt"]:
-            self.add_subsystem("rawt", RAWT(modeling_options=modeling_options))
+            self.add_subsystem("rawt", RAWT(modeling_options=modeling_options, expected=modeling_options["flags"]["fatigue_failures"]))
 
         # After the substructures, because it uses their frequencies
         if modeling_options["flags"]["blade"] and modeling_options["flags"]["tower"]:
@@ -1054,6 +1055,32 @@ class WindPark(om.Group):
         self.options.declare("modeling_options")
         self.options.declare("opt_options")
 
+    def _add_fatigue_failures(self, modeling_options):
+        """Failures of the parts for which RAWT calculates the fatigue, for WOMBAT."""
+        own, L = modeling_options["WISDEM"]["RAWT"], Layout(modeling_options)
+        m, pile, shapes, connections, slopes = len(L.nodes) - 1, L.foot, {}, {}, {}
+        places = np.arange(4 * m).reshape(2, m, 2)  # of the damage of the welds: end of a section, section, direction
+        for name, at in (("monopile", slice(0, pile)), ("tower", slice(pile, m))):
+            if places[:, at].size:
+                shapes[name] = places[:, at].size
+                connections["rawt.expected.damage", name] = dict(src_indices=places[:, at].ravel(), flat_src_indices=True)
+        if own["blade_fatigue"]:
+            laminates = modeling_options["rawt"]["laminates"]
+            shapes["blade"], slopes["blade"] = (len(laminates), len(own["blade_sections"])), max(x[2] for x in laminates)
+            connections["rawt.expected_parts.damage_blade", "blade"] = {}
+        if own["drivetrain_fatigue"]:
+            for name, n in zip(("shaft", "bedplate"), PLACES[bool(modeling_options["WISDEM"]["DriveSE"]["direct"])]):
+                shapes[name] = n
+                connections["rawt.expected_parts.damage_" + name, name] = {}
+        uncertainty = modeling_options["WISDEM"]["OpEx"]["stress_uncertainty"]
+        self.add_subsystem("fatigue_failures", FatigueFailures(shapes=shapes, slopes=slopes, stress_uncertainty=uncertainty))
+        for (source, name), more in connections.items():
+            self.connect(source, "fatigue_failures.damage_" + name, **more)
+        self.connect("configuration.lifetime", "fatigue_failures.lifetime")
+        if "monopile" in shapes:
+            self.connect("fixedse.monopile_cost", "fatigue_failures.monopile_cost")
+        self.connect("towerse.tower_cost", "fatigue_failures.tower_cost")
+
     def setup(self):
         modeling_options = self.options["modeling_options"]
         opt_options = self.options["opt_options"]
@@ -1075,6 +1102,9 @@ class WindPark(om.Group):
                 )
             else:
                 self.add_subsystem("landbosse", LandBOSSE())
+
+        if modeling_options["flags"]["fatigue_failures"]:
+            self._add_fatigue_failures(modeling_options)
 
         if modeling_options["flags"]["opex"]:
             if model_bos:
@@ -1197,6 +1227,8 @@ class WindPark(om.Group):
             self.connect("opex.reduced_speed_end", "wombat.reduced_speed_end")
             self.connect("opex.reduced_speed", "wombat.reduced_speed")
             self.connect("opex.random_seed", "wombat.random_seed")
+            if modeling_options["flags"]["fatigue_failures"]:
+                self.connect("fatigue_failures.failures", "wombat.fatigue_failures")
             self.connect("tcc.turbine_cost_kW", "wombat.turbine_capex_kw")
             self.connect("configuration.rated_power", "wombat.turbine_capacity")
 

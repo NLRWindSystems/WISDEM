@@ -129,6 +129,7 @@ class WindTurbineOntologyPython(object):
 
         # Response of the whole turbine
         flags["rawt"] = bool(self.modeling_options["WISDEM"]["RAWT"]["flag"])
+        flags["fatigue_failures"] = bool(flags["rawt"] and flags["opex"] and flags["bos"] and self.modeling_options["WISDEM"]["OpEx"]["fatigue_failures"])
         if flags["rawt"]:
             if flags["jacket"]:
                 raise NotImplementedError("RAWT has no jackets")
