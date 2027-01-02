@@ -131,3 +131,15 @@ Table XX: [TODO: Update citation when paper is published]
 +------------------+-----------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 | Substation       | process   | Operations specific to substation construction, including a land survey; installation of stormwater and pollution mitigation measures; construction of dead-end structures, foundations, conductors, transformers, relays, controls, and breakers; and restoration of the rights of way.                  |
 +------------------+-----------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+
+Differences from LandBOSSE 2.6.4
+################################
+
+WISDEM contains a copy of LandBOSSE, in which these errors are corrected. They have also been reported to the developers of LandBOSSE (pull requests 212, 213 and 214).
+
+- **Radius of the foundation.** The check against gapping was reversed and never governed. With the correction it governs the turbines tested, of 1.5 to 6 MW, and the cost of foundations rises by 38 to 58% for the 1.5 MW project.
+- **Collection system.** The distance from the strings to the substation is calculated in rotor diameters, and counted as kilometers. The costs of the collection system fall by 32 to 65% for the 1.5 MW project. LandBOSSE 2.6.4 converts it, but also converts the distance for a single string, which is in kilometers already.
+- **Steel for reinforcement.** The density was 9490 instead of 7850 kg/m³, and metric tons had the prices of short tons.
+- **Roads.** The mobilization cost contained the factor for existing roads twice.
+- **Erection.** Offload cranes use the wind speed at the lifting height also if it is above the last one of the table. Wind delays at the end of the mission count, and the hourly costs of management crews count all workers.

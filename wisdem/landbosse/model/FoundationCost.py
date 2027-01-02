@@ -196,9 +196,9 @@ class FoundationCost(CostModule):
         # Constants used in FoundationCost class. Making this data private (hidden from outside of this class): #TODO: Change private variables to protected.
         self._kg_per_tonne = 1000
         self._cubicm_per_cubicft = 0.0283168
-        self._steel_density = 9490  # kg / m^3
+        self._steel_density = 7850  # kg / m^3
         self._cubicyd_per_cubicm = 1.30795
-        self._ton_per_tonne = 0.907185
+        self._tonne_per_short_ton = 0.907185
 
     def calculate_foundation_load(self, foundation_load_input_data, foundation_load_output_data):
         """
@@ -347,14 +347,14 @@ class FoundationCost(CostModule):
         r_test_gapping = max(r_overturn, r_slipping)
 
         # calculate foundation radius based on gapping
-        # check if gapping constrain is already satisfied - r / 3 < e
+        # check if gapping constraint is already satisfied - e <= r / 3
         foundation_vol = np.pi * r_test_gapping**2 * foundation_load_input_data["depth"]
         v_1 = (
             foundation_vol * (vol_fraction_fill * unit_weight_fill + vol_fraction_concrete * unit_weight_concrete)
             + f_dead
         )
         e = m_tot / v_1
-        if (r_test_gapping / 3) < e:
+        if e <= (r_test_gapping / 3):
             r_gapping = 0
         else:
 
@@ -480,6 +480,7 @@ class FoundationCost(CostModule):
             * 0.012
             * self._steel_density
             / self._kg_per_tonne
+            / self._tonne_per_short_ton
         )
         concrete_volume_cubic_yards_per_turbine = (
             material_needs_per_turbine_output_data["foundation_volume_concrete_m3_per_turbine"]
@@ -588,6 +589,7 @@ class FoundationCost(CostModule):
             )
             management_crew = management_crew.assign(
                 hourly_costs_total=management_crew["Hourly rate USD per hour"]
+                * management_crew["Number of workers"]
                 * self.input_dict["hour_day"][self.input_dict["time_construct"]]
                 * num_days
             )

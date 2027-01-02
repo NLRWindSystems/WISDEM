@@ -416,6 +416,7 @@ class SitePreparationCost(CostModule):
             )
             management_crew = management_crew.assign(
                 hourly_costs_total=management_crew["Hourly rate USD per hour"]
+                * management_crew["Number of workers"]
                 * self.input_dict["hour_day"][self.input_dict["time_construct"]]
                 * num_days
             )
@@ -726,17 +727,15 @@ class SitePreparationCost(CostModule):
         # set mobilization cost equal to 5% of total road cost for utility scale model and function of
         # of turbine size for distributed wind:
         if calculate_cost_input_dict["num_turbines"] > 10:
-            mobilization_costs_new_roads = road_cost["Cost USD"].sum() * 0.05
-            mobilization_costs_new_plus_old_roads = self.new_and_existing_total_road_cost(mobilization_costs_new_roads)
+            mobilization_costs_new_plus_old_roads = road_cost["Cost USD"].sum() * 0.05
             mobilization_costs = pd.DataFrame(
                 [["Mobilization", mobilization_costs_new_plus_old_roads, "Roads"]],
                 columns=road_cost_columns,
             )
         else:
-            mobilization_costs_new_roads = road_cost["Cost USD"].sum() * self.mobilization_cost_multiplier(
+            mobilization_costs_new_plus_old_roads = road_cost["Cost USD"].sum() * self.mobilization_cost_multiplier(
                 calculate_cost_input_dict["turbine_rating_MW"]
             )
-            mobilization_costs_new_plus_old_roads = self.new_and_existing_total_road_cost(mobilization_costs_new_roads)
 
             if calculate_cost_input_dict["turbine_rating_MW"] >= 0.1:
                 mobilization_costs = pd.DataFrame(
