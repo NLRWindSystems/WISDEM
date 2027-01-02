@@ -100,7 +100,7 @@ class TestWeather(unittest.TestCase):
     def testInstallation(self):
         """Weather delays the installation, and less so if it begins in the summer."""
         cost, hours = [], []
-        for options in ({}, dict(weather_file=EAST, start_month=7), dict(weather_file=EAST)):
+        for options in (dict(weather_file="none"), dict(start_month=7), dict(weather_file=EAST, start_month=1)):
             p = om.Problem(reports=False)
             p.model.add_subsystem("bos", Orbit(floating=False, quiet=True, **options), promotes=["*"])
             p.setup()

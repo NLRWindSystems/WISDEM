@@ -30,16 +30,18 @@ to
 Weather during the installation
 -------------------------------
 
-Without weather, no installation task has to wait, and ORBIT underestimates the installation costs. The block ``BOS`` of the modeling options can name a file with hourly wind speeds and wave heights:
+Installation tasks wait until wind and waves are below the limits of the vessels for long enough. These options are in the block ``BOS`` of the modeling options:
 
 .. code-block:: yaml
 
     WISDEM:
         BOS:
             flag: True
-            weather_file: era5_40.0N_72.5W_1990_2020.pqt  # from the library of WOMBAT, or a path
+            weather_file: default  # or none, a path, or a name in the library of WOMBAT
             weather_series: typical  # or historical
             installation_start_month: 4
+
+With ``default``, the weather is the same as for operation and maintenance: U.S. east coast for fixed-bottom, and U.S. west coast for floating wind farms. The installation begins in April. Versions up to 4.4 had no weather, which is still possible with ``none``, and underestimates the installation costs.
 
 The result depends on the years of the data. With ``historical``, the installation begins in the first year of the file. With ``typical``, it uses one year that repeats, and that consists of twelve real months. Each one is from the year whose working windows are closest to the average of all years. Working windows are compared by the share of hours in windows of at least 1, 6, 12, 24, and 48 hours, for three pairs of limits of wave height and wind speed. An average of all years, hour by hour, would have neither storms nor calm periods.
 

@@ -635,8 +635,8 @@ properties:
                     flag: *flag
                     weather_file:
                         type: string
-                        description: Hourly weather that delays the installation of offshore wind farms (only ORBIT). Path to a csv or parquet file with the columns datetime, windspeed (m/s), and waveheight (m), or the name of a file in the weather library of WOMBAT, such as era5_40.0N_72.5W_1990_2020.pqt (U.S. east coast) or era5_41.0N_125.0W_1989_2019.pqt (U.S. west coast). Without a file there are no delays.
-                        default: ""
+                        description: Hourly weather that delays the installation of offshore wind farms (only ORBIT). Path to a csv or parquet file with the columns datetime, windspeed (m/s), and waveheight (m), or the name of a file in the weather library of WOMBAT. With default, it is the weather that WOMBAT uses for operation and maintenance, era5_40.0N_72.5W_1990_2020.pqt (U.S. east coast) for fixed-bottom and era5_41.0N_125.0W_1989_2019.pqt (U.S. west coast) for floating wind farms. With none, there are no delays.
+                        default: default
                     weather_series:
                         type: string
                         enum: ["typical", "historical"]
@@ -644,10 +644,10 @@ properties:
                         default: typical
                     installation_start_month:
                         type: integer
-                        description: Month in which the installation begins. Only used with a weather file.
+                        description: Month in which the offshore installation begins. Without weather it has no effect.
                         minimum: 1
                         maximum: 12
-                        default: 1
+                        default: 4
                     plant_turbine_spacing:
                         type: number
                         description: Distance between turbines in the primary grid streamwise direction in rotor diameters

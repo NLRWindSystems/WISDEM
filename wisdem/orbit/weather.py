@@ -16,6 +16,10 @@ import pandas as pd
 
 COLUMNS = ["windspeed", "waveheight"]
 
+# Weather of the library of WOMBAT, the same as for operation and maintenance
+DEFAULT_FIXED = "era5_40.0N_72.5W_1990_2020.pqt"
+DEFAULT_FLOATING = "era5_41.0N_125.0W_1989_2019.pqt"
+
 # Limits of wave height (m) and wind speed (m/s) of cable, heavy lift and towing vessels in the library of ORBIT
 LIMITS = ((2.0, 25.0), (2.5, 15.0), (3.0, 15.0))
 
@@ -95,7 +99,7 @@ def typical_year(weather):
 
 
 @lru_cache(maxsize=8)
-def installation_weather(filename, series="typical", start_month=1, length=12):
+def installation_weather(filename, series="typical", start_month=4, length=12):
     """Weather in the format of ORBIT.
 
     Parameters
