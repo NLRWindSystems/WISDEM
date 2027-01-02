@@ -633,6 +633,21 @@ properties:
                 default: {}
                 properties:
                     flag: *flag
+                    weather_file:
+                        type: string
+                        description: Hourly weather that delays the installation of offshore wind farms (only ORBIT). Path to a csv or parquet file with the columns datetime, windspeed (m/s), and waveheight (m), or the name of a file in the weather library of WOMBAT. With default, it is the weather that WOMBAT uses for operation and maintenance, era5_40.0N_72.5W_1990_2020.pqt (U.S. east coast) for fixed-bottom and era5_41.0N_125.0W_1989_2019.pqt (U.S. west coast) for floating wind farms. With none, there are no delays.
+                        default: default
+                    weather_series:
+                        type: string
+                        enum: ["typical", "historical"]
+                        description: With typical, the installation uses a year of twelve real months, each from the year whose working windows are closest to the average of all years in the file. With historical, it begins in the first year of the file.
+                        default: typical
+                    installation_start_month:
+                        type: integer
+                        description: Month in which the offshore installation begins. Without weather it has no effect.
+                        minimum: 1
+                        maximum: 12
+                        default: 4
                     plant_turbine_spacing:
                         type: number
                         description: Distance between turbines in the primary grid streamwise direction in rotor diameters
@@ -784,7 +799,7 @@ properties:
                         default: 19
                     equipment_dispatch_distance:
                         type: number
-                        description: Distance, in km, that servicing equipment must travel daily to reach the wind farm.
+                        description: Distance, in km, that the crew transfer vessels (offshore) or trucks (land-based) travel daily to reach the wind farm. Cranes on land stay at the wind farm until their work is done. Vessels that have a distance of their own in the library keep it.
                         units: km
                         minimum: 0
                         maximum: 1e3
@@ -867,6 +882,17 @@ properties:
                         minimum: 0
                         maximum: 100
                         default: 0
+                    fatigue_failures:
+                        type: boolean
+                        description: Add failures by fatigue from the damage that RAWT calculates for tower, monopile, blades, main shaft and bedplate. They come on top of the failures in the data of WOMBAT. It needs the module RAWT, with blade_fatigue and drivetrain_fatigue for the last three.
+                        default: True
+                    stress_uncertainty:
+                        type: number
+                        description: Coefficient of variation of the stress for the probability of these failures, for loads, response and stress concentration together. DNVGL-RP-C203 names 0.15 to 0.20 for loads and response and 0.05 to 0.10 for the stress concentration.
+                        unit: none
+                        minimum: 0.0
+                        maximum: 1.0
+                        default: 0.15
                     random_seed:
                         type: number
                         description: Random seed for the internal random generator.

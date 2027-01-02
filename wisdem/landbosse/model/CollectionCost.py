@@ -412,7 +412,7 @@ class ArraySystem(CostModule):
     # TODO: change length_to_substation calculation as a user defined input?
     @staticmethod
     def calc_cable_len_to_substation(
-        distance_to_grid, turbine_spacing_rotor_diameters, row_spacing_rotor_diameters, num_strings
+        distance_to_grid, turbine_spacing_rotor_diameters, row_spacing_rotor_diameters, num_strings, rotor_diameter_m
     ):
         """
         Calculate the distance for the largest cable run to substation
@@ -463,6 +463,8 @@ class ArraySystem(CostModule):
                         row_spacing_rotor_diameters**2
                         + (turb_space_scaling * idx * turbine_spacing_rotor_diameters) ** 2
                     )
+                    * rotor_diameter_m
+                    * 1e-3  # km
                 )
 
         else:
@@ -642,6 +644,7 @@ class ArraySystem(CostModule):
                 self.input_dict["turbine_spacing_rotor_diameters"],
                 self.input_dict["row_spacing_rotor_diameters"],
                 self.output_dict["num_strings"],
+                self.input_dict["rotor_diameter_m"],
             )
         else:
             self.output_dict["distance_to_grid_connection_km"] = self.input_dict["distance_to_grid_connection_km"]
@@ -820,6 +823,7 @@ class ArraySystem(CostModule):
             )
             management_crew = management_crew.assign(
                 hourly_costs_total=management_crew["Hourly rate USD per hour"]
+                * management_crew["Number of workers"]
                 * self.input_dict["hour_day"][self.input_dict["time_construct"]]
                 * num_days
             )

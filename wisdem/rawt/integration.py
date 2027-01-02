@@ -669,6 +669,8 @@ class RotorPartFatigue(ExplicitComponent):
     -------
     constr_blade_fatigue : numpy array[4, n_place]
     constr_shaft_fatigue, constr_bedplate_fatigue : numpy array[n_place]
+    damage_blade, damage_shaft, damage_bedplate
+        the same as damage in the lifetime: 1 at failure
     """
 
     TIME = ("V_mean", "weibull_k", "V_in", "V_out", "lifetime")
@@ -694,9 +696,11 @@ class RotorPartFatigue(ExplicitComponent):
             self.add_input("blade_del", np.zeros((n_case,) + n))
             self.add_input("blade_mean", np.zeros((n_case,) + n))
             self.add_output("constr_blade_fatigue", np.zeros(n))
+            self.add_output("damage_blade", np.zeros(n))
         for part, n in o["n_place"].items():
             self.add_input(part + "_del", np.zeros((n_case, 2, n)), units="Pa")
             self.add_output("constr_{}_fatigue".format(part), np.zeros(n))
+            self.add_output("damage_" + part, np.zeros(n))
 
     def setup_partials(self):
         o, q = self.options, len(self.options["speeds"])
@@ -704,11 +708,11 @@ class RotorPartFatigue(ExplicitComponent):
         if o["laminates"]:
             n = len(o["laminates"]) * o["n_section"]
             i, c = np.mgrid[:n, :q].reshape(2, -1)
-            self.declare_partials("constr_blade_fatigue", ["blade_del", "blade_mean"], rows=i, cols=c * n + i)
+            self.declare_partials(["constr_blade_fatigue", "damage_blade"], ["blade_del", "blade_mean"], rows=i, cols=c * n + i)
         for part, n in o["n_place"].items():
             of = "constr_{}_fatigue".format(part)
             i, c, k = np.mgrid[:n, :q, :2].reshape(3, -1)
-            self.declare_partials(of, part + "_del", rows=i, cols=(2 * c + k) * n + i)
+            self.declare_partials([of, "damage_" + part], part + "_del", rows=i, cols=(2 * c + k) * n + i)
 
     def _seconds(self, V_mean, weibull_k, V_in, V_out, lifetime):
         return bin_probabilities(self.options["speeds"], V_in, V_out, V_mean, weibull_k) * lifetime * 365.25 * 86400
@@ -742,18 +746,21 @@ class RotorPartFatigue(ExplicitComponent):
         seconds = self._seconds(*(inputs[k][0] for k in self.TIME))
         if o["laminates"]:
             m = np.array([x[2] for x in o["laminates"]])[:, None]
-            outputs["constr_blade_fatigue"] = self._sum(seconds, self._laminate(inputs)[0], m)[0]
+            outputs["constr_blade_fatigue"] = u = self._sum(seconds, self._laminate(inputs)[0], m)[0]
+            outputs["damage_blade"] = u**m
         for part in o["n_place"]:
-            outputs["constr_{}_fatigue".format(part)] = self._steel(part, seconds, inputs[part + "_del"][:q])[0]
+            for of, damage in (("constr_{}_fatigue".format(part), False), ("damage_" + part, True)):
+                outputs[of] = self._steel(part, seconds, inputs[part + "_del"][:q], damage)[0]
 
-    def _steel(self, part, seconds, x):
-        """Result with the smaller damage of both slopes, and its derivatives."""
+    def _steel(self, part, seconds, x, damage=False):
+        """The smaller result of both slopes, ratio of the stress or damage, and its derivatives."""
         curve = welds.Curve.dnv(self.options["classes"][part], "air")
         parts = []
         for k, (a, m) in enumerate(((curve.a1, curve.m1), (curve.a2, curve.m2))):
             factor = self.options["gamma"] / a ** (1 / m)
             u, by_x, by_time = self._sum(seconds, factor * x[:, k], m)
-            parts.append((u, factor * by_x, by_time))
+            slope = m * u ** (m - 1) if damage else np.ones_like(u)
+            parts.append((u**m if damage else u, factor * by_x * slope, by_time * slope))
         (u, x0, t0), (v, x1, t1) = parts
         first = u <= v
         return np.where(first, u, v), np.stack((x0 * first, x1 * ~first), 1), np.where(first, t0, t1)
@@ -766,13 +773,15 @@ class RotorPartFatigue(ExplicitComponent):
         if o["laminates"]:
             m = np.array([x[2] for x in o["laminates"]])[:, None]
             ratio, by_range, by_mean = self._laminate(inputs)
-            _, by_ratio, results["constr_blade_fatigue"] = self._sum(seconds, ratio, m)
-            for k, x in (("blade_del", by_range), ("blade_mean", by_mean)):
-                partials["constr_blade_fatigue", k] = (by_ratio * x).reshape(q, -1).T.ravel()
+            u, by_ratio, by_time = self._sum(seconds, ratio, m)
+            for of, slope in (("constr_blade_fatigue", 1.0), ("damage_blade", m * u ** (m - 1))):
+                results[of] = by_time * slope
+                for k, x in (("blade_del", by_range), ("blade_mean", by_mean)):
+                    partials[of, k] = (by_ratio * slope * x).reshape(q, -1).T.ravel()
         for part in o["n_place"]:
-            of = "constr_{}_fatigue".format(part)
-            _, by_x, results[of] = self._steel(part, seconds, inputs[part + "_del"][:q])
-            partials[of, part + "_del"] = np.moveaxis(by_x, 2, 0).ravel()
+            for of, damage in (("constr_{}_fatigue".format(part), False), ("damage_" + part, True)):
+                _, by_x, results[of] = self._steel(part, seconds, inputs[part + "_del"][:q], damage)
+                partials[of, part + "_del"] = np.moveaxis(by_x, 2, 0).ravel()
         for k, name in enumerate(self.TIME):
             ds = np.imag(self._seconds(*(v + 1j * STEP * (i == k) for i, v in enumerate(time)))) / STEP
             for of, by_time in results.items():
@@ -788,6 +797,7 @@ class RAWT(om.Group):
 
     def initialize(self):
         self.options.declare("modeling_options")
+        self.options.declare("expected", default=False, desc="also the damage without safety factors, `expected` and `expected_parts`, for the probability of failures")
 
     def setup(self):
         opt = self.options["modeling_options"]
@@ -801,27 +811,25 @@ class RAWT(om.Group):
             "loads", TurbineLoads(modeling_options=opt, **{"n_" + k: n for k, n in places.items()}), promotes_inputs=["*"],
             promotes_outputs=["acceleration", "overspeed", "frequencies"] + ["tip_deflection"] * own["blade_fatigue"],
         )  # fmt: skip
-        self.add_subsystem(
-            "fatigue",
-            TubeFatigue(
-                layout=L, speeds=[c.wind_speed for c in cases[:n_fatigue]], n_case=len(cases), weld_class=own["weld_class"],
-                water=own["water_environment"] if L.monopile else None, misalignment=own["misalignment"], gamma=module["gamma_fatigue"],
-            ),
-            promotes=["z", "outer_diameter", "thickness", "V_mean", "weibull_k", "V_in", "V_out", "lifetime", "constr_fatigue", "damage"],
-        )  # fmt: skip
-        self.connect("loads.moment_spectral", "fatigue.moment_spectral")
+        speeds = [c.wind_speed for c in cases[:n_fatigue]]
+        tube = lambda gamma: TubeFatigue(
+            layout=L, speeds=speeds, n_case=len(cases), weld_class=own["weld_class"], water=own["water_environment"] if L.monopile else None,
+            misalignment=own["misalignment"], gamma=gamma)  # fmt: skip
+        parts = lambda gamma_mean, gamma_range, gamma: RotorPartFatigue(
+            speeds=speeds, n_case=len(cases), laminates=opt["rawt"].get("laminates"), n_section=len(own["blade_sections"]), gamma_mean=gamma_mean,
+            gamma_range=gamma_range, gamma=gamma, n_place=places, classes={k: own[k + "_class"] for k in places})  # fmt: skip
+        time = ["V_mean", "weibull_k", "V_in", "V_out", "lifetime"]
+        shape = ["z", "outer_diameter", "thickness"]
+        self.add_subsystem("fatigue", tube(module["gamma_fatigue"]), promotes=time + shape + ["constr_fatigue", "damage"])
+        if self.options["expected"]:
+            self.add_subsystem("expected", tube(1.0), promotes_inputs=time + shape)
+        self.connect("loads.moment_spectral", [k + ".moment_spectral" for k in ["fatigue"] + ["expected"] * self.options["expected"]])
         if places or own["blade_fatigue"]:
-            self.add_subsystem(
-                "parts",
-                RotorPartFatigue(
-                    speeds=[c.wind_speed for c in cases[:n_fatigue]], n_case=len(cases), laminates=opt["rawt"].get("laminates"), n_section=len(own["blade_sections"]),
-                    gamma_mean=own["gamma_composite_mean"], gamma_range=own["gamma_composite_range"], gamma=own["gamma_fatigue"], n_place=places,
-                    classes={k: own[k + "_class"] for k in places},
-                ),
-                promotes=["V_mean", "weibull_k", "V_in", "V_out", "lifetime", "constr_*"],
-            )  # fmt: skip
+            self.add_subsystem("parts", parts(own["gamma_composite_mean"], own["gamma_composite_range"], own["gamma_fatigue"]), promotes=time + ["constr_*"])
+            if self.options["expected"]:
+                self.add_subsystem("expected_parts", parts(1.0, 1.0, 1.0), promotes_inputs=time)
             for k in ["blade_del", "blade_mean"] * own["blade_fatigue"] + [k + "_del" for k in places]:
-                self.connect("loads." + k, "parts." + k)
+                self.connect("loads." + k, [x + "." + k for x in ["parts"] + ["expected_parts"] * self.options["expected"]])
         if L.floating:
             self.add_subsystem(
                 "platform",

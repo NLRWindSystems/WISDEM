@@ -3,11 +3,29 @@
 from copy import deepcopy
 from uuid import uuid4
 
+import numpy as np
 import openmdao.api as om
 
 from wisdem.commonse.component import MatrixFreeComponent
 from wombat import Simulation
 from wombat.core.library import DEFAULT_DATA, load_yaml, load_weather
+
+from wisdem.wombat.fatigue_failures import add_fatigue_failures
+
+# Failures of the turbine that can be changed, with their numbers in the data of WOMBAT
+_REPAIRS = {"minor_repair": 0, "major_repair": 1, "replacement": 2}
+FAILURES = {
+    "power_converter": _REPAIRS,
+    "electrical_system": _REPAIRS,
+    "hydraulic_pitch_system": _REPAIRS,
+    "ballast_pump": {"minor_repair": 0},
+    "yaw_system": _REPAIRS,
+    "rotor_blades": _REPAIRS,
+    "generator": _REPAIRS,
+    "drive_train": _REPAIRS,
+    "anchor": {"major_repair": 0, "replacement": 1},
+    "mooring_lines": _REPAIRS | {"buoyancy_module_replacement": 3},
+}
 
 
 class Wombat(om.Group):
@@ -42,7 +60,8 @@ class WombatWisdem(MatrixFreeComponent):
 
     Gradients take the positions of the turbines as fixed.  WOMBAT simulates random failures, and a layout that is 0.1%
     larger changes their order and with it the costs by up to 3%, more than any effect of the distances.  A derivative
-    with respect to the layout would be noise.  The costs themselves do use the current layout.
+    with respect to the layout would be noise.  The costs themselves do use the current layout.  The same holds for the
+    failures by fatigue.
     """
 
     derivative_method = "fd"  # the model rounds and works with tables, so that complex step is not possible
@@ -80,6 +99,7 @@ class WombatWisdem(MatrixFreeComponent):
                 "ctv": load_yaml(DEFAULT_DATA / "vessels", "ctv.yaml"),
                 "cab": load_yaml(DEFAULT_DATA / "vessels", "cab.yaml"),
                 "dsv": load_yaml(DEFAULT_DATA / "vessels", "dsv.yaml"),
+                "ahv": load_yaml(DEFAULT_DATA / "vessels", "ahv.yaml"),  # for moorings and anchors
                 "tugboat": load_yaml(DEFAULT_DATA / "vessels", "tugboat.yaml"),
             }
             config["fixed_costs"] = load_yaml(DEFAULT_DATA / "project/config", "fixed_costs_osw_floating.yaml")
@@ -89,7 +109,7 @@ class WombatWisdem(MatrixFreeComponent):
                 "base_export": load_yaml(DEFAULT_DATA / "cables", "osw_export.yaml"),
             }
             config["turbines"] = {"base_turbine": load_yaml(DEFAULT_DATA / "turbines", "12MW_osw_floating.yaml")}
-            config["port"] = load_yaml(DEFAULT_DATA / "project/port", "base_port.yaml")
+            config["port"] = load_yaml(DEFAULT_DATA / "project/port", "port_139km.yaml")
             config["weather"] = load_weather(DEFAULT_DATA / "weather/era5_41.0N_125.0W_1989_2019.pqt")[
                 ["datetime", "windspeed", "waveheight"]
             ]
@@ -136,7 +156,7 @@ class WombatWisdem(MatrixFreeComponent):
             "equipment_dispatch_distance",
             50,
             units="km",
-            desc="Distance, in km, that servicing equipment must travel daily to reach the wind farm",
+            desc="Distance, in km, that the crew transfer vessels or trucks travel daily to reach the wind farm; cranes on land stay there",
         )
         self.add_discrete_input(
             "n_ctv",
@@ -213,331 +233,26 @@ class WombatWisdem(MatrixFreeComponent):
 
         # Turbine modifications
         # All defaults are -1 to indicate the WOMBAT defaults will be used
-        self.add_input(
-            "power_converter_minor_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input(
-            "power_converter_minor_repair_time", -1, units="h", desc="Number of hours to complete the repair"
-        )
-        self.add_input(
-            "power_converter_minor_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "power_converter_major_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input(
-            "power_converter_major_repair_time", -1, units="h", desc="Number of hours to complete the repair"
-        )
-        self.add_input(
-            "power_converter_major_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "power_converter_replacement_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("power_converter_replacement_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "power_converter_replacement_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-
-        self.add_input(
-            "electrical_system_minor_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input(
-            "electrical_system_minor_repair_time", -1, units="h", desc="Number of hours to complete the repair"
-        )
-        self.add_input(
-            "electrical_system_minor_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "electrical_system_major_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input(
-            "electrical_system_major_repair_time", -1, units="h", desc="Number of hours to complete the repair"
-        )
-        self.add_input(
-            "electrical_system_major_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "electrical_system_replacement_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input(
-            "electrical_system_replacement_time", -1, units="h", desc="Number of hours to complete the repair"
-        )
-        self.add_input(
-            "electrical_system_replacement_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-
-        self.add_input(
-            "hydraulic_pitch_system_minor_repair_scale",
-            -1,
-            units="unitless",
-            desc="1 / mean time between failure (years)",
-        )
-        self.add_input(
-            "hydraulic_pitch_system_minor_repair_time", -1, units="h", desc="Number of hours to complete the repair"
-        )
-        self.add_input(
-            "hydraulic_pitch_system_minor_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "hydraulic_pitch_system_major_repair_scale",
-            -1,
-            units="unitless",
-            desc="1 / mean time between failure (years)",
-        )
-        self.add_input(
-            "hydraulic_pitch_system_major_repair_time", -1, units="h", desc="Number of hours to complete the repair"
-        )
-        self.add_input(
-            "hydraulic_pitch_system_major_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "hydraulic_pitch_system_replacement_scale",
-            -1,
-            units="unitless",
-            desc="1 / mean time between failure (years)",
-        )
-        self.add_input(
-            "hydraulic_pitch_system_replacement_time", -1, units="h", desc="Number of hours to complete the repair"
-        )
-        self.add_input(
-            "hydraulic_pitch_system_replacement_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-
-        self.add_input(
-            "ballast_pump_minor_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("ballast_pump_minor_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "ballast_pump_minor_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-
-        self.add_input(
-            "yaw_system_minor_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("yaw_system_minor_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "yaw_system_minor_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "yaw_system_major_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("yaw_system_major_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "yaw_system_major_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "yaw_system_replacement_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("yaw_system_replacement_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "yaw_system_replacement_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-
-        self.add_input(
-            "rotor_blades_minor_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("rotor_blades_minor_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "rotor_blades_minor_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "rotor_blades_major_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("rotor_blades_major_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "rotor_blades_major_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "rotor_blades_replacement_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("rotor_blades_replacement_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "rotor_blades_replacement_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-
-        self.add_input(
-            "generator_minor_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("generator_minor_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "generator_minor_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "generator_major_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("generator_major_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "generator_major_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "generator_replacement_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("generator_replacement_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "generator_replacement_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-
-        self.add_input(
-            "drive_train_minor_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("drive_train_minor_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "drive_train_minor_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "drive_train_major_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("drive_train_major_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "drive_train_major_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "drive_train_replacement_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("drive_train_replacement_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "drive_train_replacement_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-
-        self.add_input("anchor_minor_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)")
-        self.add_input("anchor_minor_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "anchor_minor_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input("anchor_major_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)")
-        self.add_input("anchor_major_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "anchor_major_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input("anchor_replacement_scale", -1, units="unitless", desc="1 / mean time between failure (years)")
-        self.add_input("anchor_replacement_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "anchor_replacement_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-
-        self.add_input(
-            "mooring_lines_minor_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("mooring_lines_minor_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "mooring_lines_minor_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "mooring_lines_major_repair_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("mooring_lines_major_repair_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "mooring_lines_major_repair_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "mooring_lines_replacement_scale", -1, units="unitless", desc="1 / mean time between failure (years)"
-        )
-        self.add_input("mooring_lines_replacement_time", -1, units="h", desc="Number of hours to complete the repair")
-        self.add_input(
-            "mooring_lines_replacement_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
-        )
-        self.add_input(
-            "mooring_lines_buoyancy_module_replacement_scale",
-            -1,
-            units="unitless",
-            desc="1 / mean time between failure (years)",
-        )
-        self.add_input(
-            "mooring_lines_buoyancy_module_replacement_time",
-            -1,
-            units="h",
-            desc="Number of hours to complete the repair",
-        )
-        self.add_input(
-            "mooring_lines_buoyancy_module_replacement_materials",
-            -1,
-            units="USD",
-            desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
+        for subassembly, failures in FAILURES.items():
+            for failure in failures:
+                name = f"{subassembly}_{failure}"
+                self.add_input(
+                    f"{name}_scale",
+                    -1,
+                    units="yr",
+                    desc="Scale of the Weibull distribution of the time between failures. It is the mean time between failures if the shape is 1, as in the WOMBAT defaults.",
+                )
+                self.add_input(f"{name}_time", -1, units="h", desc="Number of hours to complete the repair")
+                self.add_input(
+                    f"{name}_materials",
+                    -1,
+                    units="USD",
+                    desc="Total cost of materials used to complete the repair. If between 0 and 1, the cost is proportional to the turbine CapEx.",
+                )
+        self.add_discrete_input(
+            "fatigue_failures",
+            {},
+            desc="Further failures, from `FatigueFailures`: dictionaries with scale (years), shape and materials, by the names of its parts.",
         )
 
         # Outputs
@@ -586,25 +301,25 @@ class WombatWisdem(MatrixFreeComponent):
         self.add_output(
             "gross_capacity_factor",
             0.0,
-            units="USD",
+            units="unitless",
             desc="Ratio of potential to produce energy (internal IEC power curve-based w/o unmodeled losses) to theoretical maximum of energy production.",
         )
         self.add_output(
             "scheduled_task_completion_rate",
             0.0,
-            units="USD",
+            units="unitless",
             desc="Completion rate for all scheduled (maintenance) tasks.",
         )
         self.add_output(
             "unscheduled_task_completion_rate",
             0.0,
-            units="USD",
+            units="unitless",
             desc="Completion rate for all unscheduled (failure) events.",
         )
         self.add_output(
             "combined_task_completion_rate",
             0.0,
-            units="USD",
+            units="unitless",
             desc="Completion rate for all maintenance and failure events.",
         )
         self.add_output(
@@ -706,27 +421,8 @@ class WombatWisdem(MatrixFreeComponent):
         config["workday_end"] = discrete_inputs["workday_end"]
         config["project_capacity"] = inputs["project_capacity"][0]
         config["port_distance"] = inputs["equipment_dispatch_distance"][0]
-        start = discrete_inputs["maintenance_start"]
-        start = None if start == "None" else start
-        if start is not None:
-            config["maintenance_start"] = f'{start}/{config["start_year"]}'
-
-        start = discrete_inputs["non_operational_start"]
-        start = None if start == "None" else start
-        config["non_operational_start"] = start
-
-        end = discrete_inputs["non_operational_end"]
-        end = None if end == "None" else end
-        config["non_operational_end"] = end
-
-        start = discrete_inputs["reduced_speed_start"]
-        start = None if start == "None" else start
-        config["reduced_speed_start"] = start
-
-        end = discrete_inputs["reduced_speed_end"]
-        end = None if end == "None" else end
-        config["reduced_speed_end"] = end
-
+        for key in ("non_operational_start", "non_operational_end", "reduced_speed_start", "reduced_speed_end"):
+            config[key] = self._date(discrete_inputs[key])
         config["reduced_speed"] = inputs["reduced_speed"][0]
 
         if scenario == "osw-floating":
@@ -734,14 +430,14 @@ class WombatWisdem(MatrixFreeComponent):
                 [discrete_inputs["n_ctv"], "ctv"],
                 [1, "dsv"],
                 [1, "cab"],
+                [1, "ahv"],
             ]
-            config["port"]["tugboats"] = [discrete_inputs["n_tugboats"], "tugboat"]
-            config["port"]["site_distance"] = inputs["repair_port_distance"]
+            config["port"]["tugboats"] = [[discrete_inputs["n_tugboat"], "tugboat"]]
+            config["port"]["site_distance"] = inputs["repair_port_distance"][0]
             config["port"]["workday_start"] = discrete_inputs["port_workday_start"]
             config["port"]["workday_end"] = discrete_inputs["port_workday_end"]
-            config["port"]["max_operations"] = discrete_inputs["port_max_operations"]
             config["port"]["n_crews"] = discrete_inputs["n_port_crews"]
-            config["port"]["max_operations"] = discrete_inputs["port_max_operations"]
+            config["port"]["max_operations"] = discrete_inputs["max_port_operations"]
         elif scenario == "osw-fixed":
             config["service_equipment"] = [
                 [discrete_inputs["n_ctv"], "ctv"],
@@ -750,12 +446,18 @@ class WombatWisdem(MatrixFreeComponent):
                 [1, "cab"],
             ]
         else:
+            # Only the trucks return to the base after every shift.  The crane stays at the wind farm until its work is
+            # done; its way there is part of the mobilization.  At 1.6 km/h it would spend most of its time driving.
+            config["vessels"]["truck"]["port_distance"] = config.pop("port_distance")
             config["service_equipment"] = [
                 [discrete_inputs["n_ctv"], "truck"],
                 [discrete_inputs["n_hlv"], "crawler"],
             ]
 
         config["start_year"] = config["end_year"] - int(inputs["years"][0]) + 1
+        start = self._date(discrete_inputs["maintenance_start"])
+        if start is not None:
+            config["maintenance_start"] = f"{start}/{config['start_year']}"
         config["random_seed"] = discrete_inputs["random_seed"]
 
         # TODO: determine if additional  turbines should be allowed
@@ -775,207 +477,33 @@ class WombatWisdem(MatrixFreeComponent):
             for i, failure in enumerate(config["turbines"]["base_turbine"][subassembly]["failures"]):
                 config["turbines"]["base_turbine"][subassembly]["failures"][i]["materials"] /= turbine_capex
 
-        if (val := inputs["power_converter_minor_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["power_converter"]["failures"][0]["scale"] = val
-        if (val := inputs["power_converter_minor_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["power_converter"]["failures"][0]["time"] = val
-        if (val := inputs["power_converter_minor_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["power_converter"]["failures"][0]["materials"] = val
-        if (val := inputs["power_converter_major_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["power_converter"]["failures"][1]["scale"] = val
-        if (val := inputs["power_converter_major_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["power_converter"]["failures"][1]["time"] = val
-        if (val := inputs["power_converter_major_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["power_converter"]["failures"][1]["materials"] = val
-        if (val := inputs["power_converter_replacement_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["power_converter"]["failures"][2]["scale"] = val
-        if (val := inputs["power_converter_replacement_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["power_converter"]["failures"][2]["time"] = val
-        if (val := inputs["power_converter_replacement_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["power_converter"]["failures"][2]["materials"] = val
-
-        if (val := inputs["electrical_system_minor_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["electrical_system"]["failures"][0]["scale"] = val
-        if (val := inputs["electrical_system_minor_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["electrical_system"]["failures"][0]["time"] = val
-        if (val := inputs["electrical_system_minor_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["electrical_system"]["failures"][0]["materials"] = val
-        if (val := inputs["electrical_system_major_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["electrical_system"]["failures"][1]["scale"] = val
-        if (val := inputs["electrical_system_major_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["electrical_system"]["failures"][1]["time"] = val
-        if (val := inputs["electrical_system_major_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["electrical_system"]["failures"][1]["materials"] = val
-        if (val := inputs["electrical_system_replacement_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["electrical_system"]["failures"][2]["scale"] = val
-        if (val := inputs["electrical_system_replacement_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["electrical_system"]["failures"][2]["time"] = val
-        if (val := inputs["electrical_system_replacement_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["electrical_system"]["failures"][2]["materials"] = val
-
-        if (val := inputs["hydraulic_pitch_system_minor_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["hydraulic_pitch_system"]["failures"][0]["scale"] = val
-        if (val := inputs["hydraulic_pitch_system_minor_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["hydraulic_pitch_system"]["failures"][0]["time"] = val
-        if (val := inputs["hydraulic_pitch_system_minor_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["hydraulic_pitch_system"]["failures"][0]["materials"] = val
-        if (val := inputs["hydraulic_pitch_system_major_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["hydraulic_pitch_system"]["failures"][1]["scale"] = val
-        if (val := inputs["hydraulic_pitch_system_major_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["hydraulic_pitch_system"]["failures"][1]["time"] = val
-        if (val := inputs["hydraulic_pitch_system_major_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["hydraulic_pitch_system"]["failures"][1]["materials"] = val
-        if (val := inputs["hydraulic_pitch_system_replacement_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["hydraulic_pitch_system"]["failures"][2]["scale"] = val
-        if (val := inputs["hydraulic_pitch_system_replacement_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["hydraulic_pitch_system"]["failures"][2]["time"] = val
-        if (val := inputs["hydraulic_pitch_system_replacement_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["hydraulic_pitch_system"]["failures"][2]["materials"] = val
-
-        if (val := inputs["yaw_system_minor_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["yaw_system"]["failures"][0]["scale"] = val
-        if (val := inputs["yaw_system_minor_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["yaw_system"]["failures"][0]["time"] = val
-        if (val := inputs["yaw_system_minor_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["yaw_system"]["failures"][0]["materials"] = val
-        if (val := inputs["yaw_system_major_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["yaw_system"]["failures"][1]["scale"] = val
-        if (val := inputs["yaw_system_major_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["yaw_system"]["failures"][1]["time"] = val
-        if (val := inputs["yaw_system_major_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["yaw_system"]["failures"][1]["materials"] = val
-        if (val := inputs["yaw_system_replacement_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["yaw_system"]["failures"][2]["scale"] = val
-        if (val := inputs["yaw_system_replacement_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["yaw_system"]["failures"][2]["time"] = val
-        if (val := inputs["yaw_system_replacement_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["yaw_system"]["failures"][2]["materials"] = val
-
-        if (val := inputs["rotor_blades_minor_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["rotor_blades"]["failures"][0]["scale"] = val
-        if (val := inputs["rotor_blades_minor_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["rotor_blades"]["failures"][0]["time"] = val
-        if (val := inputs["rotor_blades_minor_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["rotor_blades"]["failures"][0]["materials"] = val
-        if (val := inputs["rotor_blades_major_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["rotor_blades"]["failures"][1]["scale"] = val
-        if (val := inputs["rotor_blades_major_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["rotor_blades"]["failures"][1]["time"] = val
-        if (val := inputs["rotor_blades_major_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["rotor_blades"]["failures"][1]["materials"] = val
-        if (val := inputs["rotor_blades_replacement_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["rotor_blades"]["failures"][2]["scale"] = val
-        if (val := inputs["rotor_blades_replacement_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["rotor_blades"]["failures"][2]["time"] = val
-        if (val := inputs["rotor_blades_replacement_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["rotor_blades"]["failures"][2]["materials"] = val
-
-        if (val := inputs["generator_minor_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["generator"]["failures"][0]["scale"] = val
-        if (val := inputs["generator_minor_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["generator"]["failures"][0]["time"] = val
-        if (val := inputs["generator_minor_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["generator"]["failures"][0]["materials"] = val
-        if (val := inputs["generator_major_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["generator"]["failures"][1]["scale"] = val
-        if (val := inputs["generator_major_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["generator"]["failures"][1]["time"] = val
-        if (val := inputs["generator_major_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["generator"]["failures"][1]["materials"] = val
-        if (val := inputs["generator_replacement_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["generator"]["failures"][2]["scale"] = val
-        if (val := inputs["generator_replacement_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["generator"]["failures"][2]["time"] = val
-        if (val := inputs["generator_replacement_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["generator"]["failures"][2]["materials"] = val
-
-        if (val := inputs["drive_train_minor_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["drive_train"]["failures"][0]["scale"] = val
-        if (val := inputs["drive_train_minor_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["drive_train"]["failures"][0]["time"] = val
-        if (val := inputs["drive_train_minor_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["drive_train"]["failures"][0]["materials"] = val
-        if (val := inputs["drive_train_major_repair_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["drive_train"]["failures"][1]["scale"] = val
-        if (val := inputs["drive_train_major_repair_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["drive_train"]["failures"][1]["time"] = val
-        if (val := inputs["drive_train_major_repair_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["drive_train"]["failures"][1]["materials"] = val
-        if (val := inputs["drive_train_replacement_scale"][0]) > -1:
-            config["turbines"]["base_turbine"]["drive_train"]["failures"][2]["scale"] = val
-        if (val := inputs["drive_train_replacement_time"][0]) > -1:
-            config["turbines"]["base_turbine"]["drive_train"]["failures"][2]["time"] = val
-        if (val := inputs["drive_train_replacement_materials"][0]) > -1:
-            config["turbines"]["base_turbine"]["drive_train"]["failures"][2]["materials"] = val
-
-        if scenario == "osw-floating":
-            if (val := inputs["anchor_minor_repair_scale"][0]) > -1:
-                config["turbines"]["base_turbine"]["anchor"]["failures"][0]["scale"] = val
-            if (val := inputs["anchor_minor_repair_time"][0]) > -1:
-                config["turbines"]["base_turbine"]["anchor"]["failures"][0]["time"] = val
-            if (val := inputs["anchor_minor_repair_materials"][0]) > -1:
-                config["turbines"]["base_turbine"]["anchor"]["failures"][0]["materials"] = val
-            if (val := inputs["anchor_major_repair_scale"][0]) > -1:
-                config["turbines"]["base_turbine"]["anchor"]["failures"][1]["scale"] = val
-            if (val := inputs["anchor_major_repair_time"][0]) > -1:
-                config["turbines"]["base_turbine"]["anchor"]["failures"][1]["time"] = val
-            if (val := inputs["anchor_major_repair_materials"][0]) > -1:
-                config["turbines"]["base_turbine"]["anchor"]["failures"][1]["materials"] = val
-            if (val := inputs["anchor_replacement_scale"][0]) > -1:
-                config["turbines"]["base_turbine"]["anchor"]["failures"][2]["scale"] = val
-            if (val := inputs["anchor_replacement_time"][0]) > -1:
-                config["turbines"]["base_turbine"]["anchor"]["failures"][2]["time"] = val
-            if (val := inputs["anchor_replacement_materials"][0]) > -1:
-                config["turbines"]["base_turbine"]["anchor"]["failures"][2]["materials"] = val
-
-            if (val := inputs["ballast_pump_minor_repair_scale"][0]) > -1:
-                config["turbines"]["base_turbine"]["ballast_pump"]["failures"][0]["scale"] = val
-            if (val := inputs["ballast_pump_minor_repair_time"][0]) > -1:
-                config["turbines"]["base_turbine"]["ballast_pump"]["failures"][0]["time"] = val
-            if (val := inputs["ballast_pump_minor_repair_materials"][0]) > -1:
-                config["turbines"]["base_turbine"]["ballast_pump"]["failures"][0]["materials"] = val
-
-            if (val := inputs["mooring_lines_minor_repair_scale"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines"]["failures"][0]["scale"] = val
-            if (val := inputs["mooring_lines_minor_repair_time"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines"]["failures"][0]["time"] = val
-            if (val := inputs["mooring_lines_minor_repair_materials"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines"]["failures"][0]["materials"] = val
-            if (val := inputs["mooring_lines_major_repair_scale"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines"]["failures"][1]["scale"] = val
-            if (val := inputs["mooring_lines_major_repair_time"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines"]["failures"][1]["time"] = val
-            if (val := inputs["mooring_lines_major_repair_materials"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines"]["failures"][1]["materials"] = val
-            if (val := inputs["mooring_lines_replacement_scale"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines"]["failures"][2]["scale"] = val
-            if (val := inputs["mooring_lines_replacement_time"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines"]["failures"][2]["time"] = val
-            if (val := inputs["mooring_lines_replacement_materials"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines"]["failures"][2]["materials"] = val
-            if (val := inputs["mooring_lines_buoyancy_module_replacement_replacement_scale"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines_buoyancy_module_replacement"]["failures"][3][
-                    "scale"
-                ] = val
-            if (val := inputs["mooring_lines_buoyancy_module_replacement_replacement_time"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines_buoyancy_module_replacement"]["failures"][3][
-                    "time"
-                ] = val
-            if (val := inputs["mooring_lines_buoyancy_module_replacement_replacement_materials"][0]) > -1:
-                config["turbines"]["base_turbine"]["mooring_lines_buoyancy_module_replacement"]["failures"][3][
-                    "materials"
-                ] = val
+        turbine = config["turbines"]["base_turbine"]
+        for subassembly, failures in FAILURES.items():
+            for failure, number in failures.items():
+                for key in ("scale", "time", "materials"):
+                    if (val := inputs[f"{subassembly}_{failure}_{key}"][0]) > -1:
+                        if subassembly not in turbine:
+                            raise ValueError(f"The {scenario} turbine of WOMBAT has no {subassembly} to change.")
+                        turbine[subassembly]["failures"][number][key] = float(val)
+        add_fatigue_failures(turbine, discrete_inputs["fatigue_failures"])
 
         return config
+
+    @staticmethod
+    def _date(value):
+        """A date of the options, or None."""
+        return None if value is None or str(value).strip().lower() in ("", "none") else value
 
     def setup_partials(self):
         self.declare_partials("*", "*")  # by finite differences, see MatrixFreeComponent
 
     def _get_missing_partials(self, missing):
-        """Tell OpenMDAO that no derivatives pass through the layout, which stops with an error otherwise."""
+        """Tell OpenMDAO that no derivatives pass through the layout and the failures by fatigue, which stops with an error otherwise."""
         super()._get_missing_partials(missing)
         outputs = [f"{self.pathname}.{name}" for name in self._var_rel_names["output"]]
-        missing.setdefault(self.pathname, set()).update((of, f"{self.pathname}.layout") for of in outputs)
+        missing.setdefault(self.pathname, set()).update(
+            (of, f"{self.pathname}.{name}") for of in outputs for name in ("layout", "fatigue_failures")
+        )
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         """Creates and runs the project, then gathers the results."""
@@ -990,6 +518,8 @@ class WombatWisdem(MatrixFreeComponent):
 
         opex = metrics.opex(frequency, by_category=True)
         outputs["total_opex"] = opex.OpEx
+        outputs["materials_opex"] = outputs["total_materials"] = opex.materials_cost
+        outputs["equipment_opex"] = opex.equipment_cost
         outputs["annual_opex_per_kW"] = outputs["total_opex"] / capacity_kW / sim.env.simulation_years
 
         outputs["time_availability"] = metrics.time_based_availability(frequency="project", by="windfarm").squeeze()
@@ -1020,12 +550,11 @@ class WombatWisdem(MatrixFreeComponent):
         discrete_outputs["vessel_crew_hours_at_sea"] = metrics.vessel_crew_hours_at_sea(
             frequency="project", by_equipment=True
         )
-        discrete_outputs["total_tows"] = metrics.number_of_tows(frequency="project")
+        discrete_outputs["total_tows"] = int(np.sum(np.asarray(metrics.number_of_tows(frequency="project"))))
         outputs["direct_labor"] = metrics.labor_costs(frequency="project", by_type=False)
         discrete_outputs["materials_by_subassembly"] = metrics.component_costs(
-            frequency="project", by_category=False, by_action=False
-        )
-        outputs["total_materials"] = discrete_outputs["materials_by_subassembly"].values.sum()
+            frequency="project", by_category=True, by_action=False
+        )[["materials_cost"]]
 
         fixed_costs = metrics.project_fixed_costs(frequency="project", resolution="medium")
         outputs["indirect_labor"] = fixed_costs[["labor"]].squeeze()

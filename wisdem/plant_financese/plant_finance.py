@@ -28,6 +28,8 @@ class PlantFinance(ExplicitComponent):
         Annual Energy Production of the wind turbine
     wake_loss_factor : float
         The losses in AEP due to waked conditions
+    availability : float
+        Energy that the plant produces over the energy without failures and maintenance
     fixed_charge_rate : float
         Fixed charge rate for coe calculation
     electricity_price : float
@@ -83,6 +85,9 @@ class PlantFinance(ExplicitComponent):
         self.add_input("plant_aep_in", val=0.0, units="kW*h")
         self.add_input("turbine_aep", val=0.0, units="kW*h")
         self.add_input("wake_loss_factor", val=0.15)
+        self.add_input(
+            "availability", val=1.0, desc="Energy that the plant produces over the energy without failures and maintenance"
+        )
         self.add_input("fixed_charge_rate", val=0.075)
         self.add_input("electricity_price", val=0.04, units="USD/kW/h")
         self.add_input("reserve_margin_price", val=120.0, units="USD/kW/yr")
@@ -196,6 +201,7 @@ class PlantFinance(ExplicitComponent):
             park_aep = n_turbine * turb_aep * (1.0 - wlf)
         else:
             park_aep = inputs["plant_aep_in"]
+        park_aep = park_aep * inputs["availability"]
 
         npr = n_turbine * t_rating  # net park rating, used in net energy capture calculation below
 
@@ -235,7 +241,7 @@ class PlantFinance(ExplicitComponent):
         outputs["plcoe"] = plcoe
 
     def setup_partials(self):
-        aep = ["plant_aep_in", "turbine_aep", "wake_loss_factor"]
+        aep = ["plant_aep_in", "turbine_aep", "wake_loss_factor", "availability"]
         costs = ["tcc_per_kW", "offset_tcc_per_kW", "bos_per_kW", "opex_per_kW", "fixed_charge_rate"]
         prices = ["electricity_price", "reserve_margin_price", "capacity_credit"]
         energy = aep + ["machine_rating"]
@@ -260,6 +266,9 @@ class PlantFinance(ExplicitComponent):
         else:
             aep = x["plant_aep_in"]
             d_aep = {"plant_aep_in": 1.0, "turbine_aep": 0.0, "wake_loss_factor": 0.0}
+        d_aep = {k: v * x["availability"] for k, v in d_aep.items()}
+        d_aep["availability"] = aep
+        aep = aep * x["availability"]
         for k, v in d_aep.items():
             partials["plant_aep", k] = v
         E = aep / (n * rating)

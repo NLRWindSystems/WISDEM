@@ -30,7 +30,7 @@ class TestRegression(unittest.TestCase):
 
         self.assertAlmostEqual(wt_opt["rotorse.rp.AEP"][0] * 1.0e-6, 77.061197, 1)
         self.assertAlmostEqual(wt_opt["rotorse.blade_mass"][0], 66921.570069244, -1)  # new value: corrections of PreComp
-        self.assertAlmostEqual(wt_opt["financese.lcoe"][0] * 1.0e3, 89.973605, 1)
+        self.assertAlmostEqual(wt_opt["financese.lcoe"][0] * 1.0e3, 90.611763, 1)  # with weather during the installation
         self.assertAlmostEqual(wt_opt["rotorse.rs.tip_pos.tip_deflection"][0], 23.326948, 1)
 
         # The frequencies are those of the tower on the platform, and not of an earlier evaluation

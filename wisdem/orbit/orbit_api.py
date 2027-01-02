@@ -13,6 +13,7 @@ from warnings import warn
 
 import openmdao.api as om
 
+from wisdem.orbit.weather import DEFAULT_FIXED, DEFAULT_FLOATING, installation_weather
 from wisdem.commonse.component import MatrixFreeComponent
 from ORBIT import ProjectManager
 
@@ -36,6 +37,9 @@ class Orbit(om.Group):
         self.options.declare("jacket", default=False)
         self.options.declare("jacket_legs", default=0)
         self.options.declare("quiet", default=False)
+        self.options.declare("weather_file", default="default", desc="Weather of the installation: a file, default, or none")
+        self.options.declare("weather_series", default="typical", values=["typical", "historical"])
+        self.options.declare("start_month", default=4, lower=1, upper=12)
 
     def setup(self):
         """Define all input variables from all models."""
@@ -74,6 +78,10 @@ class Orbit(om.Group):
                 floating=self.options["floating"],
                 jacket=self.options["jacket"],
                 jacket_legs=self.options["jacket_legs"],
+                quiet=self.options["quiet"],
+                weather_file=self.options["weather_file"],
+                weather_series=self.options["weather_series"],
+                start_month=self.options["start_month"],
             ),
             promotes=["*"],
         )
@@ -91,16 +99,13 @@ class OrbitWisdem(MatrixFreeComponent):
         self.options.declare("jacket", default=False)
         self.options.declare("jacket_legs", default=0)
         self.options.declare("quiet", default=False)
+        self.options.declare("weather_file", default="default", desc="Weather of the installation: a file, default, or none")
+        self.options.declare("weather_series", default="typical", values=["typical", "historical"])
+        self.options.declare("start_month", default=4, lower=1, upper=12)
 
     def setup(self):
         """Define all the inputs."""
         # Inputs
-        # self.add_discrete_input(
-        #     'weather_file',
-        #     'block_island',
-        #     desc='Weather file to use for installation times.'
-        # )
-
         # Vessels
         self.add_discrete_input(
             "wtiv",
@@ -635,10 +640,10 @@ class OrbitWisdem(MatrixFreeComponent):
                 "installation_contingency": 0.5 * float(inputs["contingency"][0]),
                 "procurement_contingency": 0.5 * float(inputs["contingency"][0]),
                 "site_auction_price": float(inputs["site_auction_price"][0]),
-                "site_assessment_cost": float(inputs["site_assessment_cost"][0]),
+                # ORBIT has no input for the review by the agencies any more, and ignored it
+                "site_assessment_cost": float(inputs["site_assessment_cost"][0] + inputs["boem_review_cost"][0]),
                 "construction_plan_cost": float(inputs["construction_plan_cost"][0]),
                 "installation_plan_cost": float(inputs["installation_plan_cost"][0]),
-                "boem_review_cost": float(inputs["boem_review_cost"][0]),
                 "commissioning": float(inputs["commissioning_cost_kW"][0]),
                 "decommissioning": float(inputs["decommissioning_cost_kW"][0]),
                 "turbine_capex": float(inputs["turbine_capex"][0]),
@@ -787,6 +792,7 @@ class OrbitWisdem(MatrixFreeComponent):
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         """Creates and runs the project, then gathers the results."""
         quiet_flag = self.options["quiet"]
+        floating_flag = self.options["floating"]
 
         config = self.compile_orbit_config_file(
             inputs,
@@ -795,7 +801,14 @@ class OrbitWisdem(MatrixFreeComponent):
             discrete_outputs,
         )
 
-        project = ProjectManager(config)
+        weather = self.options["weather_file"]
+        if weather == "default":
+            weather = DEFAULT_FLOATING if floating_flag else DEFAULT_FIXED
+        if weather == "none":
+            weather = None
+        else:
+            weather = installation_weather(weather, self.options["weather_series"], self.options["start_month"]).copy()
+        project = ProjectManager(config, weather=weather)
         if quiet_flag:
             with HiddenPrints():
                 project.run()

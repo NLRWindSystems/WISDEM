@@ -831,6 +831,7 @@ class ErectionCost(CostModule):
             crane_poly dataframe passed as a parameter to this function and with a column
             of "Crane bool {operation}" attached.
         """
+        crane_bools = []
         for idx, crane in crane_poly.iterrows():
             polygon = crane["Crane poly"]
 
@@ -861,6 +862,7 @@ class ErectionCost(CostModule):
                 else:
                     crane_bool = True
                 bool_list.append(crane_bool)
+            crane_bools.append(all(bool_list))
 
             # mh is an effective mass (it should be the mass of the entire component for both offload and other cranes, not just 1/2 that's used above for determining whether the part can be lifted)
             mh = component_group["Mass tonne"]
@@ -881,7 +883,7 @@ class ErectionCost(CostModule):
             component_max_speed = pd.concat((component_max_speed, component_group_new), sort=True)
 
         crane_poly_new = crane_poly.copy()
-        crane_poly_new["Crane bool {}".format(operation)] = min(bool_list)
+        crane_poly_new["Crane bool {}".format(operation)] = crane_bools
 
         result = {"component_max_speed": component_max_speed, "crane_poly": crane_poly_new}
 
@@ -921,7 +923,7 @@ class ErectionCost(CostModule):
             critical_wind_operation = row["vmax"]
 
             # extract height of interest (differs for offload cranes)
-            if (row["Crane bool offload"] == 1) is True:
+            if row["Operation"] == "Offload":
                 height_interest = row["Section height m"] + row["Offload hook height m"]
             else:
                 height_interest = row["Lift height m"] + row["Offload hook height m"]

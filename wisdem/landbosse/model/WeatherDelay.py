@@ -190,6 +190,10 @@ class WeatherDelay:
                 # and did not finish a wind delay, so we do nothing with
                 # no need for an else.
 
+            # The last delay can continue until the end of the mission.
+            if iterating_through_wind_delay:
+                delay_durations.append(current_delay_duration)
+
             # Finally return the durations we found.
             return delay_durations
 
