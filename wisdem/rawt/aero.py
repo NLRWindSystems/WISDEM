@@ -4,7 +4,8 @@ The rotor is rigid, and the momentum equations are in balance at every moment (n
 z up.  Loads and motions refer to the center of the hub.
 """
 
-from dataclasses import dataclass, replace
+import pickle
+from dataclasses import dataclass, is_dataclass, replace
 
 import numpy as np
 from scipy.optimize import brentq
@@ -54,6 +55,14 @@ class HubLoads:
 def cross_matrix(v):
     x, y, z = v
     return np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+
+
+def rotor_inputs(turbine):
+    """All values of a turbine that change the loads of its rotor while the hub does not move, as bytes: the same ones give the same loads."""
+    t, c = turbine.tower, turbine.control
+    c = c and replace(c, float_kp=0.0, float_filter=None, float_damping=1.0, float_high_pass=None)  # for motions of the hub
+    parts = [x for y in (turbine.rotor, turbine.rotor.blade, turbine.rotor.blade.structure, c, turbine.site) if y for x in vars(y).values() if not is_dataclass(x)]
+    return pickle.dumps([(np.asarray(x).tobytes(), np.shape(x)) if np.ndim(x) else repr(x) for x in parts + [t.ends, t.s, t.outer]])
 
 
 class RotorModel:

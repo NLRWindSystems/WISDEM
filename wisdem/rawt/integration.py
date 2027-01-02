@@ -15,7 +15,7 @@ from wisdem.commonse.turbine_constraints import TipDeflectionConstraint
 from wisdem.drivetrainse.load_factors import PLACES
 
 from .fixed import Fixed
-from .aero import RotorModel
+from .aero import RotorModel, rotor_inputs
 from .floating import Floating
 from .inputs.windio import _control
 from . import welds
@@ -260,6 +260,7 @@ class TurbineLoads(MatrixFreeComponent):
                 out(k + "_del", np.zeros((n_case, 2, n_place)), units="Pa")
         self.elements = own["n_elements"]  # the layout of the first model, after it
         self._state = self._exact = None
+        self._gain = None, 0.0  # for the feedback of the nacelle, with the inputs that it depends on
 
     def setup_partials(self):
         self.declare_partials("*", "*")
@@ -345,17 +346,21 @@ class TurbineLoads(MatrixFreeComponent):
         if L.floating and self.opt["platform_yaw_stiffness"]:
             out.platform_stiffness = np.diag([0.0, 0.0, 0.0, 0.0, 0.0, self.opt["platform_yaw_stiffness"]])
         if L.floating and control is not None and self.opt["nacelle_feedback"] and control.float_kp == 0:
-            control.float_kp = RotorModel(out, n_azimuth=12, tower_shadow=False).floating_gain(x["hub_height"][0])
+            key = rotor_inputs(out)
+            if self._gain[0] != key:
+                self._gain = key, RotorModel(out, n_azimuth=12, tower_shadow=False).floating_gain(x["hub_height"][0])
+            control.float_kp = self._gain[1]
         return out
 
-    def analysis(self, inputs, discrete_inputs):
+    def analysis(self, inputs, discrete_inputs, like=None):
+        """The analysis for the inputs, which uses what is the same in another one, `like`."""
         o = self.opt
         damping = o["damping"]
         damping = [tuple(x) for x in damping] if np.ndim(damping) == 2 else float(np.ravel(damping)[0])
         more = dict(panels=o["panel_method"], spacing=o["strip_length"]) if self.layout.floating else {}
         return (Floating if self.layout.floating else Fixed)(
             self.turbine(inputs, discrete_inputs), damping=damping, n_elements=self.elements,
-            blade_shapes=o["blade_shapes"], multiples=o["multiples"], **more)  # fmt: skip
+            blade_shapes=o["blade_shapes"], multiples=o["multiples"], workers=o["parallel_cases"], like=like, **more)  # fmt: skip
 
     # ---- results ----
     def _maps(self, z, heights):
@@ -436,8 +441,10 @@ class TurbineLoads(MatrixFreeComponent):
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         point = self._point(inputs)
         if self._state is None or self._state[0] != point:
+            before = self._state[1] if self._state else None
             self._state = self._exact = None  # before the next one needs memory
-            a = self.analysis(inputs, discrete_inputs)
+            a = self.analysis(inputs, discrete_inputs, before)
+            del before
             if not isinstance(self.elements, list):
                 self.elements = a.tower.layout
             self._state = point, a, self._results(a, inputs["z"], inputs["rated_Omega"][0], a.run(keep=False)) | self._rotor(a, inputs)
@@ -471,7 +478,7 @@ class TurbineLoads(MatrixFreeComponent):
         """Results for other inputs x, of which those in `changed` differ from the ones of the analysis a."""
         if all(k in self.LOCAL for k in changed):
             return self._rotor(a, x)
-        b = self.analysis(x, self._discrete_inputs)
+        b = self.analysis(x, self._discrete_inputs, a)
         return self._results(b, x["z"], x["rated_Omega"][0], b.run(keep=False)) | self._rotor(b, x)
 
     def directional_derivative(self, inputs, direction):

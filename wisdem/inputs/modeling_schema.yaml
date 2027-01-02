@@ -519,6 +519,12 @@ properties:
                         type: boolean
                         default: False
                         description: Loads of waves on a floating platform from the panel method, which needs pyHAMS 2, instead of strip theory. Strips are enough for spars and for the slow motions in wind, but miss loads in waves on platforms with large pontoons
+                    parallel_cases:
+                        type: integer
+                        default: 1
+                        minimum: 1
+                        maximum: 64
+                        description: Number of load cases that are solved at the same time, in threads of one process. The results do not depend on it. Each of them needs up to 2 GB of memory. 4 take about half the time of 1 or less, and more gain little. With MPI, keep the product with the number of processes below that of the cores
                     strip_length:
                         type: number
                         default: 2.5

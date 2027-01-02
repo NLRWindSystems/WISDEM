@@ -26,6 +26,7 @@ WISDEM:
         weld_class: D          # of the circumferential welds, in DNVGL-RP-C203
         nacelle_feedback: True # the controller damps the pitch motion of the platform, as with Fl_Mode of ROSCO
         strip_length: 5.0      # m. Shorter strips take longer
+        parallel_cases: 4      # load cases at the same time, which need about 3 GB of memory together
         multiples: 1           # of the speed of the three blades
         panel_method: False    # True needs pyHAMS 2, and is better for the loads in waves on large pontoons
     BOS:

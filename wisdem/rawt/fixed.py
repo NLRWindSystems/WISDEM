@@ -1,5 +1,6 @@
 """Analysis of a turbine that stands on the ground: on land or on a monopile."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import numpy as np
@@ -7,7 +8,7 @@ from scipy.optimize import brentq
 from scipy.stats import norm
 
 from . import statistics, wind
-from .aero import RotorModel
+from .aero import RotorModel, rotor_inputs
 from .blades import Bending, BladeModel
 from .control import low_pass, setpoint_shift
 from .response import MixedDynamics, Response, RotorDynamics, frequency_grid, trapezoid
@@ -41,6 +42,11 @@ class Fixed:
         `wind.SpeedChanges`.  The changes are those with a tower that does not move
     average_wind : bool
         loads of the rotor and their changes are averages over the distribution of the wind, see `aero.RotorModel.with_gusts`, not those at the mean wind
+    workers : int
+        number of load cases that are solved at the same time, in threads.  The results do not depend on it.  Each one needs up to 2 GB.  More than 4 gain little
+    like : Fixed, optional
+        an analysis for a similar turbine.  Its steady states and loads of the rotor are used again, if all values they depend on are the same.  This changes no
+        results, and takes less time if only walls, masses, platform or moorings are different
     blade_shapes : int
         number of shapes in which each blade can bend, see `blades.BladeModel`.  0: the blades are rigid
 
@@ -56,7 +62,7 @@ class Fixed:
     splits = True  # load cases close to rated wind into two states, each with its own mean position.  Otherwise the turbine changes between them on the way
 
     def __init__(self, turbine, damping=0.01, slope=4.0, duration=600.0, n_elements=20, frequencies=None, n_azimuth=36, tower_shadow=True, multiples=3,
-                 periodic=True, speed_changes=True, blade_shapes=0, average_wind=True, skewed_wake=True):
+                 periodic=True, speed_changes=True, blade_shapes=0, average_wind=True, skewed_wake=True, workers=1, like=None):
         if turbine.support not in self.supports:
             raise ValueError("this analysis is for turbines with the support {}, not {}".format(" or ".join(self.supports), turbine.support))
         if not turbine.cases:
@@ -66,9 +72,27 @@ class Fixed:
                 raise ValueError("wind from the side is not implemented yet: yaw and wind_heading must be 0")
             if c.current:
                 raise ValueError("currents are not implemented yet: current must be 0")
+        self.workers = workers
         self.turbine, self.damping, self.slope, self.duration = turbine, damping, slope, duration
         self.f = np.asarray(turbine.frequencies if frequencies is None and turbine.frequencies is not None else frequency_grid() if frequencies is None else frequencies, float)
         self.multiples, self.periodic, self.speed_changes = multiples, periodic, speed_changes
+        self._rotor_key = (rotor_inputs(turbine), self.f.tobytes(), [(c.wind_speed, c.turbulence, c.status) for c in turbine.cases],
+                           n_azimuth, tower_shadow, skewed_wake, multiples, periodic, speed_changes, blade_shapes, average_wind, self.splits)
+        if like is not None and like._rotor_key == self._rotor_key:
+            for k in self._ROTOR:
+                x = getattr(like, k)
+                setattr(self, k, x.copy() if isinstance(x, (list, dict)) else x)
+        else:
+            self._rotor_states(n_azimuth, tower_shadow, skewed_wake, blade_shapes, average_wind)
+        self.tower = TowerModel(turbine, [h.mean for h in self.hub_loads] * self.copies, [op.U for op in self.operations] * self.copies, n_elements)
+        self._result = None
+        self._attach()
+
+    _ROTOR = ("rotor", "mixture", "operations", "sigma", "hub_loads", "remaining", "swings", "blades", "_bending", "_together", "_spectra")
+
+    def _rotor_states(self, n_azimuth, tower_shadow, skewed_wake, blade_shapes, average_wind):
+        """The states of the rotor in the load cases, and its loads there."""
+        turbine = self.turbine
         self.rotor = RotorModel(turbine, n_azimuth, tower_shadow, skewed_wake)
         self.mixture, self.operations, self.sigma, self.hub_loads, self.remaining, self.swings = [], [], [], [], [], {}
         together = {}
@@ -102,10 +126,7 @@ class Fixed:
             states = [(share, *complete(h, self.sigma[q], factor), factor) for share, h, factor in states]
             self._together[q] = states, swing
             self.hub_loads[q] = replace(self.hub_loads[q], mean=sum(share * h.mean for share, h, _, _ in states))
-        self.tower = TowerModel(turbine, [h.mean for h in self.hub_loads] * self.copies, [op.U for op in self.operations] * self.copies, n_elements)
         self._spectra = {}
-        self._result = None
-        self._attach()
 
     def _torque_share(self, h, sigma, factor):
         """Part of the time in which the torque is below its limit in a state above rated power.
@@ -303,27 +324,28 @@ class Fixed:
         """
         if self._result is not None:
             return self._result
-        out = {k: [] for k in self._RESULTS}
-        self._parts = []
-        for q, op in enumerate(self.operations):
-            part = self._solve(q)
+
+        def state(q):
+            op, part = self.operations[q], self._solve(q)
             r, m, mm = part[0], part[1][3], part[2][3]
-            self._parts.append(part if keep else None)
             mean = self.tower.mean_moments(q)
             std = np.sqrt(np.maximum(m[0], 0)).reshape(-1, 2)
-            out["moment_mean"].append(mean)
-            out["moment_spectral"].append(m.T.reshape(-1, 2, 4))
-            out["moment_max"].append(np.abs(mean) + std * statistics.peak_factor(m, self.duration).reshape(-1, 2))
-            out["motion_mean"].append([0, 0, 0, 0, op.Omega * np.pi / 30, np.radians(op.pitch), 0])
-            out["motion_spectral"].append(mm.T)
             largest = np.sqrt(np.maximum(mm[0], 0)) * statistics.peak_factor(mm, self.duration)
-            out["acceleration_max"].append(largest[2:4])
-            out["speed_max"].append(op.Omega * np.pi / 30 + largest[4])
-            out["axial_mean"].append(self.tower.mean_axial(q))
-            out["frequency"].append(r.frequencies[: self.n_frequencies])
-            self._more_results(q, r)
-            del r, part  # before the next case
-        self.state_results = {k: np.array(x) for k, x in out.items()}
+            out = dict(
+                moment_mean=mean,
+                moment_spectral=m.T.reshape(-1, 2, 4),
+                moment_max=np.abs(mean) + std * statistics.peak_factor(m, self.duration).reshape(-1, 2),
+                motion_mean=[0, 0, 0, 0, op.Omega * np.pi / 30, np.radians(op.pitch), 0],
+                motion_spectral=mm.T,
+                acceleration_max=largest[2:4],
+                speed_max=op.Omega * np.pi / 30 + largest[4],
+                axial_mean=self.tower.mean_axial(q),
+                frequency=r.frequencies[: self.n_frequencies],
+            )
+            return out, self._more_results(q, r), part if keep else None
+
+        out, self._more, self._parts = zip(*self._each(state, range(len(self.operations))))
+        self.state_results = {k: np.array([x[k] for x in out]) for k in out[0]}
         res = {k: self._mix(k, x) for k, x in self.state_results.items()}
         for k in ("moment", "motion"):
             self._add_swings(res[k + "_spectral"], self.state_results[k + "_mean"])
@@ -335,7 +357,13 @@ class Fixed:
         self._result = res
         return res
 
-    _RESULTS = ("moment_mean", "moment_max", "moment_spectral", "motion_mean", "motion_spectral", "acceleration_max", "speed_max", "axial_mean", "frequency")
+    def _each(self, function, items):
+        """Results of a function for each item, with `workers` of them at the same time.  They must not change the same data."""
+        items = list(items)
+        if self.workers < 2 or len(items) < 2:
+            return [function(x) for x in items]
+        with ThreadPoolExecutor(min(self.workers, len(items))) as pool:
+            return list(pool.map(function, items))
 
     def _mix(self, name, x):
         """Results of the load cases from those of their states: the average over the time, or the largest."""
@@ -366,9 +394,13 @@ class Fixed:
         for o in of:
             if o in self.no_derivatives:
                 raise NotImplementedError("there are no derivatives of {}".format(o))
-        for q, (c, _) in enumerate(self.mixture):
-            if cases is None or c in cases:
-                self._add_derivatives(J, q, of, res, places)
+
+        def case(c):  # only the rows of this load case change
+            for q, (k, _) in enumerate(self.mixture):
+                if k == c:
+                    self._add_derivatives(J, q, of, res, places)
+
+        self._each(case, [c for c in range(len(self.turbine.cases)) if cases is None or c in cases])
         J = self._finish(J)
         return {(o, i): x for o in of for i, x in self._split(J[o]).items()}
 
@@ -460,7 +492,8 @@ class Fixed:
         return self.tower.split(x)
 
     def _more_results(self, q, r):
-        """Keep further results from the response in a state, for classes that build on this one."""
+        """Further results {name: value} from the response in a state, for classes that build on this one."""
+        return {}
 
     def _more_derivatives(self, name, q, J, r):
         """Set the derivatives of a result that only a class that builds on this one has.  Returns if that was done."""

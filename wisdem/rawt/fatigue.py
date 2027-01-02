@@ -386,7 +386,7 @@ class RotorFatigue:
         if self._result is None:
             self.analysis.run()
             with tape.values_only():
-                self._result = self._total([{k: value(v) for k, v in self._case(i, False)[0].items()} for i in range(len(self.cases))])
+                self._result = self._total(self.analysis._each(lambda i: {k: value(v) for k, v in self._case(i, False)[0].items()}, range(len(self.cases))))
         return self._result
 
     def _turns(self):
@@ -416,19 +416,21 @@ class RotorFatigue:
         for o in of:
             for k, v in self.x.items():
                 J[o, k] = np.zeros(res[o].shape + v.shape)
-        for i in range(len(self.cases)):
+        wanted = list(dict.fromkeys((o[0], kinds.get(o[1], o[1])) for o in of))
+
+        def case(i):
             out, x, pitch = self._case(i, True)
             inputs = list(x.values()) + [pitch]
-            wanted = list(dict.fromkeys((o[0], kinds.get(o[1], o[1])) for o in of))
             total = tape.concatenate([out[o] for o in wanted], 0)
             n = total.shape[0]
             rows = [tape.reverse(total, np.eye(n)[j : j + together], inputs) for j in range(0, n, together)]
-            rows = [np.concatenate(r) for r in zip(*rows)]
-            ends = np.cumsum([0] + [out[o].shape[0] for o in wanted])
+            return [np.concatenate(r) for r in zip(*rows)], np.cumsum([0] + [out[o].shape[0] for o in wanted])
+
+        for i, (rows, ends) in enumerate(self.analysis._each(case, range(len(self.cases)))):
             for o in of:
                 w = wanted.index((o[0], kinds.get(o[1], o[1])))
                 part = slice(ends[w], ends[w + 1])
-                for k, r in zip(list(x) + ["pitch"], rows):
+                for k, r in zip([k for k in self.x if k != "pitch"] + ["pitch"], rows):
                     d = r[part]
                     if o[1] == "life":
                         d = d * -(res[o] / res[o[0], "damage"])[(...,) + (None,) * (d.ndim - 1)]

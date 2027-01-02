@@ -149,11 +149,11 @@ class MooringLines:
             self.drag_coefficients.append((k.get("transverse_drag", 0.0), k.get("tangential_drag", 0.0)))
             self.added_mass.append((k.get("transverse_added_mass", 1.0), k.get("tangential_added_mass", 0.0)))
         self.x = np.concatenate(rows)
-        self._last = {}
+        self._last, self.keep_start = {}, False
 
     def set(self, x):
         self.x = np.array(x, float)
-        self._last = {}
+        self._last, self.keep_start = {}, False
 
     def _line(self, i, x, X, exact=True):
         """Force and moment of a line on the platform at its origin, forces (H, V), and derivatives with respect to X if `exact`."""
@@ -169,7 +169,8 @@ class MooringLines:
             f = catenary(span, r[2], L, w, EA, start)
         except RuntimeError:
             f = catenary(span, r[2], L, w, EA)
-        self._last[i] = f
+        if not self.keep_start:  # otherwise each result depends only on its inputs, not on the order of the calls
+            self._last[i] = f
         y, J = profile(*f, *(complex(v).real for v in (L, w, EA)))
         S = np.linalg.inv(J[:, :2])  # (H, V) by span and rise
         if np.iscomplexobj(r) or np.iscomplexobj(d):  # one Newton step from the exact solution gives the imaginary part

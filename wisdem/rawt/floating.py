@@ -103,11 +103,12 @@ class FloatingResponse(Response):
         S_fast[:, first - self.n_slow:, first - self.n_slow:] = 0
         self.S_fast = S_fast
         last = np.inf
+        G_flat, U_flat = G.reshape(3 * n, 6).astype(complex), U.reshape(len(w), 3 * n, len(waves))  # all directions of all points together
         for step in range(200):
             Bo = np.einsum("n,nai,nab,nbj->ij", force, G, Bs, G)
             if moving:
                 dynamic = moving.stiffness(b[at_lines])
-            Fd = np.einsum("nai,nab,wnbj->wij", G, Bs, U)
+            Fd = (Bs @ G).reshape(3 * n, 6).T.astype(complex) @ U_flat  # Bs is symmetric
             x = x0.copy()
             x[:, :, first:] += Hff @ Fd
             x = np.linalg.solve(np.eye(6) + Hff @ (iw * Bo + dynamic), x)
@@ -116,7 +117,7 @@ class FloatingResponse(Response):
             Cx = np.einsum("w,wia,wab,wjb->ij", weight * w**2, y, S_fast, y.conj(), optimize=True).real
             C = np.einsum("nai,ij,nbj->nab", G, Cx, G)
             for j in range(len(waves)):
-                v = U[..., j] - 1j * w[:, None, None] * np.einsum("nai,wi->wna", G, x[:, :, first + j])
+                v = U[..., j] - ((1j * w[:, None] * x[:, :, first + j]) @ G_flat.T).reshape(len(w), n, 3)
                 C += np.einsum("w,wna,wnb->nab", weight * S[:, first + j, first + j].real, v, v.conj(), optimize=True).real
             new = np.concatenate((sea.drag_damping(np.stack((C[:, 0, 0], C[:, 1, 1], C[:, 0, 1]), axis=1)), np.sqrt(8 / np.pi * np.maximum(C[:, 2, 2:], 0))), axis=1)
             change = np.abs(new - b).max()
@@ -571,6 +572,8 @@ class Floating(Fixed):
         up = site.rho_water * site.gravity * P.volume
         fixed = np.array([0, 0, up[0], up[2], -up[1], 0])
         self.mean, self.states, self._base = [None] * T.n_cases, [None] * T.n_cases, {}
+        if self.lines:
+            self.lines.keep_start = False
         for q in np.roll(np.arange(T.n_cases), T.n_cases // 2).tolist() if self._slow is True else range(T.n_cases):
             if self._slow is not True:
                 slow = self._slow_forces(q)
@@ -607,6 +610,8 @@ class Floating(Fixed):
                 warnings.warn("the platform rests {:.2f} m from its position in the input; its loads in waves are those of the input".format(X[2]))
             self.mean[q] = X
             self.states[q] = dict(stiffness=Km - K0, strips=P.strips, diffraction=self.diffraction, panels=self.panels, slow=slow, more_drag=self._more_drag(X), position=X, lines_at_rest=self.lines, line_dynamics=self._line_dynamics)
+        if self.lines:
+            self.lines.keep_start = True
 
     def _more_drag(self, X):
         """Points of the mooring lines for drag, see `MooringLines.drag`, and the drag of the platform by its own velocity as six more points."""
@@ -926,17 +931,14 @@ class Floating(Fixed):
         return np.stack(out, axis=1)
 
     def _more_results(self, q, r):
-        out = self._platform if q else {}
-        self._platform = out
-        add = lambda k, x: out.setdefault(k, []).append(x)
+        out = {}
         h = r.platform()[0]
         for name, mean, transfer in (("platform", self.mean[q], h),) + ((("tension", self.lines.tensions(self.mean[q]), self._tension(q, r, h)),) if self.lines else ()):
             m, spectrum, _ = r.moments_of(transfer)
             setattr(r, name + "_spectrum", spectrum)
             std = np.sqrt(np.maximum(m[0], 0))
-            add(name + "_mean", mean)
-            add(name + "_std", std)
-            add(name + "_max", np.abs(mean) + std * statistics.peak_factor(m, self.duration))
+            out |= {name + "_mean": mean, name + "_std": std, name + "_max": np.abs(mean) + std * statistics.peak_factor(m, self.duration)}
+        return out
 
     def run(self, keep=True):
         """Results of `Fixed.run`, and those of the platform at the origin: surge, sway, heave (m), roll, pitch, yaw (rad) for each case.
@@ -948,7 +950,7 @@ class Floating(Fixed):
         if self._result is not None:
             return self._result
         res = super().run(keep)
-        res |= {k: np.array(x) for k, x in self._platform.items()}
+        res |= {k: np.array([x[k] for x in self._more]) for k in self._more[0]}
         if self.fill is not None:
             res["fill"] = np.full(len(self.operations), self.fill)
         return res

@@ -86,7 +86,7 @@ The platform is a rigid body with the members, ballast and moorings of FloatingS
 - **Yaw.** Lines that branch into a bridle (crowfoot) add yaw stiffness, which turbine files cannot describe. Set it with ``platform_yaw_stiffness``. Without it, yaw and roll of the OC3 spar have the same period, and the spar is unstable at most wind speeds.
 - **Close to rated wind speed** the turbine changes between torque and pitch control while the platform moves. RAWT adds the loads of both states, and takes the average of their damping. Above rated wind speed the torque control also acts during a part of the time, as in ROSCO with its smoother of the setpoint. For the VolturnUS-S at 10 to 12 m/s, the load ranges at the foot of the tower are 9 to 17% higher than in OpenFAST, and the largest moment 13 to 15%.
 
-Members with a mass given by hand (``mass_user``) give an error message. The inertia of rigid bodies about their own center is left out. All derivatives need one more analysis for each design variable (two for those of the moorings), of 5 to 30 seconds with four wind speeds.
+Members with a mass given by hand (``mass_user``) give an error message. The inertia of rigid bodies about their own center is left out. All derivatives need one more analysis for each design variable (two for those of the moorings), see `Time and memory`_.
 
 Static checks for buckling
 --------------------------
@@ -106,3 +106,23 @@ Derivatives
 -----------
 
 Derivatives for walls and diameters, and the mass of the rotor and nacelle, are exact for turbines on land and on monopiles. They leave out how the diameter of the tower changes its shadow on the rotor, up to 3% of the derivative of fatigue on land. Every other design variable, such as the chord or twist of the blade or the height of the tower, needs one more analysis for its derivatives. The derivatives of blade and drivetrain results with respect to tower, pile and mass of the nacelle are left out: a tower wall that is 10% thicker changes these results by less than 0.3%. Loads of stalled blade sections can jump by some 0.05%, so finite differences of the whole model are not reliable with small steps.
+
+Time and memory
+---------------
+
+Measured on a laptop with an Apple M4 Pro processor in WISDEM, with the options of the examples in ``20_tower_fatigue``, first for one load case at a time, then for ``parallel_cases: 4``. Memory is that of the whole process. Times for derivatives are those of one iteration for walls and diameters, and of each variable for the floating platform.
+
+========================  ===========  ============  ===============  =======================  ===========
+Turbine                   Wind speeds  Analysis (s)  Derivatives (s)  For                      Memory (GB)
+========================  ===========  ============  ===============  =======================  ===========
+3.4 MW on land            6            2.3, 1.4      3.8, 2.4         all walls and diameters  1.2, 2.4
+15 MW on a monopile       5            4.2, 2.4      17, 10           all walls and diameters  3.1, 7.6
+15 MW on the VolturnUS-S  4            4.0, 2.3      3.5, 1.9         each variable            2.0, 3.3
+========================  ===========  ============  ===============  =======================  ===========
+
+An iteration of an optimization takes one analysis, or a few, and all derivatives. To make it shorter:
+
+- Set ``parallel_cases`` in the block ``RAWT`` to 4. The results are exactly the same. More than 4 gain little. Set the environment variable ``OMP_NUM_THREADS`` to 1, so that the libraries for linear algebra do not start further threads. With MPI, keep the product of ``parallel_cases`` and the number of processes below the number of cores.
+- Use fewer ``wind_speeds`` during the optimization, and check the result with more of them.
+- For floating platforms, set ``strip_length: 5.0`` and ``multiples: 1``, as in the example.
+- Leave out ``blade_shapes``, ``blade_fatigue`` and ``drivetrain_fatigue`` if no constraint needs them.

@@ -90,14 +90,15 @@ class SlowForces:
 
     def reverse_spectrum(self, f, weights, transfer, wave):
         """Weights (n, n, 6) of the table for the sum over the frequencies of weights (f,) times h S h^H, with the transfer function h (f, 6) from the forces."""
-        if self._last is None or not np.array_equal(self._last[0], f):
+        last = self._last  # only one access, for load cases in parallel
+        if last is None or last[1] != wave or not np.array_equal(last[0], f):
             use = np.flatnonzero(np.asarray(f) < self.highest)
             up, S = self.f + f[use][:, None], sea.spectrum(self.f, wave)
             low = self._basis(np.clip(2 * np.pi * self.f, self.omega[0], self.omega[-1]))
             high = self._basis(np.clip(2 * np.pi * up, self.omega[0], self.omega[-1]))  # (f, w_1, n)
             T = np.einsum("fla,abm,lb->flm", high, self.table[:, :, 0], low, optimize=True)
-            self._last = np.array(f), use, low, np.swapaxes(high, 1, 2), T, 16 * (self.f[1] - self.f[0]) * S * sea.spectrum(up, wave)
-        _, use, low, high, T, density = self._last
+            self._last = last = np.array(f), wave, use, low, np.swapaxes(high, 1, 2), T, 16 * (self.f[1] - self.f[0]) * S * sea.spectrum(up, wave)
+        _, _, use, low, high, T, density = last
         h = transfer[use]
         y = weights[use, None] * density * np.einsum("flm,fm->fl", T, h).conj()
         return np.tensordot(high @ (y[:, :, None] * low), h, ((0,), (0,)))
@@ -114,9 +115,10 @@ class SeaForces:
         self._last = None
 
     def spectrum(self, f):
-        if self._last is None or not np.array_equal(self._last[0], f):
-            self._last = np.array(f), sum((q.spectrum(f, x) for q, x in zip(self.forces, self.waves)), np.zeros((len(f), 6, 6), complex))
-        return self._last[1]
+        last = self._last
+        if last is None or not np.array_equal(last[0], f):
+            self._last = last = np.array(f), sum((q.spectrum(f, x) for q, x in zip(self.forces, self.waves)), np.zeros((len(f), 6, 6), complex))
+        return last[1]
 
     def reverse_spectrum(self, f, weights, transfer):
         """See `SlowForces.reverse_spectrum`: weights of the table of each system."""
