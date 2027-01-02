@@ -3,11 +3,13 @@
 from dataclasses import replace
 
 import numpy as np
+from scipy.optimize import brentq
 from scipy.stats import norm
 
 from . import statistics, wind
 from .aero import RotorModel
 from .blades import Bending, BladeModel
+from .control import low_pass, setpoint_shift
 from .response import MixedDynamics, Response, RotorDynamics, frequency_grid, trapezoid
 from .tape import Var
 from .tower import TowerModel
@@ -86,23 +88,47 @@ class Fixed:
                 self.remaining.append(remaining)
         self.blades, self._bending = BladeModel(self.rotor, n_shapes=blade_shapes) if blade_shapes else None, [None] * len(self.operations)
 
-        def complete(h, s):
+        def complete(h, s, factor):
+            h = replace(h, torque_share=self._torque_share(h, s, factor))
             if average_wind and h.operation.Omega > 0 and s > 0:
-                h = self.rotor.hub_loads(self.rotor.with_gusts(h.operation, s, self._follow(h, s)[0]))
+                h = replace(self.rotor.hub_loads(self.rotor.with_gusts(h.operation, s, self._follow(h, s)[0])), torque_share=h.torque_share)
             return self._with_blades(h)
 
         for q, s in enumerate(self.sigma):
-            self.hub_loads[q], self._bending[q] = complete(self.hub_loads[q], s)
+            self.hub_loads[q], self._bending[q] = complete(self.hub_loads[q], s, self.remaining[q])
             self.operations[q] = self.hub_loads[q].operation
         self._together = {}  # by number of the state: [(share, HubLoads, Bending, factor)], and the spectrum of the changes between them
         for q, (states, swing) in together.items():
-            states = [(share, *complete(h, self.sigma[q]), factor) for share, h, factor in states]
+            states = [(share, *complete(h, self.sigma[q], factor), factor) for share, h, factor in states]
             self._together[q] = states, swing
             self.hub_loads[q] = replace(self.hub_loads[q], mean=sum(share * h.mean for share, h, _, _ in states))
         self.tower = TowerModel(turbine, [h.mean for h in self.hub_loads] * self.copies, [op.U for op in self.operations] * self.copies, n_elements)
         self._spectra = {}
         self._result = None
         self._attach()
+
+    def _torque_share(self, h, sigma, factor):
+        """Part of the time in which the torque is below its limit in a state above rated power.
+
+        The torque control takes over when the speed is below what it aims for, see `control.Controller`.  The distance between both is normally distributed.  Its
+        mean follows from the pitch angle above its limit, and its deviation from the turbulence, for a hub that does not move.  The torque control makes the
+        deviation smaller, so the share is the solution of an equation.
+        """
+        op, control = h.operation, self.turbine.control
+        if not (op.Omega > 0 and op.full_load and sigma > 0 and self.turbine.rotor.inertia and control and control.torque_kp):
+            return 0.0
+        w = 2 * np.pi * self.f
+        shift = setpoint_shift(control, op.Omega * np.pi / 30)
+        mean = shift * max(np.radians(op.pitch) - self.rotor.lowest_pitch(op), 0.0)
+        S = self.rotor.wind_spectrum(self.f, h, sigma, 1) * (1 if factor is None else factor[:, None, None])
+
+        def excess(share):
+            d = RotorDynamics(self.turbine, replace(h, torque_share=share), np.eye(6), w)
+            g = d.speed_load * (1 + shift * low_pass(1j * w, control.setpoint_filter) * d.pitch)[:, None]
+            deviation = np.sqrt(trapezoid(self.f) @ np.einsum("wi,wij,wj->w", g, S, g.conj()).real)
+            return norm.cdf(-mean / deviation) - share
+
+        return float(brentq(excess, 0.0, 1.0, xtol=1e-12))
 
     def _with_blades(self, h):
         """Loads at the hub with those on the shapes of flexible blades, and their `Bending`."""

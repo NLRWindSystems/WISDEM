@@ -138,6 +138,7 @@ class TurbineLoads(MatrixFreeComponent):
 
     derivative_method = "fd"
     fd_step = 1e-6  # small, because loads of stalled sections can jump by a little
+    fd_step_floating = 1e-4  # for the inputs in `smooth`, which do not change the loads of the rotor: slow motions have rounding errors of 1e-8
     few = 0  # a step along the whole direction, not for each input
     EXACT = ("outer_diameter", "thickness", "rna_mass", "rna_cm", "rna_I")
     RESULTS = ("moment_spectral", "moment_max", "axial_mean", "acceleration_max", "speed_max", "frequency")
@@ -208,10 +209,10 @@ class TurbineLoads(MatrixFreeComponent):
             add("rho_water", 1025.0, units="kg/m**3")
             add("water_depth", 0.0, units="m")
             add("transition_piece_mass", 0.0, units="kg")
-        self.platform, self.exact = None, self.EXACT
+        self.platform, self.exact, self.smooth = None, self.EXACT, ()
         if self.layout.floating:
             self.platform, self.exact = PlatformInputs(opt), ()
-            self.platform.add_inputs(self)
+            self.smooth = {*self.platform.add_inputs(self), *self.EXACT, "platform_pitch_period"}
             add("platform_pitch_period", 30.0, units="s")
         if self.layout.monopile:
             add("gravity_foundation_mass", 0.0, units="kg")
@@ -466,6 +467,13 @@ class TurbineLoads(MatrixFreeComponent):
         out["nacelle"] = np.imag(self.nacelle(*moved)) / STEP
         return out
 
+    def _at(self, a, x, changed):
+        """Results for other inputs x, of which those in `changed` differ from the ones of the analysis a."""
+        if all(k in self.LOCAL for k in changed):
+            return self._rotor(a, x)
+        b = self.analysis(x, self._discrete_inputs)
+        return self._results(b, x["z"], x["rated_Omega"][0], b.run(keep=False)) | self._rotor(b, x)
+
     def directional_derivative(self, inputs, direction):
         if self._state is None or self._state[0] != self._point(inputs):
             raise RuntimeError("{}: run the model before its derivatives".format(self.msginfo))
@@ -482,14 +490,11 @@ class TurbineLoads(MatrixFreeComponent):
             # a change of the design moves no heights
             dy |= self._results(a, inputs["z"], inputs["rated_Omega"][0], {k: v @ d for k, v in J.items()})
         if other:
-            h = self.fd_step / max(size[k] for k in other)
-            x = {k: inputs[k] + h * other[k] if k in other else inputs[k] for k in inputs}
-            if all(k in self.LOCAL for k in other):
-                y = self._rotor(a, x)
-            else:
-                b = self.analysis(x, self._discrete_inputs)
-                y = self._results(b, x["z"], x["rated_Omega"][0], b.run(keep=False)) | self._rotor(b, x)
-            dy |= {k: dy[k] + (y[k] - now[k]) / h for k in y}
+            h = (self.fd_step_floating if all(k in self.smooth for k in other) else self.fd_step) / max(size[k] for k in other)
+            both_sides = self.platform is not None and any(k in other for k in ("mooring_nodes", *(name for name, _ in PlatformInputs.LINES)))  # taut lines are far from linear
+            y = [self._at(a, {k: inputs[k] + step * other[k] if k in other else inputs[k] for k in inputs}, other) for step in ((h, -h) if both_sides else (h,))]
+            base, width = (y[1], 2 * h) if both_sides else (now, h)
+            dy |= {k: dy[k] + (y[0][k] - base[k]) / width for k in y[0]}
         return dy
 
     def compute_jacvec_product(self, inputs, d_inputs, d_outputs, mode, discrete_inputs=None):

@@ -56,16 +56,24 @@ class PlatformInputs:
              ("line_tangential_drag", None), ("line_transverse_added_mass", "kg/m"), ("line_tangential_added_mass", "kg/m"))  # fmt: skip
 
     def add_inputs(self, comp):
+        """Add the inputs to a component.  Returns their names."""
+        names = []
+
+        def add(name, value, **more):
+            comp.add_input(name, value, **more)
+            names.append(name)
+
         for k, name in enumerate(self.names):
             for x, shape, unit in self.member_inputs(k):
-                comp.add_input(name + "_" + x, np.zeros(shape), units=unit)
+                add(name + "_" + x, np.zeros(shape), units=unit)
         n_nodes, n_lines = len(self.mooring["node_type"]), len(self.mooring["line_ends"])
-        comp.add_input("mooring_nodes", np.zeros((n_nodes, 3)), units="m")
+        add("mooring_nodes", np.zeros((n_nodes, 3)), units="m")
         for x, unit in self.LINES:
-            comp.add_input(x, np.zeros(n_lines), units=unit)
+            add(x, np.zeros(n_lines), units=unit)
         for k in range(self.n_bodies):
-            comp.add_input(f"rigid_body_{k}_node", np.zeros(3), units="m")
-            comp.add_input(f"rigid_body_{k}_mass", 0.0, units="kg")
+            add(f"rigid_body_{k}_node", np.zeros(3), units="m")
+            add(f"rigid_body_{k}_mass", 0.0, units="kg")
+        return names
 
     def member(self, k, x):
         """The `rawt.Member` from the inputs."""

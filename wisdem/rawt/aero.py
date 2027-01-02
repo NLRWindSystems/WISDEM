@@ -44,6 +44,7 @@ class HubLoads:
     r: np.ndarray  # distance of the stations from the shaft
     harmonics: np.ndarray  # complex (n, 6), amplitudes of the loads at 1, 2 ... times the number of blades per revolution
     axis: np.ndarray  # of the shaft, downwind
+    torque_share: float = 0.0  # above rated power: part of the time in which the torque is below its limit, see `control.Controller`
 
     @property
     def torque(self):
@@ -167,6 +168,15 @@ class RotorModel:
                 low, high = (low, U) if full(U) else (U, high)
             self._rated = high
         return self._rated
+
+    def lowest_pitch(self, op):
+        """Lower limit (rad) of the pitch angle at an operating point above rated wind speed.  The controller limits the thrust to that at rated wind speed, or it is the fine pitch."""
+        thrust = lambda op, pitch: float(self.model.evaluate(op.U, op.Omega, pitch)["T"])
+        start = self.operation(self.rated_wind() - 1e-9)
+        highest = thrust(start, start.pitch)
+        if thrust(op, self._fine) <= highest or thrust(op, op.pitch) >= highest:
+            return np.radians(self._fine if thrust(op, self._fine) <= highest else op.pitch)
+        return np.radians(brentq(lambda x: thrust(op, x) - highest, self._fine, op.pitch, xtol=1e-10))
 
     def _pitch(self, U, P):
         """Pitch at a wind speed from the table of the turbine.

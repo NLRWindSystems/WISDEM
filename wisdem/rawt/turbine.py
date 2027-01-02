@@ -92,6 +92,8 @@ class Control:
     speed_damping: float | None = None  # damping ratio of this filter if it is of second order; None: first order
     float_filter: float | None = None  # rad/s, corner of the second-order low-pass filter of the motion of the nacelle
     float_damping: float = 1.0  # damping ratio of this filter
+    setpoint_gain: float = 1.0  # SS_VSGain: how far the speed that the torque control aims for is lower if the pitch angle is above its limit, see `control.Controller`
+    setpoint_filter: float | None = 0.6283  # rad/s, corner of the first-order low-pass filter for that
     float_high_pass: float | None = None  # rad/s, corner of the first-order high-pass filter of the motion of the nacelle
 
 

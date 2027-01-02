@@ -419,7 +419,7 @@ class Coupled:
     def __init__(self, model, response, hub_loads, sigma, combine, x, pitch, multiples=3, derivatives=False, factor=None):
         turbine, op = model.rotor.turbine, hub_loads.operation
         r, m, k = turbine.rotor, model.m, model.rows
-        self.model, self.op = model, op
+        self.model, self.op, self.torque_share = model, op, hub_loads.torque_share
         lin = self.linear = model.linear(op, x, pitch, derivatives=derivatives)
         f, speed = response.f, op.Omega * RPM
         n = int(np.argmax(np.diff(f) <= 0)) + 1 if np.any(np.diff(f) <= 0) else len(f)  # the frequencies after those are of periodic loads
@@ -526,15 +526,19 @@ class Coupled:
         at_speed, at_turn = np.eye(n)[6], np.eye(n)[4]
         if not op.Omega > 0:
             return Var(np.zeros((len(w), n), complex)), Var(np.zeros(len(w), complex))
-        make = lambda p, q: Controller(turbine.control, turbine.rotor, op.Omega * RPM, p, q, op.full_load)
+        make = lambda p, q: Controller(turbine.control, turbine.rotor, op.Omega * RPM, p, q, op.full_load, self.torque_share)
         c = make(float(pitch.value), float(torque.value))
         by_speed, _, by_turn = c(w)
         d = 1e-7  # the gains are linear between given angles
         a, b = (make(float(pitch.value) + e, float(torque.value))(w)[0] for e in (-d, d))
         slope = (b - a) / (2 * d)
         g = Var(by_speed, ((pitch, lambda x: np.tensordot(x, slope, axes=([1], [0]))),))
-        unit = make(float(pitch.value), 1.0)(w)[1]
-        return einsum("w,i->wi", g, at_speed) + np.outer(by_turn, at_turn), einsum(",w->w", torque, unit)
+        fixed = make(float(pitch.value), 0.0)(w)[1]  # the part that does not depend on the torque
+        unit = make(float(pitch.value), 1.0)(w)[1] - fixed
+        a, b = (make(float(pitch.value) + e, 0.0)(w)[1] for e in (-d, d))
+        by_pitch = (b - a) / (2 * d)
+        fixed = Var(fixed, ((pitch, lambda x: np.tensordot(x, by_pitch, axes=([1], [0]))),))
+        return einsum("w,i->wi", g, at_speed) + np.outer(by_turn, at_turn), einsum(",w->w", torque, unit) + fixed
 
     def _turbulence(self, loads, results, sigma, multiples):
         """Spectra (w, result) of the results by the turbulent wind."""

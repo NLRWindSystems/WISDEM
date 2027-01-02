@@ -72,7 +72,7 @@ class RotorDynamics:
         self.pitch_motion = np.zeros((len(w), 6), complex)  # pitch per motion of the top, apart from that by the speed
         if not (turns and free_speed):
             return
-        c = Controller(turbine.control, r, op.Omega * np.pi / 30, np.radians(op.pitch), hub_loads.torque, op.full_load)
+        c = Controller(turbine.control, r, op.Omega * np.pi / 30, np.radians(op.pitch), hub_loads.torque, op.full_load, hub_loads.torque_share)
         self.pitch, self.torque, self.pitch_motion[:, 4] = c(w)
         q = np.concatenate((np.zeros(3), axis))  # torque of a load at the hub
         # by the speed of the rotor
