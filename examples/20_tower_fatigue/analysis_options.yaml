@@ -1,0 +1,52 @@
+general:
+    folder_output: outputs
+    fname_output: iea3p4_tower
+design_variables:
+    tower:
+        outer_diameter:
+            flag: True
+            lower_bound: 2.5
+            upper_bound: 8.0
+        layer_thickness:
+            flag: True
+            lower_bound: 0.01
+            upper_bound: 0.1
+merit_figure: tower_mass
+constraints:
+    tower:
+        stress:               # for the gust load cases of TowerSE
+            flag: True
+        global_buckling:
+            flag: True
+        shell_buckling:
+            flag: True
+        d_to_t:
+            flag: True
+            lower_bound: 80.0
+            upper_bound: 500.0
+        taper:
+            flag: True
+            lower_bound: 0.2
+        slope:
+            flag: True
+        frequency_1:
+            flag: True
+            lower_bound: 0.35
+            upper_bound: 0.6
+        fatigue:              # from here on with the loads of RAWT
+            flag: True
+        dynamic_stress:
+            flag: True
+        dynamic_global_buckling:
+            flag: True
+        dynamic_shell_buckling:
+            flag: True
+        nacelle_acceleration:
+            flag: True
+            upper_bound: 3.0
+driver:
+    optimization:
+        flag: True
+        solver: SLSQP
+        tol: 1.e-4
+        max_iter: 3           # to keep the example short: use about 30 for a finished design

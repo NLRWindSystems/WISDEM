@@ -3346,7 +3346,7 @@ class CylinderPostFrame(ExplicitComponent):
     t_full : numpy array[n_full-1], [m]
         effective shell thickness for section
     bending_height : float, [m]
-        Height beyond support to use as bending lever arm in Eurocode constraints
+        Height above the support, such as the sea floor, as the length for global buckling
     E_full : numpy array[n_full-1], [Pa]
         Isotropic Youngs modulus of the materials along the tower sections.
     G_full : numpy array[n_full-1], [Pa]
@@ -3447,14 +3447,9 @@ class CylinderPostFrame(ExplicitComponent):
         for name, v in self.checks(inputs).items():
             outputs[name] = v
 
-    def checks(self, inputs, column=None, shell=True):
-        """All outputs, as a dictionary, without the shell buckling of the Eurocode if shell is False.
-
-        In the DNV method the sections depend on each other through a few values of the whole column: its length, the
-        mean stresses and the buckling limit.  For derivatives compute_partials gives them in column, a list with a
-        dictionary for each load case.  Then each section only depends on its own inputs, and there are two more results:
-        the "bending" stress, and the "margin" of each section at its buckling limit, which has to stay zero.
-        """
+    def checks(self, inputs, shell=True):
+        """All outputs, as a dictionary, without the shell buckling of the Eurocode if shell is False.  Each section only depends on its own inputs, and on the
+        height for global buckling."""
         outputs = {}
 
         # Unpack some variables
@@ -3541,26 +3536,16 @@ class CylinderPostFrame(ExplicitComponent):
                 G=G[:, 0],
                 sigma_y=sigma_y[:, 0],
                 gamma=gamma_f * gamma_b,
+                gamma_f=gamma_f,
+                length=inputs["bending_height"],
                 A=Az[:,0],
                 I=Ixx[:,0],
             )
 
-            if column is None:
-                for k in range(n_dlc):
-                    results = check.run_buckling_checks(
-                        Fz[:, k], M[:, k], hoop_stress[:, k], shear_stress[:, k]
-                    )
-                    shell_buckling[:, k] = results["Shell"]
-                    global_buckling[:, k] = results["Global"]
-            else:
-                outputs["bending"], outputs["margin"] = np.zeros(Fz.shape), np.zeros(Fz.shape)
-                for k, c in enumerate(column):
-                    check.length = c["length"]
-                    sigma_a, sigma_m = check.axial_stresses(Fz[:, k], M[:, k])
-                    shell_buckling[:, k] = check.utilization_shell(sigma_a, sigma_m, hoop_stress[:, k], shear_stress[:, k])
-                    global_buckling[:, k] = check.utilization_global(sigma_a, sigma_m, c["fak"])
-                    outputs["bending"][:, k] = sigma_m
-                    outputs["margin"][:, k] = check.utilization_shell(c["limit"], *c["means"]) - 1.0
+            for k in range(n_dlc):
+                results = check.run_buckling_checks(Fz[:, k], M[:, k], hoop_stress[:, k], shear_stress[:, k])
+                shell_buckling[:, k] = results["Shell"]
+                global_buckling[:, k] = results["Global"]
 
         outputs["constr_shell_buckling"] = shell_buckling
         outputs["constr_global_buckling"] = global_buckling
@@ -3582,80 +3567,25 @@ class CylinderPostFrame(ExplicitComponent):
             self.depends["hoop_stress_euro"] = hoop
             self.depends["constr_shell_buckling"] = stresses + ["E_full", "sigma_y_full"]
             self.depends["constr_global_buckling"] = column
-            self.declare_partials("constr_global_buckling", "bending_height")
         else:
             shell = [k for k in shear + hoop if k not in column] + column + ["section_Ixx", "z_full", "G_full"]
             self.depends["constr_shell_buckling"] = shell
-            self.depends["constr_global_buckling"] = shell + ["section_A"]
+            self.depends["constr_global_buckling"] = column + ["qdyn", "section_A", "section_Ixx", "z_full", "G_full"]
+        self.declare_partials("constr_global_buckling", "bending_height")
 
         # Rows are sections and load cases.  Columns are sections or nodes, and load cases for the loads
         section, case = (v.ravel() for v in np.mgrid[:n, :n_dlc])
         rows = np.arange(n * n_dlc)
-        i, j, k = (v.ravel() for v in np.mgrid[:n, :n, :n_dlc])
         for of, inputs in self.depends.items():
-            coupled = of == "constr_global_buckling" and not self.eurocode
             for wrt in dict.fromkeys(inputs):
                 load = wrt == "qdyn" or wrt.startswith("cylinder")
-                if coupled and not load:
-                    self.declare_partials(of, wrt)
-                elif coupled and wrt == "qdyn":
-                    i2, j2, k2 = (v.ravel() for v in np.mgrid[:n, : n + 1, :n_dlc])
-                    self.declare_partials(of, wrt, rows=i2 * n_dlc + k2, cols=j2 * n_dlc + k2)
-                elif coupled:
-                    self.declare_partials(of, wrt, rows=i * n_dlc + k, cols=j * n_dlc + k)
-                elif wrt in self.NODAL:
+                if wrt in self.NODAL:
                     lower, step = (rows, n_dlc) if load else (section, 1)
                     self.declare_partials(of, wrt, rows=np.r_[rows, rows], cols=np.r_[lower, lower + step])
                 else:
                     self.declare_partials(of, wrt, rows=rows, cols=rows if load else section)
 
     NODAL = ("z_full", "outer_diameter_full", "qdyn")
-
-    def _column(self, inputs):
-        """The values that couple the sections in the DNV method, for each load case, and derivatives of them."""
-        n_dlc, n = self.options["n_dlc"], self.options["n_full"] - 1
-        y = self.checks(inputs)
-        check = util_dnvgl.CylinderBuckling(
-            np.diff(inputs["z_full"]),
-            inputs["outer_diameter_full"],
-            inputs["t_full"],
-            E=inputs["E_full"],
-            G=inputs["G_full"],
-            sigma_y=inputs["sigma_y_full"],
-            gamma=self.options["modeling_options"]["gamma_f"] * self.options["modeling_options"]["gamma_b"],
-            A=inputs["section_A"],
-            I=inputs["section_Ixx"],
-        )
-        length = check.length
-        M = np.sqrt(inputs["cylinder_Mxx"] ** 2 + inputs["cylinder_Myy"] ** 2)
-        column = []
-        for k in range(n_dlc):
-            sigma_a, sigma_m = check.axial_stresses(inputs["cylinder_Fz"][:, k], M[:, k])
-            means = [np.mean(v) for v in (sigma_m, y["hoop_stress"][:, k], y["shear_stress"][:, k])]
-            limit = check.axial_limit(*means)
-            fak = check.mean_limit(limit)
-            with np.complex_step():
-                margins = []
-                for i in range(4):
-                    x = [v + 1j * STEP * (i == q) for q, v in enumerate([limit] + means)]
-                    margins.append(np.imag(check.utilization_shell(*x)) / STEP)
-                by_fak = np.imag(check.utilization_global(sigma_a, sigma_m, fak + 1j * STEP)) / STEP
-                check.length = length + 1j * STEP
-                by_length = np.imag(check.utilization_global(sigma_a, sigma_m, fak)) / STEP
-                check.length = length
-
-            # fak is the mean size of the limits, unless its lower bound is active.  Limits of zero are fixed
-            bounded = np.abs(limit).mean() < 0.01 * np.mean(inputs["sigma_y_full"])
-            free = (limit != 0.0) & (np.abs(check.utilization_shell(limit, *means) - 1.0) < 1e-6) & (not bounded)
-            by_margin = np.zeros(n)
-            by_margin[free] = -np.sign(limit[free]) / n / margins[0][free]
-            column.append(
-                dict(
-                    length=length, means=means, limit=limit, fak=fak, by_fak=by_fak, by_length=by_length, by_margin=by_margin,
-                    by_means=[by_margin @ v / n for v in margins[1:]], by_yield=0.01 / n if bounded else 0.0,
-                )
-            )  # fmt: skip
-        return column
 
     def _shell_partials(self, inputs):
         """Derivatives of the shell buckling of the Eurocode with respect to the stresses and properties of each section."""
@@ -3669,17 +3599,15 @@ class CylinderPostFrame(ExplicitComponent):
 
     def compute_partials(self, inputs, partials):
         """One complex step per input, or two for values at nodes, changes all sections at once, because each section only
-        depends on its own values.  The coupling of the sections by the DNV method is added as a product of vectors.  The shell
-        buckling of the Eurocode follows from the changes of the stresses and its derivatives, which are computed once."""
-        n_dlc, n = self.options["n_dlc"], self.options["n_full"] - 1
-        column = None if self.eurocode else self._column(inputs)
+        depends on its own values.  The shell buckling of the Eurocode follows from the changes of the stresses and its derivatives, which are computed once."""
+        n = self.options["n_full"] - 1
         x = {k: inputs[k].astype(complex) for k in inputs}
         shell = self._shell_partials(inputs) if self.eurocode else None
         direct = {"t_full": "t", "E_full": "E", "sigma_y_full": "sigma_y"}
 
         def change(wrt, direction):
             with np.complex_step():
-                y = self.checks({**x, wrt: inputs[wrt] + 1j * STEP * direction}, column, shell=False)
+                y = self.checks({**x, wrt: inputs[wrt] + 1j * STEP * direction}, shell=False)
             y = {k: np.imag(v) / STEP for k, v in y.items()}
             if shell is not None:
                 stresses = (("sigma_z", "axial_stress"), ("sigma_t", "hoop_stress_euro"), ("tau_zt", "shear_stress"))
@@ -3690,19 +3618,6 @@ class CylinderPostFrame(ExplicitComponent):
                     dy = dy + shell["d_lower"] * direction[:-1, np.newaxis] + shell["d_upper"] * direction[1:, np.newaxis]
                 y["constr_shell_buckling"] = dy
             return y
-
-        def coupled(wrt, dy, dh):
-            """Derivatives of the global utilization in all sections, load cases last, for changes in one section."""
-            J = np.zeros((n, n, n_dlc))
-            J[np.arange(n), np.arange(n)] = dy["constr_global_buckling"]
-            for k, c in enumerate(column):
-                dfak = c["by_margin"] * dy["margin"][:, k]
-                for v, name in zip(c["by_means"], ("bending", "hoop_stress", "shear_stress")):
-                    dfak = dfak + v * dy[name][:, k]
-                if wrt == "sigma_y_full":
-                    dfak = dfak + c["by_yield"]
-                J[:, :, k] += np.outer(c["by_fak"], dfak) + np.outer(c["by_length"], dh * np.ones(n))
-            return J
 
         for wrt in dict.fromkeys(k for v in self.depends.values() for k in v):
             of = [k for k, v in self.depends.items() if wrt in v]
@@ -3718,19 +3633,9 @@ class CylinderPostFrame(ExplicitComponent):
                 lower, upper = change(wrt, 1.0), None
 
             for k in of:
-                if k == "constr_global_buckling" and column is not None:
-                    dh = 1.0 if wrt == "z_full" else 0.0
-                    J = coupled(wrt, lower, -dh)
-                    if upper is not None:
-                        J = np.concatenate((J, np.zeros((n, 1, n_dlc))), axis=1)
-                        J[:, 1:] += coupled(wrt, upper, dh)
-                    load = wrt == "qdyn" or wrt.startswith("cylinder")
-                    partials[k, wrt] = J.ravel() if load else J.transpose(0, 2, 1).reshape(n * n_dlc, -1)
-                else:
-                    partials[k, wrt] = lower[k].ravel() if upper is None else np.r_[lower[k].ravel(), upper[k].ravel()]
+                partials[k, wrt] = lower[k].ravel() if upper is None else np.r_[lower[k].ravel(), upper[k].ravel()]
 
-        if self.eurocode:
-            partials["constr_global_buckling", "bending_height"] = change("bending_height", 1.0)["constr_global_buckling"].ravel()
+        partials["constr_global_buckling", "bending_height"] = change("bending_height", 1.0)["constr_global_buckling"].ravel()
 
 
 class MemberBase(om.Group):

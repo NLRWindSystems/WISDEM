@@ -44,7 +44,7 @@ opt["WISDEM"]["FloatingSE"]["gamma_f"] = 1.35  # Safety factor on loads
 opt["WISDEM"]["FloatingSE"]["gamma_m"] = 1.3  # Safety factor on materials
 opt["WISDEM"]["FloatingSE"]["gamma_n"] = 1.0  # Safety factor on consequence of failure
 opt["WISDEM"]["FloatingSE"]["gamma_b"] = 1.1  # Safety factor on buckling
-opt["WISDEM"]["FloatingSE"]["gamma_fatigue"] = 1.755  # Not used
+opt["WISDEM"]["FloatingSE"]["gamma_fatigue"] = 1.265  # Not used
 opt["WISDEM"]["FloatingSE"]["rank_and_file"] = True
 # Three vertical tendons, from the ends of the legs to the seabed
 water_depth = 320.0

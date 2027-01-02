@@ -693,7 +693,8 @@ class FloatingPost(NumberedComponent):
 
     Circular members have a diameter and zeros for the side lengths, and rectangular members the other way around.  The
     stiff connections inside of joints are not real structure: they pass all checks with a utilization of zero.  Buckling
-    is checked for each member with the sum of the lengths of its elements outside of joints.  The shell of an element buckles
+    is checked for each member with the sum of the lengths of its elements outside of joints, times `platform_elem_k_buckling`
+    for circular members: 1 if other members hold both ends, and 2 if one end is free.  The shell of an element buckles
     over its length, or over the distance between ring stiffeners if that is shorter.
     """
 
@@ -724,6 +725,7 @@ class FloatingPost(NumberedComponent):
         self.add_input("platform_elem_sigma_y", NULL * np.ones(n_elem), units="Pa")
         self.add_input("platform_elem_L_bay", NULL * np.ones(n_elem), units="m")
         self.add_discrete_input("platform_elem_memid", [-1] * n_elem)
+        self.add_discrete_input("platform_elem_k_buckling", [2.0] * n_elem)
         self.add_input("platform_elem_qdyn", NULL * np.ones((n_elem, n_dlc)), units="Pa")
 
         # Processed Frame3DD/OpenFAST outputs
@@ -752,6 +754,7 @@ class FloatingPost(NumberedComponent):
         Fz, Vx, Vy, Mxx, Myy, Mzz = (load(k) for k in ("Fz", "Vx", "Vy", "Mxx", "Myy", "Mzz"))
         qdyn = elem("qdyn")
         memid = np.asarray(discrete_inputs["platform_elem_memid"][:nelem])
+        k_buckling = np.asarray(discrete_inputs["platform_elem_k_buckling"][:nelem])
         column = lambda x: x[:, np.newaxis]
 
         for k in ("stress", "shell_buckling", "global_buckling"):
@@ -777,8 +780,9 @@ class FloatingPost(NumberedComponent):
                 e = i[j]
                 bay = np.minimum(L[e], elem("L_bay")[e])
                 check = util_dnvgl.CylinderBuckling(
-                    bay, d[e], t[e], E=elem("E")[e], G=elem("G")[e], sigma_y=sigma_y[e], gamma=gamma_f * gamma_b,
-                    mod_length=np.sum(bay) - np.sum(L[e]), A=A[e], I=Iyy[e],
+                    bay, d[e], t[e], E=elem("E")[e], G=elem("G")[e], sigma_y=sigma_y[e], gamma=gamma_f * gamma_b, gamma_f=gamma_f,
+                    mod_length=np.sum(bay) - np.sum(L[e]), A=A[e], I=Iyy[e], k=k_buckling[e],
+                    ring_stiffeners=bool(np.any(bay < L[e])),
                 )  # fmt: skip
                 for k in range(n_dlc):
                     results = check.run_buckling_checks(Fz[e, k], M[j, k], hoop[j, k], shear[j, k])
@@ -846,6 +850,7 @@ class FloatingPost(NumberedComponent):
             for k in ("L", "L_bay", "D", "a", "b", "t", "A", "Asx", "Asy", "Ixx", "Iyy", "J0", "TorsC", "E", "G", "sigma_y", *self.loads):
                 v = inputs[self.input_name(k)]
                 x[k] = v[elem, case] if k in self.loads else v[elem]
+            x["k_buckling"] = np.asarray(discrete_inputs["platform_elem_k_buckling"])[elem]
             _, group = np.unique(memid[elem] * n_dlc + case, return_inverse=True)
             stress, shell, buckling, member = partials_of(x, group)
 
@@ -919,7 +924,7 @@ class FloatingPost(NumberedComponent):
         def cylinder(v, length=length):
             check = util_dnvgl.CylinderBuckling(
                 v["L"], v["D"], v["t"], E=v["E"], G=v["G"], sigma_y=v["sigma_y"], gamma=opt["gamma_f"] * opt["gamma_b"],
-                mod_length=np.sum(v["L"]) - length, A=v["A"], I=v["Iyy"],
+                gamma_f=opt["gamma_f"], mod_length=np.sum(v["L"]) - length, A=v["A"], I=v["Iyy"], k=x["k_buckling"],
             )  # fmt: skip
             return check, v["Fz"] / (np.pi * v["D"] * v["t"]), 0.5 * v["M"] * v["D"] / v["Iyy"]
 
@@ -935,7 +940,8 @@ class FloatingPost(NumberedComponent):
         shell = expand(slopes(shell_utilization, base))
         shell.pop("A")
 
-        # Axial stress at which the shell of an element buckles together with the mean of the other stresses of the member,
+        # Local strength: in a member without rings each element has its own.  Otherwise it is the mean of those in the general method, which is the
+        # axial stress at which the shell of an element buckles together with the mean of the other stresses of the member,
         # and its derivatives from those of the utilization, which stays at one
         check, _, bending = cylinder(base)
         point = {k: base[k] for k in ("L", "D", "t", "E", "G", "sigma_y")}
@@ -962,12 +968,19 @@ class FloatingPost(NumberedComponent):
         dfak.update(M=dbending * 0.5 * D / I)
         dfak["D"], dfak["Iyy"] = dfak["D"] + dbending * 0.5 * M / I, -dbending * 0.5 * M * D / I**2
 
+        ringed = mean(rings) > 0.0
+        own = lambda v: cylinder(v)[0].unstiffened_limit(v["hoop"])
+        down = slopes(own, {k: base[k] for k in base})
+        fak = np.where(ringed, fak, own(base))
+
         def global_utilization(v):
             check, axial, bending = cylinder(v, v["length"])
             return check.utilization_global(axial, bending, v["fak"])
 
         d = slopes(global_utilization, {**base, "fak": fak, "length": length})
-        member = [(d.pop("fak"), expand(dfak)), (d.pop("length"), {"L": np.ones(len(D))})]
+        by_fak = d.pop("fak")
+        member = [(by_fak * ringed, expand(dfak)), (d.pop("length"), {"L": np.ones(len(D))})]
+        d = {k: v + by_fak * ~ringed * down.get(k, 0.0) for k, v in d.items()}
         return stress, shell, expand(d), member
 
     def rectangular_partials(self, x, group):

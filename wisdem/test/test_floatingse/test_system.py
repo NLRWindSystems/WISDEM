@@ -177,6 +177,9 @@ class TestPlatform(unittest.TestCase):
         npt.assert_equal(self.outputs["platform_elem_E"][:6], 3 * np.arange(6) + 1)
         npt.assert_equal(self.outputs["platform_elem_G"][:6], 4 * np.arange(6) + 1)
         npt.assert_equal(self.outputs["platform_elem_sigma_y"][:6], 5 * np.arange(6) + 1)
+        # Numbers of the members, each held by others at both ends
+        self.assertEqual(self.discrete_outputs["platform_elem_memid"][:7], [0, 1, 2, 3, 4, 5, -1])
+        self.assertEqual(self.discrete_outputs["platform_elem_k_buckling"][:6], [1.0] * 6)
         npt.assert_equal(self.outputs["platform_displacement"], 6e1)
         centroid = np.array([0.375, 0.25, 0.25])
         x, y = np.array([self.inputs[f"member{k}_{v}:nodes_xyz"][:2, :2].mean(axis=0) for k, v in enumerate("abcdef")]).T

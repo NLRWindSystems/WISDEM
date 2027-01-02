@@ -33,6 +33,7 @@ class WindTurbineOntologyPython(object):
             "TowerSE",
             "FixedBottomSE",
             "FloatingSE",
+            "RAWT",
             "Loading",
             "Environment",
             "BOS",
@@ -126,9 +127,41 @@ class WindTurbineOntologyPython(object):
         if flags["floating"] and (flags["monopile"] or flags["jacket"]):
             raise ValueError("Cannot have both floating and fixed-bottom components")
 
+        # Response of the whole turbine
+        flags["rawt"] = bool(self.modeling_options["WISDEM"]["RAWT"]["flag"])
+        if flags["rawt"]:
+            if flags["jacket"]:
+                raise NotImplementedError("RAWT has no jackets")
+            missing = [j for i, j in (("blade", "RotorSE"), ("drivetrain", "DriveSE"), ("tower", "TowerSE"), ("control", "control in the turbine file")) if not flags[i]]
+            if missing:
+                raise ValueError("RAWT needs " + ", ".join(missing))
+            # What RAWT takes from the turbine file without going through OpenMDAO, because it does not change with the design
+            self.modeling_options["rawt"] = {
+                "control": self.wt_init["control"],
+                "turbulence_class": str(self.wt_init["assembly"]["turbulence_class"]).upper(),
+            }
+            if self.modeling_options["WISDEM"]["RAWT"]["blade_fatigue"]:
+                self.modeling_options["rawt"]["laminates"] = self._laminates()
+
         # Water depth check
         if self.modeling_options["WISDEM"]["Environment"]["water_depth"] <= 0.0 and flags["offshore"]:
             raise ValueError("Water depth must be > 0 to do fixed-bottom or floating analysis")
+
+    def _laminates(self):
+        """Strains at failure in tension and compression along the fibers, and the slope of the S-N curve, of both spar caps and both reinforcements of the trailing edge"""
+        materials = {m["name"]: m for m in self.wt_init["materials"]}
+        layers = {k["name"].lower(): k["material"] for k in self.wt_init["components"]["blade"]["structure"]["layers"]}
+        out = []
+        for k in ("spar_cap_ss", "spar_cap_ps", "te_ss", "te_ps"):
+            name = self.modeling_options["WISDEM"]["RotorSE"][k]
+            if name.lower() not in layers:
+                raise ValueError("RAWT: blade_fatigue needs the layer {} of the blade, see the option {} of RotorSE".format(name, k))
+            m = materials[layers[name.lower()]]
+            E, Xt, Xc = (float(np.ravel(m.get(p) or 0.0)[0]) for p in ("E", "Xt", "Xc"))
+            if min(E, Xt, Xc, m.get("m") or 0.0) <= 0:
+                raise ValueError("RAWT: blade_fatigue needs E, Xt, Xc and the exponent m of the S-N curve for the material {}".format(m["name"]))
+            out.append((Xt / E, Xc / E, float(m["m"])))
+        return out
 
     def set_openmdao_vectors(self):
         # Class instance to determine all the parameters used to initialize the openmdao arrays, i.e. number of airfoils, number of angles of attack, number of blade spanwise stations, etc

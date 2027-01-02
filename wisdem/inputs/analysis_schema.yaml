@@ -909,6 +909,23 @@ properties:
                                 default: 1.4175 #1.35*1.05
                                 minimum: 0.0
                                 maximum: 10.0
+                    fatigue:
+                        type: object
+                        default: {}
+                        description: Enforce the fatigue life of both spar caps and both reinforcements of the trailing edge at the blade_sections of the module RAWT, in all of its load cases together. The constraint is the range of the strain over the one that causes failure at the end of the lifetime. Needs the option blade_fatigue of RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_tip_deflection:
+                        type: object
+                        default: {}
+                        description: As tip_deflection, for the largest deflection in 10 minutes of turbulent wind in the load cases of the module RAWT. Needs its option blade_fatigue
+                        properties:
+                            flag: *flag
+                            margin:
+                                type: number
+                                default: 1.4175 #1.35*1.05
+                                minimum: 0.0
+                                maximum: 10.0
                     t_sc_joint:
                         type: object
                         default: {}
@@ -1182,6 +1199,43 @@ properties:
                                 maximum: 5.0
                                 unit: Hz
                             upper_bound: *fminmax
+                    fatigue: &rawtfat
+                        type: object
+                        default: {}
+                        description: Enforce the fatigue life of the circumferential welds in all load cases together, with the S-N curves of DNVGL-RP-C203, the class of the RAWT options and the safety factor gamma_fatigue. The constraint is the stress over the one that causes failure at the end of the lifetime. Needs the module RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_stress: &rawtstress
+                        type: object
+                        default: {}
+                        description: Enforce the limit on the von Mises stress, as `stress`, for the largest loads in turbulent wind and waves. Needs the module RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_global_buckling: &rawtglobal
+                        type: object
+                        default: {}
+                        description: Enforce the limit on global buckling, as `global_buckling`, for the largest loads in turbulent wind and waves. Needs the module RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_shell_buckling: &rawtshell
+                        type: object
+                        default: {}
+                        description: Enforce the limit on shell buckling, as `shell_buckling`, for the largest loads in turbulent wind and waves. Needs the module RAWT
+                        properties:
+                            flag: *flag
+                    nacelle_acceleration: &rawtacc
+                        type: object
+                        default: {}
+                        description: Limit on the largest acceleration of the top of the tower in 10 minutes, fore-aft and side-side, in all load cases of the module RAWT. Flexible blades matter for it, see the options blade_shapes and multiples there
+                        properties:
+                            flag: *flag
+                            upper_bound:
+                                type: number
+                                minimum: 0.1
+                                maximum: 20.0
+                                default: 3.0
+                                unit: m/s^2
+                                description: Largest acceleration
                     mass: *mass_constr
             monopile: &moncon
                 type: object
@@ -1196,6 +1250,10 @@ properties:
                     d_to_t: *d_to_t
                     taper: *taper
                     frequency_1: *towfreq1
+                    fatigue: *rawtfat
+                    dynamic_stress: *rawtstress
+                    dynamic_global_buckling: *rawtglobal
+                    dynamic_shell_buckling: *rawtshell
                     mass: *mass_constr
                     pile_depth:
                         type: object
@@ -1231,6 +1289,26 @@ properties:
                 default: {}
                 properties:
                     lss: *vonmises
+                    rotor_overspeed:
+                        type: object
+                        default: {}
+                        description: Limit on the largest speed of the rotor in 10 minutes of turbulent wind, in all load cases of the module RAWT, relative to the rated speed. Depends on the gains of the controller in the turbine file
+                        properties:
+                            flag: *flag
+                            upper_bound:
+                                type: number
+                                minimum: 1.0
+                                maximum: 2.0
+                                default: 1.2
+                                unit: none
+                                description: Largest speed over rated speed
+                    lss_fatigue: &rawtdrive
+                        type: object
+                        default: {}
+                        description: Enforce the fatigue life of this part in all load cases of the module RAWT together. The constraint is the stress over the one that causes failure at the end of the lifetime. Needs the option drivetrain_fatigue of RAWT
+                        properties:
+                            flag: *flag
+                    bedplate_fatigue: *rawtdrive
                     hss: *vonmises
                     bedplate:  *vonmises
                     mb1: &mbcon
@@ -1408,6 +1486,24 @@ properties:
                         type: object
                         default: {}
                         description: Keep the mooring line tension below its breaking point
+                        properties:
+                            flag: *flag
+                    dynamic_offset:
+                        type: object
+                        default: {}
+                        description: Ensures that the platform does not move farther than the max_surge fraction of the water depth in 10 minutes of turbulent wind and waves, in all load cases of the module RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_heel:
+                        type: object
+                        default: {}
+                        description: Ensures that the platform does not heel more than operational_heel in 10 minutes of turbulent wind and waves, or survival_heel in load cases with a parked turbine, in all load cases of the module RAWT
+                        properties:
+                            flag: *flag
+                    dynamic_mooring_tension:
+                        type: object
+                        default: {}
+                        description: Keeps the largest tension of the mooring lines in 10 minutes of turbulent wind and waves, times gamma_f of FloatingSE, below their breaking load, in all load cases of the module RAWT
                         properties:
                             flag: *flag
                     mooring_length:

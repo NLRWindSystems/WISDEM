@@ -258,10 +258,10 @@ properties:
                     gamma_freq: *gamma_freq
                     gamma_fatigue: &gamma_fatigue
                         type: number
-                        description: Partial safety factor for fatigue failure
+                        description: Partial safety factor for fatigue failure, on the stress range. Only used by RAWT, for tower and monopile. The default is the product of 1.1 for the material and 1.15 for the consequence of failure, as in IEC 61400-1
                         minimum: 1.0
                         maximum: 5.0
-                        default: 1.0
+                        default: 1.265
                         unit: none
                     buckling_method: &buck_meth
                         type: string
@@ -364,6 +364,270 @@ properties:
                         default: False
                         description: If true, save .pngs of the jacket truss during analysis or optimization. Jacket only.
                     rank_and_file: *rank_and_file
+            RAWT:
+                type: object
+                default: {}
+                description: Response of the whole turbine on land, on a monopile or on a floating platform to turbulent wind and waves, in the frequency domain, for fatigue, largest loads and accelerations of tower and monopile, and for fatigue of blades and drivetrain. Needs RotorSE, DriveSE and TowerSE. Floating turbines and jackets are not connected yet.
+                properties:
+                    flag:
+                        type: boolean
+                        default: False
+                        description: Whether or not to run this module
+                    wind_speeds:
+                        type: array
+                        default: [5.0, 8.0, 11.0, 14.0, 18.0, 23.0]
+                        items:
+                            type: number
+                            minimum: 1.0
+                            maximum: 50.0
+                        unit: m/s
+                        description: Wind speeds at hub height of the load cases for fatigue, in increasing order. Each counts with the time that the wind speed is closer to it than to the others, between cut-in and cut-out. The largest loads are those of all load cases. The run time is proportional to the number of load cases. Those within about 2 m/s of rated wind speed count twice, since they are a mix of two states of the controller.
+                    turbulence:
+                        type: string
+                        enum: ["", A+, A, B, C]
+                        default: ""
+                        description: Turbulence class of IEC 61400-1 for the normal turbulence of these load cases. If empty, that of the turbine file
+                    wave_heights:
+                        type: array
+                        default: []
+                        items:
+                            type: number
+                            minimum: 0.0
+                            maximum: 30.0
+                        unit: m
+                        description: Significant wave height for each of the wind_speeds, for a turbine at sea. If empty, an example of a site in the North Sea with 1.3 m at 8 m/s, 2.3 m at 14 m/s and 3.6 m at 20 m/s
+                    wave_periods:
+                        type: array
+                        default: []
+                        items:
+                            type: number
+                            minimum: 1.0
+                            maximum: 30.0
+                        unit: s
+                        description: Peak period of the waves for each of the wind_speeds, for a turbine at sea. If empty, an example with 7.5 s at 8 m/s, 8.1 s at 14 m/s and 9.3 s at 20 m/s
+                    wave_peak_factor:
+                        type: number
+                        default: 0.0
+                        minimum: 0.0
+                        maximum: 10.0
+                        unit: none
+                        description: Peak factor of the JONSWAP spectrum. If 0, it follows from height and period
+                    extreme_cases:
+                        type: array
+                        default: []
+                        description: Further load cases that count for the largest loads, accelerations and speeds, and not for fatigue, for example extreme turbulence near rated wind speed or a storm with the turbine parked
+                        items:
+                            type: object
+                            required: [wind_speed, turbulence]
+                            properties:
+                                wind_speed:
+                                    type: number
+                                    minimum: 1.0
+                                    maximum: 90.0
+                                    unit: m/s
+                                    description: Mean wind speed at hub height
+                                turbulence:
+                                    type: number
+                                    minimum: 0.0
+                                    maximum: 1.0
+                                    unit: none
+                                    description: Turbulence intensity, the standard deviation over the mean wind speed
+                                status:
+                                    type: string
+                                    enum: [operating, parked]
+                                    default: operating
+                                    description: Operating, or parked with the blades feathered
+                                wave_height:
+                                    type: number
+                                    default: 0.0
+                                    minimum: 0.0
+                                    maximum: 30.0
+                                    unit: m
+                                    description: Significant wave height
+                                wave_period:
+                                    type: number
+                                    default: 10.0
+                                    minimum: 1.0
+                                    maximum: 30.0
+                                    unit: s
+                                    description: Peak period of the waves
+                    weld_class:
+                        type: string
+                        enum: [B1, B2, C, C1, C2, D, E, F, F1, F3, G, W1, W2, W3]
+                        default: D
+                        description: Class of the circumferential welds of tower and monopile in DNVGL-RP-C203, which gives an S-N curve with two slopes. D is a butt weld from both sides that is made lying flat in a workshop, E one that is made on site, F3 one from one side, and C1 one that is ground flush. The S-N data of the turbine file are not used, because they are not those of welds
+                    water_environment:
+                        type: string
+                        enum: [seawater, corrosion, air]
+                        default: seawater
+                        description: S-N curves for the welds of a monopile below the surface of the water. In sea water with cathodic protection, in sea water without it (free corrosion), or those in air, which are also used above the water
+                    misalignment:
+                        type: number
+                        default: 0.05
+                        minimum: 0.0
+                        maximum: 0.5
+                        unit: none
+                        description: Offset of the middle of two walls at a weld by the fabrication, as a fraction of the thickness. The S-N curves already have 0.05 of it. Steps of the wall thickness and kinks of the surface count in any case
+                    damping:
+                        type: [number, array]
+                        default: 0.01
+                        description: Damping of the structure and soil as a fraction of critical damping, without that by the wind on the rotor. A number, or a list of pairs of frequency (Hz) and damping ratio, such as [[0.3, 0.01], [0.6, 0.03]]
+                    soil_damping:
+                        type: number
+                        default: 0.0
+                        minimum: 0.0
+                        maximum: 0.5
+                        unit: none
+                        description: Further damping by the soil springs of a monopile, as the energy lost in a cycle over 2 pi times the largest elastic energy in them
+                    tower_cd:
+                        type: number
+                        default: 0.7
+                        minimum: 0.0
+                        maximum: 2.0
+                        unit: none
+                        description: Drag coefficient of the tower where the turbine file has none
+                    monopile_cd:
+                        type: number
+                        default: 1.0
+                        minimum: 0.0
+                        maximum: 3.0
+                        unit: none
+                        description: Drag coefficient of the monopile in waves
+                    monopile_ca:
+                        type: number
+                        default: 1.0
+                        minimum: 0.0
+                        maximum: 3.0
+                        unit: none
+                        description: Added mass coefficient of the monopile, for waves that are long compared to the diameter. Shorter ones follow from diffraction theory
+                    nacelle_feedback:
+                        type: boolean
+                        default: True
+                        description: The controller of a floating turbine changes the pitch angle of the blades with the rotation of the nacelle (Fl_Mode 2 of ROSCO). Without it the pitch control can excite the pitch motion of the platform. The turbine file has no values for it. The filter of the rotation has the frequency of this motion, as in ROSCO
+                    nacelle_feedback_gain:
+                        type: number
+                        default: 0.0
+                        unit: s
+                        description: Gain of this feedback, Fl_Kp of ROSCO, which is negative. If 0, it follows from the tuning rule of ROSCO
+                    platform_yaw_stiffness:
+                        type: number
+                        default: 0.0
+                        minimum: 0.0
+                        unit: N*m/rad
+                        description: Yaw stiffness of a floating platform in addition to that of its moorings, for lines that branch into a bridle (crowfoot) at the platform, which the turbine file cannot describe. Spars need it, and 9.8e7 is the value of the OC3 spar
+                    panel_method:
+                        type: boolean
+                        default: False
+                        description: Loads of waves on a floating platform from the panel method, which needs pyHAMS 2, instead of strip theory. Strips are enough for spars and for the slow motions in wind, but miss loads in waves on platforms with large pontoons
+                    parallel_cases:
+                        type: integer
+                        default: 1
+                        minimum: 1
+                        maximum: 64
+                        description: Number of load cases that are solved at the same time, in threads of one process. The results do not depend on it. Each of them needs up to 2 GB of memory. 4 take about half the time of 1 or less, and more gain little. With MPI, keep the product with the number of processes below that of the cores
+                    strip_length:
+                        type: number
+                        default: 2.5
+                        minimum: 0.1
+                        maximum: 50.0
+                        unit: m
+                        description: Largest length of the strips along the members of a floating platform
+                    member_diffraction:
+                        type: boolean
+                        default: True
+                        description: Smaller loads of short waves on circular members of a floating platform by diffraction, after MacCamy and Fuchs, in strip theory
+                    member_end_cd:
+                        type: number
+                        default: 0.6
+                        minimum: 0.0
+                        maximum: 10.0
+                        unit: none
+                        description: Drag coefficient of the ends of members of a floating platform
+                    member_end_ca:
+                        type: number
+                        default: 0.6
+                        minimum: 0.0
+                        maximum: 10.0
+                        unit: none
+                        description: Added mass coefficient of the ends of members of a floating platform, for the volume of half a sphere, in strip theory
+                    generator_inertia:
+                        type: number
+                        default: -1.0
+                        unit: kg*m^2
+                        description: Inertia of the rotor of the generator about its own shaft. If negative, that of DriveSE
+                    n_elements:
+                        type: integer
+                        default: 10
+                        minimum: 4
+                        maximum: 100
+                        description: Smallest number of beam elements in the tower. There is at least one in each section with a wall of its own, and elements of about 60 m / n_elements in a monopile
+                    n_sections:
+                        type: integer
+                        default: 30
+                        minimum: 10
+                        maximum: 100
+                        description: Number of sections along the blade for the aerodynamic loads
+                    blade_shapes:
+                        type: integer
+                        default: 0
+                        minimum: 0
+                        maximum: 8
+                        description: Number of shapes in which each blade can bend. With 0 the blades are rigid, which is enough for fatigue of the tower. For limits on accelerations use 4, which takes several times longer
+                    blade_damping:
+                        type: number
+                        default: 0.005
+                        minimum: 0.0
+                        maximum: 0.2
+                        unit: none
+                        description: Damping of the shapes of the blades, as a fraction of critical damping
+                    multiples:
+                        type: integer
+                        default: 3
+                        minimum: 1
+                        maximum: 12
+                        description: Number of multiples of the blade passing frequency at which turbulence excites the rotor. Use 8 for limits on accelerations and for fatigue of the drivetrain
+                    blade_fatigue:
+                        type: boolean
+                        default: False
+                        description: Fatigue of both spar caps and both reinforcements of the trailing edge, and the largest deflection of the tip in turbulent wind. Needs blade_shapes of 1 or more, 4 for instance, and the strength and the exponent m of these materials in the turbine file
+                    blade_sections:
+                        type: array
+                        default: [0.1, 0.2, 0.3, 0.45, 0.6, 0.75]
+                        items:
+                            type: number
+                            minimum: 0.0
+                            maximum: 0.95
+                        unit: none
+                        description: Places for the fatigue of the blade, as fractions of its length from the root. The closest stations of RotorSE are used. The bolts at the root are not covered, and spar caps and reinforcements often begin further out
+                    gamma_composite_mean:
+                        type: number
+                        default: 2.205
+                        minimum: 1.0
+                        maximum: 10.0
+                        unit: none
+                        description: Safety factor of the laminates on the mean strain in the Goodman diagram. The default is that of the guideline of Germanischer Lloyd for short-term strength, 1.35 * 1.35 (ageing) * 1.1 (temperature) * 1.1 (infusion), with curing after the production
+                    gamma_composite_range:
+                        type: number
+                        default: 1.634
+                        minimum: 1.0
+                        maximum: 10.0
+                        unit: none
+                        description: Safety factor of the laminates on the range of the strain. The default is that of the guideline of Germanischer Lloyd for fatigue, 1.35 * 1.1 (temperature) * 1.0 (unidirectional fabric) * 1.0 (cured after the production) * 1.1 (between 1.0 and 1.2 at the trailing edge)
+                    drivetrain_fatigue:
+                        type: boolean
+                        default: False
+                        description: Fatigue of the main shaft and the bedplate. Use 8 multiples and 4 blade_shapes for it
+                    shaft_class:
+                        type: string
+                        enum: [B1, B2, C, C1, C2, D, E, F, F1, F3, G, W1, W2, W3]
+                        default: C
+                        description: Class of the main shaft in DNVGL-RP-C203, for its S-N curve in air. B1 is smooth rolled or machined steel, and lower classes stand for the stress concentrations at shoulders and bearing seats, which the model of the shaft does not have
+                    bedplate_class:
+                        type: string
+                        enum: [B1, B2, C, C1, C2, D, E, F, F1, F3, G, W1, W2, W3]
+                        default: D
+                        description: Class of the bedplate in DNVGL-RP-C203, for its S-N curve in air, as for shaft_class
+                    gamma_fatigue: *gamma_fatigue
             BOS:
                 type: object
                 default: {}

@@ -755,11 +755,12 @@ class TestMonopileSE(unittest.TestCase):
             ],
             2,
         )
+        # In the fourth section the hoop stress alone is above the strength of the shell, so that little is left for the column
         npt.assert_almost_equal(
             prob["post.constr_global_buckling"].T,
             [
-                [0.142871095, 0.499951958, 1.09187819, 0.839371941, 0.427932572, 0.176113949],
-                [0.125122766, 0.380025166, 0.798210926, 0.599857537, 0.293425315, 0.130193337],
+                [0.0520062235, 0.155271721, 0.440664716, 19.3350599, 0.247599665, 0.0663],
+                [0.05, 0.1303, 0.3538, 15.189, 0.1881, 0.0545],
             ],
             2,
         )

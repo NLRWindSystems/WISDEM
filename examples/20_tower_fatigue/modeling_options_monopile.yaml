@@ -1,0 +1,42 @@
+General:
+    verbosity: False
+WISDEM:
+    RotorSE:
+        flag: True
+        spar_cap_ss: Spar_Cap_SS # Name in the yaml of the spar cap laminate on the suction side
+        spar_cap_ps: Spar_Cap_PS # Name in the yaml of the spar cap laminate on the suction side
+        te_ss: TE_reinforcement_SS # Name in the yaml of the spar cap laminate on the suction side
+        te_ps: TE_reinforcement_PS # Name in the yaml of the spar cap laminate on the suction side
+    DriveSE:
+        flag: True
+    TowerSE:
+        flag: True
+        gamma_fatigue: 1.265   # on the stress range: 1.1 for the material, and 1.15 for the consequence of failure
+    FixedBottomSE:
+        flag: True
+        soil_springs: True
+        gamma_fatigue: 1.265
+    RAWT:                      # response to turbulent wind and waves in the frequency domain
+        flag: True
+        wind_speeds: [6., 10., 14., 18., 22.]
+        wave_heights: [1.2, 1.6, 2.3, 3.2, 4.1]   # significant height (m) for each wind speed: use those of the site
+        wave_periods: [7.8, 7.7, 8.1, 8.9, 9.8]  # peak period (s)
+        weld_class: D          # of the circumferential welds, in DNVGL-RP-C203
+        water_environment: seawater  # with cathodic protection
+    BOS:
+        flag: True
+    LCOE:
+        flag: True
+Environment:
+    air_density: 1.225
+    air_dyn_viscosity: 1.81e-05
+    weib_shape_parameter: 2.0
+    air_speed_sound: 340.0
+    shear_exp: 0.12
+    water_density: 1025.0
+    water_dyn_viscosity: 0.0013351
+    soil_shear_modulus: 140000000.0
+    soil_poisson: 0.4
+    water_depth: 30.0
+    significant_wave_height: 4.52
+    significant_wave_period: 9.45

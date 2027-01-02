@@ -1,0 +1,48 @@
+General:
+    verbosity: False
+WISDEM:
+    RotorSE:
+        flag: True
+        spar_cap_ss: Spar_Cap_SS
+        spar_cap_ps: Spar_Cap_PS
+        te_ss: TE_reinforcement_SS # Name in the yaml of the spar cap laminate on the suction side
+        te_ps: TE_reinforcement_PS # Name in the yaml of the spar cap laminate on the suction side
+    DriveSE:
+        flag: True
+    TowerSE:
+        flag: True
+        gamma_fatigue: 1.265   # on the stress range: 1.1 for the material, and 1.15 for the consequence of failure
+    FloatingSE:
+        flag: True
+        symmetric_moorings: True
+        gamma_f: 1.35    # Safety factor for fatigue loads
+        gamma_m: 1.3     # Safety factor for material properties
+        gamma_n: 1.0     # Safety factor for ...
+        gamma_b: 1.1     # Safety factor for ...
+        gamma_fatigue: 1.265  # Safety factor on the stress range for fatigue
+    RAWT:                      # response to turbulent wind and waves in the frequency domain
+        flag: True
+        wind_speeds: [7., 11., 15., 20.]
+        weld_class: D          # of the circumferential welds, in DNVGL-RP-C203
+        nacelle_feedback: True # the controller damps the pitch motion of the platform, as with Fl_Mode of ROSCO
+        strip_length: 5.0      # m. Shorter strips take longer
+        parallel_cases: 4      # load cases at the same time, which need about 3 GB of memory together
+        multiples: 1           # of the speed of the three blades
+        panel_method: False    # True needs pyHAMS 2, and is better for the loads in waves on large pontoons
+    BOS:
+        flag: True
+    LCOE:
+        flag: True
+Environment:
+    air_density: 1.225
+    air_dyn_viscosity: 1.81e-5
+    weib_shape_parameter: 2.
+    air_speed_sound: 340.
+    shear_exp: 0.12
+    water_density: 1025.0
+    water_dyn_viscosity: 1.3351e-3
+    soil_shear_modulus: 140.e+6
+    soil_poisson: 0.4
+    water_depth: 200.0
+    significant_wave_height: 4.52
+    significant_wave_period: 9.45
